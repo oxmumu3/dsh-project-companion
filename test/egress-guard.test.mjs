@@ -61,9 +61,11 @@ async function openHost(t,options={}){
   await writeFile(join(workspace,'README.md'),'SYNTHETIC host project source');
   const ctx=new Context();let adapter;const live=new Map();const sent=[];let now=new Date('2026-10-18T15:00:00Z');
   await ctx.plugin(SystemPrompt,{});
-  const batchTools=typeof ToolRuntime.prototype?.selectExecutor==='function';
+  const hasRoot=typeof ToolRuntime.prototype?.setRoot==='function';
+  const batchTools=hasRoot||typeof ToolRuntime.prototype?.selectExecutor==='function';
   await ctx.plugin(ToolRuntime,batchTools?{}:{mode:'native'});
-  if(batchTools)await ctx.plugin(await import('@deepseek-ai/dsh-tool-executor-native'));
+  if(hasRoot)await ctx.plugin(await import('@deepseek-ai/dsh-tool-registry-native'));
+  else if(batchTools)await ctx.plugin(await import('@deepseek-ai/dsh-tool-executor-native'));
   await ctx.plugin(CommandRuntime);
   await ctx.plugin(Storage);await ctx.plugin(JsonStorage,{root:join(root,'storage')});await ctx.plugin(StorageDomain,{backend:'json'});await ctx.plugin(SessionStore);
   ctx.provide('agents',{get:id=>live.get(id),list:()=>[...live.values()]});

@@ -92,7 +92,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Context} from '@deepseek-ai/cordis';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import ToolRuntime from '@deepseek-ai/dsh-tools';
+import ToolRuntime,* as DshTools from '@deepseek-ai/dsh-tools';
 import CommandRuntime from '@deepseek-ai/dsh-commands';
 import Storage from '@deepseek-ai/dsh-storage';
 import * as JsonStorage from '@deepseek-ai/dsh-storage-json';
@@ -105,9 +105,11 @@ async function mount(t){
   const root=await mkdtemp(join(tmpdir(),'doctor-host-'));
   const ctx=new Context();const live=new Map();
   await ctx.plugin(SystemPrompt,{});
-  const batchTools=typeof ToolRuntime.prototype?.selectExecutor==='function';
+  const hasRoot=typeof ToolRuntime.prototype?.setRoot==='function';
+  const batchTools=hasRoot||typeof ToolRuntime.prototype?.selectExecutor==='function';
   await ctx.plugin(ToolRuntime,batchTools?{}:{mode:'native'});
-  if(batchTools)await ctx.plugin(await import('@deepseek-ai/dsh-tool-executor-native'));
+  if(hasRoot)await ctx.plugin(await import('@deepseek-ai/dsh-tool-registry-native'));
+  else if(batchTools)await ctx.plugin(await import('@deepseek-ai/dsh-tool-executor-native'));
   await ctx.plugin(CommandRuntime);
   await ctx.plugin(Storage);await ctx.plugin(JsonStorage,{root:join(root,'storage')});await ctx.plugin(StorageDomain,{backend:'json'});await ctx.plugin(SessionStore);
   ctx.provide('agents',{get:id=>live.get(id),list:()=>[...live.values()]});
@@ -123,7 +125,7 @@ async function mount(t){
 
 test('工具动作 doctor 与 look 的 health 视角都产出同一份本机自检',async t=>{
   const h=await mount(t);
-  const schema=h.ctx.tools.schemas(h.owner).find(item=>item.name==='project_companion');
+  const schema=(typeof h.ctx.tools.schemas==='function'?h.ctx.tools.schemas(h.owner):h.ctx.tools.getAll(h.owner).map(tool=>DshTools.projectToolSchema(tool,true))).find(item=>item.name==='project_companion');
   assert.ok(schema.parameters.properties.action.enum.includes('doctor'));
   assert.ok(schema.parameters.properties.view.enum.includes('health'));
   assert.match(schema.description,/doctor/);assert.match(schema.description,/health/);

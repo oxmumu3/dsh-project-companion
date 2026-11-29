@@ -45,7 +45,7 @@ async function fixture(t,options={}){
 
 test('installs a passive native context tool and authenticated route without reading sources',async t=>{
   const h=await fixture(t);
-  assert.ok(h.ctx.tools.schemas(h.agent).some(tool=>tool.name==='personal_context'));
+  assert.ok((typeof h.ctx.tools.schemas==='function'?h.ctx.tools.schemas(h.agent):h.ctx.tools.getAll(h.agent)).some(tool=>tool.name==='personal_context'));
   assert.ok(h.route());
   const snapshot=await h.get();
   assert.equal(snapshot.status,200);assert.equal(snapshot.value.sources.length,8);assert.equal(snapshot.value.googleAuth.refreshConfigured,false);

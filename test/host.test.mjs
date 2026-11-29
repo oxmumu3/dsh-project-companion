@@ -6,7 +6,8 @@ import {join} from 'node:path';
 import {createRequire} from 'node:module';
 import {Context} from '@deepseek-ai/cordis';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import ToolRuntime, {defineTool} from '@deepseek-ai/dsh-tools';
+import ToolRuntime, * as DshTools from '@deepseek-ai/dsh-tools';
+const {defineTool}=DshTools;
 import CommandRuntime from '@deepseek-ai/dsh-commands';
 import Storage from '@deepseek-ai/dsh-storage';
 import * as JsonStorage from '@deepseek-ai/dsh-storage-json';
@@ -16,10 +17,13 @@ import {createUserMessage} from '@deepseek-ai/dsh-llm';
 import {createScope,scopeTarget} from '@deepseek-ai/dsh-scope';
 import {executeHostTool} from '../src/host-tool-call.js';
 
+const toolSchemas=(tools,agent)=>typeof tools.schemas==='function'?tools.schemas(agent):tools.getAll(agent).map(tool=>DshTools.projectToolSchema(tool,true));
+
 test('host integration runs against the selected verified official SDK packages',()=>{
   const sdk=process.env.DSH_TEST_SDK_VERSION??'0.2.1-rc.3';
-  const cordis=sdk.startsWith('0.2.3-')?'4.2.0-alpha.1':sdk.startsWith('0.2.2-rc.')?'4.1.0':sdk.startsWith('0.2.1-')?'4.0.5':'4.0.4';
-  assert.ok(['0.2.0-rc.2','0.2.1-rc.2','0.2.1-rc.3','0.2.1-rc.4','0.2.1-rc.5','0.2.2-rc.1','0.2.2-rc.2','0.2.2-rc.3','0.2.2-rc.4','0.2.2-rc.5','0.2.3-alpha.2'].includes(sdk),'unsupported test SDK version');
+  const usesToolRegistry=sdk.startsWith('0.2.3-')&&sdk!=='0.2.3-alpha.1'&&sdk!=='0.2.3-alpha.2';
+  const cordis=usesToolRegistry?'4.2.0-alpha.2':sdk.startsWith('0.2.3-')?'4.2.0-alpha.1':sdk.startsWith('0.2.2-rc.')?'4.1.0':sdk.startsWith('0.2.1-')?'4.0.5':'4.0.4';
+  assert.ok(['0.2.0-rc.2','0.2.1-rc.2','0.2.1-rc.3','0.2.1-rc.4','0.2.1-rc.5','0.2.2-rc.1','0.2.2-rc.2','0.2.2-rc.3','0.2.2-rc.4','0.2.2-rc.5','0.2.3-alpha.2','0.2.3-alpha.3'].includes(sdk),'unsupported test SDK version');
   const require=createRequire(import.meta.url);
   assert.equal(require('@deepseek-ai/cordis/package.json').version,cordis);
   for(const name of ['agent','tools','commands','storage-domain','session','llm','system-prompt','storage','storage-json'])assert.equal(require(`@deepseek-ai/dsh-${name}/package.json`).version,sdk,name);
@@ -35,9 +39,15 @@ async function openHost(t, options={}){
   let now=new Date('2026-10-18T15:00:00Z');let timer;let timerStarts=0;let timerStops=0;let intervalMs;
   if(SystemPrompt.inject?.includes('sessionProjections')){const {SessionProjectionRegistry}=await import('@deepseek-ai/dsh-session-projection');await ctx.plugin(SessionProjectionRegistry);}
   await ctx.plugin(SystemPrompt,{});
-  const batchTools=typeof ToolRuntime.prototype?.selectExecutor==='function';
+  const hasRoot=typeof ToolRuntime.prototype?.setRoot==='function';
+  const batchTools=hasRoot||typeof ToolRuntime.prototype?.selectExecutor==='function';
   await ctx.plugin(ToolRuntime,batchTools?{}:{mode:options.mode??'native'});
-  if(batchTools){
+  if(hasRoot){
+    if(options.mode==='ptc'){
+      const {PtcToolRegistry}=await import('@deepseek-ai/dsh-tool-registry-ptc');
+      ctx.tools.setRoot(new PtcToolRegistry(ctx,{name:'run_code'}));
+    }else await ctx.plugin(await import('@deepseek-ai/dsh-tool-registry-native'));
+  }else if(batchTools){
     if(options.mode==='ptc'){
       // Real official PTC executor; these cases never execute a program.
       const {PtcExecutor}=await import('@deepseek-ai/dsh-tool-executor-ptc');
@@ -278,7 +288,7 @@ async function otherProject(h,label='另一个项目'){
 test('registered catalog exposes all137 metadata through paged native tool and owner route',async t=>{
   const routes=[];const h=await openHost(t,{connection:{fetch:{register:r=>{routes.push(r);return()=>{};}}},readSetup:async()=>({state:'bound',sessionId:'synthetic-owner',bindingKey:'a'.repeat(64)})});
   h.known.push(...Array.from({length:137},(_,i)=>({id:`registry-${i}`,path:`/SYNTHETIC-NOT-ON-DISK/catalog-${i}`,title:`目录项目 ${i}`,sessionIds:[`catalog-session-${i}`]})));
-  const schema=h.ctx.tools.schemas(h.owner).find(s=>s.name==='project_companion').parameters.properties;
+  const schema=toolSchemas(h.ctx.tools,h.owner).find(s=>s.name==='project_companion').parameters.properties;
   for(const name of ['query','offset','limit','catalogRevision'])assert.ok(schema[name],name);
   const first=await h.tool({action:'list',limit:20});assert.equal(first.candidateCount,137);assert.equal(first.complete,true);assert.equal(first.scope,'registered');assert.equal(first.candidates.length,20);
   const last=await h.tool({action:'list',query:'目录项目 136',limit:20,catalogRevision:first.catalogRevision});assert.equal(last.candidates.length,1);assert.equal(last.candidates[0].label,'目录项目 136');
@@ -526,7 +536,7 @@ test('natural-language guidance refreshes host time and obeys tool scope and plu
 test('model tool accepts relative reminders and host timezone defaults without rebinding WeChat for reads',async t=>{
   const h=await openHost(t,{hostTimeZone:'Asia/Shanghai'});await h.disableWeChat();
   h.known.push({id:'registered-read-source',path:h.owner.session.header.cwd,title:'synthetic-project',sessionIds:[String(h.owner.id)]});
-  assert.ok(h.ctx.tools.schemas(h.owner).find(x=>x.name==='project_companion').parameters.properties.delayMinutes);
+  assert.ok(toolSchemas(h.ctx.tools,h.owner).find(x=>x.name==='project_companion').parameters.properties.delayMinutes);
   assert.ok((await h.tool({action:'list'})).candidates.length);await h.tool({action:'watch',project:'synthetic-project'});
   assert.match((await h.tool({action:'digest',project:'synthetic-project'})).text,/SYNTHETIC/);
   const reminder=await h.tool({action:'remind',delayMinutes:2,title:'合成口述提醒'});
@@ -537,7 +547,7 @@ test('model tool accepts relative reminders and host timezone defaults without r
 
 test('cancel_daily is available through model tools and human commands without pausing reminders',async t=>{
   const h=await openHost(t);
-  const schema=h.ctx.tools.schemas(h.owner).find(tool=>tool.name==='project_companion');
+  const schema=toolSchemas(h.ctx.tools,h.owner).find(tool=>tool.name==='project_companion');
   assert.ok(schema.parameters.properties.action.enum.includes('cancel_daily'));
   const prompt=(await h.ctx.systemPrompt.assemble({scope:h.owner,agent:h.owner})).sections.find(section=>section.name==='project-companion:guidance').text;
   assert.match(prompt,/取消.*cancel_daily|cancel_daily.*取消/);
@@ -616,7 +626,7 @@ test('coordinate keeps missing invalid or throwing current metadata unknown and 
 test('coordinate session selector accepts an exact friendly title or known live id within the target project',async t=>{
   const h=await openHost(t);const root=await otherProject(h,'按标题选会话');const a=addLive(h,'synthetic-title-readme',root);const b=addLive(h,'synthetic-title-release',root);
   projectSnapshots(h,new Map([[a.id,{sessionListMetadata:{blank:false,lastPromptAt:1},title:'README 检查'}],[b.id,{sessionListMetadata:{blank:false,lastPromptAt:2},title:'发布准备'}]]));
-  assert.ok(h.ctx.tools.schemas(h.owner).find(x=>x.name==='project_companion').parameters.properties.session);
+  assert.ok(toolSchemas(h.ctx.tools,h.owner).find(x=>x.name==='project_companion').parameters.properties.session);
   const chosen=await h.tool({action:'coordinate',project:'按标题选会话',session:'README 检查',task:'只读README',userRequested:true});
   assert.equal(chosen.status,'accepted');assert.equal(chosen.sessionId,a.id);assert.equal(b.status,'idle');
   const internal=await h.tool({action:'coordinate',project:'按标题选会话',session:b.id,task:'只读发布清单',userRequested:true});
@@ -765,7 +775,7 @@ test('agentless tool calls cannot resume a cold project even with a userRequeste
 test('native tools, ordinary commands, official session event feed and JSON storage work without a model',async t=>{
   const h=await openHost(t,{keep:true});
   t.after(async()=>{await h.close();await rm(h.root,{recursive:true,force:true});});
-  assert.ok(h.ctx.tools.schemas(h.owner).some(x=>x.name==='project_companion'));
+  assert.ok(toolSchemas(h.ctx.tools,h.owner).some(x=>x.name==='project_companion'));
   assert.ok(h.ctx.commands.list(h.owner).some(x=>x.name==='companion'));
   assert.deepEqual(h.timers(),{starts:0,stops:0,active:false});
   const watched=await h.tool({action:'watch'});assert.match(watched.project.id,/^p_/);
@@ -1102,7 +1112,7 @@ async function newsTool(h,args,callId='synthetic-news-call'){
 }
 test('AI digest host tool defaults off; native preview uses injected pipeline without any WeChat send',async t=>{
   const news=newsFixtures();const h=await openHost(t,{news});
-  assert.ok(h.ctx.tools.schemas(h.owner).some(x=>x.name==='ai_digest'));
+  assert.ok(toolSchemas(h.ctx.tools,h.owner).some(x=>x.name==='ai_digest'));
   const before=await newsTool(h,{action:'status'});assert.equal(before.schedule,null);assert.deepEqual(news.counts(),{feeds:0,models:0});
   const preview=await newsTool(h,{action:'preview'},'synthetic-news-preview');
   assert.match(preview.text,/重点|详读/);assert.match(preview.text,/速览/);assert.equal(h.sent.length,0);assert.equal(h.timers().active,false);
@@ -1187,7 +1197,7 @@ test('AI digest host separates temporary preview from explicit persistent topics
   news.model.selectArticles = async input => { seen.push(input.topics); return select(input); };
   news.model.summarizeArticles = async input => { seen.push(input.topics); return summarize(input); };
   const h = await openHost(t, { news, readSetup:async()=>({state:'bound',sessionId:'synthetic-owner',bindingKey:'a'.repeat(64)}) });
-  const schema = h.ctx.tools.schemas(h.owner).find(tool => tool.name === 'ai_digest');
+  const schema = toolSchemas(h.ctx.tools,h.owner).find(tool => tool.name === 'ai_digest');
   assert.ok(schema.parameters.properties.topics, 'preview topics must be exposed in the native tool schema');
   assert.equal(schema.parameters.properties.topics.type, 'array');
   assert.equal(schema.parameters.properties.topics.items.type, 'string');
@@ -1205,7 +1215,7 @@ test('AI digest host separates temporary preview from explicit persistent topics
   assert.match(guidance, /set_topics.*持续兴趣/);
 });
 
-test('explicit project_update is sourced, repeat-quiet and passive in the real host tool pipeline',async t=>{const calls=[];const h=await openHost(t,{readSetup:async()=>({state:'bound',sessionId:'synthetic-owner',bindingKey:'a'.repeat(64)}),projectUpdates:{summarize:async input=>{calls.push(input);return{changes:[{kind:'quote',text:'SYNTHETIC host project source',sourceIds:[input.sources.find(s=>s.label==='README.md').sourceId]}],blockers:[],nextSteps:[]};}}});assert.ok(h.ctx.tools.schemas(h.owner).find(s=>s.name==='project_companion').parameters.properties.action.enum.includes('project_update'));await h.tool({action:'watch'});const before=h.timers();assert.equal((await h.tool({action:'project_update',project:'synthetic-project'})).status,'blocked');const first=await h.tool({action:'project_update',project:'synthetic-project',userRequested:true});assert.equal(first.status,'overview');assert.match(first.text,/首次概览/);assert.match(first.text,/README.md/);assert.equal(calls.length,1);const second=await h.nativeTool({action:'project_update',project:'synthetic-project',userRequested:true});assert.equal(second.value.quiet,true);assert.equal(second.value.text,'');assert.equal(calls.length,1);assert.equal(h.sent.length,0);assert.equal(h.accepted.length,0);assert.deepEqual(h.timers(),before);await h.tool({action:'pause'});assert.equal((await h.tool({action:'project_update',project:'synthetic-project',userRequested:true})).status,'blocked');assert.equal(calls.length,1);});
+test('explicit project_update is sourced, repeat-quiet and passive in the real host tool pipeline',async t=>{const calls=[];const h=await openHost(t,{readSetup:async()=>({state:'bound',sessionId:'synthetic-owner',bindingKey:'a'.repeat(64)}),projectUpdates:{summarize:async input=>{calls.push(input);return{changes:[{kind:'quote',text:'SYNTHETIC host project source',sourceIds:[input.sources.find(s=>s.label==='README.md').sourceId]}],blockers:[],nextSteps:[]};}}});assert.ok(toolSchemas(h.ctx.tools,h.owner).find(s=>s.name==='project_companion').parameters.properties.action.enum.includes('project_update'));await h.tool({action:'watch'});const before=h.timers();assert.equal((await h.tool({action:'project_update',project:'synthetic-project'})).status,'blocked');const first=await h.tool({action:'project_update',project:'synthetic-project',userRequested:true});assert.equal(first.status,'overview');assert.match(first.text,/首次概览/);assert.match(first.text,/README.md/);assert.equal(calls.length,1);const second=await h.nativeTool({action:'project_update',project:'synthetic-project',userRequested:true});assert.equal(second.value.quiet,true);assert.equal(second.value.text,'');assert.equal(calls.length,1);assert.equal(h.sent.length,0);assert.equal(h.accepted.length,0);assert.deepEqual(h.timers(),before);await h.tool({action:'pause'});assert.equal((await h.tool({action:'project_update',project:'synthetic-project',userRequested:true})).status,'blocked');assert.equal(calls.length,1);});
 
 test('standalone guarded WeChat owner can configure and send an existing-scope review without Family',async t=>{
  const sends=[],key='e'.repeat(64),bridge={binding:id=>id==='synthetic-owner'?{bound:true,bindingKey:key}:null,routeStatus:()=> 'current',send:async input=>{assert.equal(input.expectedBinding,key);assert.equal(input.authorize(),true);sends.push(input);return{status:'accepted'};}};

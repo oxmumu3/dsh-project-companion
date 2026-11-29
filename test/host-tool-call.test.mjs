@@ -30,9 +30,11 @@ test('exact official Host dispatcher preserves tool guards, cancellation, and on
  const execute=await api(),ctx=new Context();let bodies=0;
  if(SystemPrompt.inject?.includes('sessionProjections')){const {SessionProjectionRegistry}=await import('@deepseek-ai/dsh-session-projection');await ctx.plugin(SessionProjectionRegistry);}
  await ctx.plugin(SystemPrompt,{});
- const newSdk=typeof ToolRuntime.prototype?.selectExecutor==='function';
+ const hasRoot=typeof ToolRuntime.prototype?.setRoot==='function';
+ const newSdk=hasRoot||typeof ToolRuntime.prototype?.selectExecutor==='function';
  await ctx.plugin(ToolRuntime,newSdk?{}:{mode:'native'});
- if(typeof ctx.tools.selectExecutor==='function')await ctx.plugin(await import('@deepseek-ai/dsh-tool-executor-native'));
+ if(hasRoot)await ctx.plugin(await import('@deepseek-ai/dsh-tool-registry-native'));
+ else if(typeof ctx.tools.selectExecutor==='function')await ctx.plugin(await import('@deepseek-ai/dsh-tool-executor-native'));
  const agent={id:'synthetic-owner',session:{id:'synthetic-owner'},ctx};
  ctx.tools.register(defineTool({name:'synthetic_tool',description:'Synthetic in-memory test only',parameters:{text:{type:'string',required:true}},output:{schema:{type:'object',additionalProperties:true},render:(_args,value)=>[{type:'text',text:JSON.stringify(value)}]},execute:(args,execution)=>{bodies++;assert.equal(execution.agent,agent);return{ok:true,text:args.text};}}));
  const controller=new AbortController();
