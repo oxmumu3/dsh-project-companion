@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="DSH Dot MCP 隐私说明：Google Workspace 9 项授权范围、人工审批写入、代码级 DeepSeek 数据隔离、本地加密与撤权清理。">
+  <title>隐私说明 / Privacy Notice · DSH Dot MCP</title>
+  <link rel="canonical" href="https://dot.finvo.ai/mcp-privacy.html">
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到正文</a>
+  <header class="site-header wrap">
+    <a class="wordmark" href="mcp.html" aria-label="DSH Dot MCP 首页">DSH <strong>Dot MCP</strong></a>
+    <nav aria-label="主导航">
+      <a href="mcp.html">MCP 首页</a>
+      <a href="terms.html">使用条款</a>
+      <a href="#english" lang="en">English</a>
+      <a href="https://github.com/oxmumu3/dsh-project-companion">GitHub</a>
+    </nav>
+  </header>
+
+  <main id="main" class="wrap prose">
+    <header class="page-title">
+      <p class="eyebrow">DSH DOT MCP · PRIVACY NOTICE</p>
+      <h1>DSH Dot MCP 隐私与数据隔离说明</h1>
+      <p>更新：2026-11-30 · 适用 DSH Dot 0.43.5+（Google Cloud Project：<code>winged-metric-516202-i9</code>）</p>
+      <p>维护者：牛村木木山（GitHub：<a href="https://github.com/oxmumu3">oxmumu3</a>）· 发行关联主体：TECHBOOKS LTD<br>隐私与合规联系：<a href="mailto:experts@finvo.ai">experts@finvo.ai</a></p>
+    </header>
+
+    <section aria-labelledby="about">
+      <h2 id="about">应用用途与本地运行架构</h2>
+      <p>DSH Dot MCP 是运行在用户个人电脑 DeepSeek Harness 内的社区开源插件。本应用不运营集中代存用户 Google 令牌或私人资料的开发者中心服务器。用户直接在官方 Google 授权页面完成 PKCE OAuth 登录，并由本机直接与 Google Workspace API 及 Google 官方远程 Workspace MCP 端点（<code>*mcp.googleapis.com</code>）以及 <code>gmail.googleapis.com</code> 通信。</p>
+    </section>
+
+    <section aria-labelledby="permissions">
+      <h2 id="permissions">申请的 Google 权限范围（9 项）与最小化用途</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">OAuth Scope</th>
+              <th scope="col">类别</th>
+              <th scope="col">应用内用户可见功能与最小权限约束</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row"><code>openid</code><br><code>userinfo.email</code></th>
+              <td>基础身份</td>
+              <td>识别已连接的 Google 账号邮箱，以便在同一界面管理多账号、展示各账号状态，并在写入操作时强制指定单一目标账号（<code>accountEmail</code>）。</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>https://www.googleapis.com/auth/drive.file</code></th>
+              <td>非敏感</td>
+              <td>仅对通过本应用创建或用户明确打开/提供的特定文件元数据与名称进行按需检索，不申请全盘 <code>drive</code> 或全盘 <code>drive.readonly</code> 扫描权限。</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>https://www.googleapis.com/auth/gmail.readonly</code></th>
+              <td>受限</td>
+              <td>按用户明确提问与关键词在已启用账号中检索邮件列表并读取选定邮件纯文本摘要；不下载二进制附件，不将邮件原文用于任何模型训练。</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>https://www.googleapis.com/auth/gmail.compose</code></th>
+              <td>受限</td>
+              <td>仅在用户明确要求起草邮件或经用户在本机弹窗点击「允许」后创建邮件草稿或发送明确确认的邮件；不读取无关草稿库，不后台自动发信。</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>https://www.googleapis.com/auth/calendar.events</code></th>
+              <td>敏感</td>
+              <td>查询指定时间范围（默认未来 24 小时、最长 7 天）内的主日历日程，并在用户逐次审批后创建或更新明确确认的日程事件。</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>https://www.googleapis.com/auth/documents</code></th>
+              <td>敏感</td>
+              <td>读取用户指定的 Google Doc 文档文本内容，并在用户逐次点击审批确认后向指定文档追加或更新内容。</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>https://www.googleapis.com/auth/spreadsheets</code></th>
+              <td>敏感</td>
+              <td>读取用户指定工作表与有界 A1 单元格范围的值，并在用户逐次审批确认后写入或追加指定单元格数据。</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>https://www.googleapis.com/auth/presentations</code></th>
+              <td>敏感</td>
+              <td>读取用户指定 Google Slides 演示文稿文本，并在用户逐次审批确认后向指定幻灯片新增文本框或更新文字内容。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section aria-labelledby="approval">
+      <h2 id="approval">写入强审批与多账号防误触</h2>
+      <ul>
+        <li><strong>逐次人工审批（Human-in-the-Loop）：</strong>所有写操作（<code>create_draft</code>、<code>send_message</code>、<code>create_event</code>、<code>update_event</code>、<code>append_doc_text</code>、<code>update_doc</code>、<code>update_values</code>、<code>append_values</code>、<code>append_slide_text</code>、<code>update_presentation</code>）统一通过工具 <code>google_workspace_write</code> 执行，且在向 Google 发送任何写请求前，必须触发宿主交互式审批卡片并取得用户本人当次明确允许（<code>allowed-once</code>）。</li>
+        <li><strong>多账号写入保护：</strong>当已启用账号超过 1 个时，写入前必须明确指定 <code>accountEmail</code>（否则报错 <code>CONTEXT_ACCOUNT_REQUIRED</code> 阻断），防止跨账号误写。</li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="isolation">
+      <h2 id="isolation">代码级 DeepSeek 隔离与 AI/ML 合规</h2>
+      <p>我们在 <code>src/google-data-isolation.js</code> 与 <code>src/egress-guard.js</code> 中对全部 9 项权限获取的原始、聚合、匿名化及派生 Google Workspace 数据执行严格隔离：</p>
+      <ul>
+        <li><strong>无条件阻断 hosted DeepSeek：</strong>任何读过或写入过 Google Workspace 资料的会话（及后台任务、跨会话交办）均被持久标记，<code>agent/pre-step</code> 与 <code>agent/request</code> 钩子在任何网络请求发出前强制拦截发往 <code>deepseek-account</code>、<code>deepseek-official</code>、<code>*.deepseek.com</code> 与 <code>*.deepseek.ai</code> 的流量。</li>
+        <li><strong>不训练商用模型白名单与本地推理：</strong>仅当你当前选用了已通过端点校验的不训练商用 API——包括已关联 Cloud Billing 计费的 <strong>Google Gemini API Paid Services</strong>（<code>generativelanguage.googleapis.com</code>）、Google Cloud Vertex AI（<code>*aiplatform.googleapis.com</code>）、Anthropic 商用 API（<code>api.anthropic.com</code>）、OpenAI Platform API（<code>api.openai.com</code>）、Azure OpenAI（<code>*.openai.azure.com</code>）、AWS Bedrock（<code>bedrock-runtime.*.amazonaws.com</code>）——或本机离线回环推理（<code>127.0.0.1</code> / <code>localhost</code>）时，才允许执行读取与写入交互。</li>
+      </ul>
+    </section>
+
+    <section aria-labelledby="storage">
+      <h2 id="storage">本机加密保存、AI Tools Addendum 清理与撤权</h2>
+      <ol>
+        <li><strong>本地加密存储：</strong>OAuth 刷新令牌使用 AES-256-GCM 加密存储于用户本机 Harness profile 配置中，随机主密钥保存于 macOS Keychain（<code>com.oxmumu3.dsh-dot.google-mcp-vault</code>）。</li>
+        <li><strong>随时关闭服务或断开账号：</strong>用户可在 Dot「连接」页的 Google Workspace 卡片逐个开关单个账号的 Gmail、日历、Docs、Sheets、Slides 服务开关；点击账号右侧「断开」将立即从本机配置移除该账号及其加密刷新令牌、清除内存访问令牌缓存并停止一切读写。</li>
+        <li><strong>Google 端撤权：</strong>你随时可以在 <a href="https://myaccount.google.com/connections">Google 账号第三方访问权限页</a> 撤销 DSH Dot MCP 的访问授权。</li>
+      </ol>
+    </section>
+
+    <section aria-labelledby="limited-use">
+      <h2 id="limited-use">Google API Limited Use 合规声明</h2>
+      <p>DSH Dot MCP 对通过 Google Workspace API 获得的全部原始及派生用户数据的使用与转移，完全遵守 <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>（含 Limited Use 限制）以及 <a href="https://developers.google.com/workspace/workspace-api-user-data-developer-policy">Google Workspace User Data and Developer Policy</a>。Google 用户数据绝不出售、绝不用于广告或信用评估，也绝不用于训练任何通用人工智能或机器学习基础模型。</p>
+    </section>
+
+    <section id="english" lang="en" class="english" aria-labelledby="english-title">
+      <p class="eyebrow">ENGLISH</p>
+      <h2 id="english-title">Privacy Notice — DSH Dot MCP</h2>
+      <p>Updated: 2026-11-30 · Applies to DSH Dot 0.43.5+ (Google Cloud Project: <code>winged-metric-516202-i9</code>).<br>Maintainer: 牛村木木山 (<a href="https://github.com/oxmumu3">oxmumu3</a>) · Associated Publisher: TECHBOOKS LTD · Privacy Contact: <a href="mailto:experts@finvo.ai">experts@finvo.ai</a>.</p>
+
+      <h3>1. Architecture &amp; Local-First Operation</h3>
+      <p>DSH Dot MCP runs locally on your computer as an open-source plugin inside DeepSeek Harness. We operate <strong>no developer backend server</strong> that stores your Google OAuth tokens or personal Workspace data. Authentication takes place directly on Google’s official OAuth 2.0 consent page via PKCE and localhost loopback redirect, and all Google API / Google Workspace MCP requests go directly from your machine to Google endpoints.</p>
+
+      <h3>2. Requested OAuth Scopes (9 Scopes) &amp; Purpose</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Scope</th>
+              <th scope="col">Classification</th>
+              <th scope="col">Visible In-App Purpose &amp; Safeguards</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row"><code>openid</code><br><code>userinfo.email</code></th>
+              <td>Non-sensitive</td>
+              <td>Identifies each connected Google account email so users can manage multiple accounts and disambiguate explicit write targets via <code>accountEmail</code>.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>drive.file</code></th>
+              <td>Non-sensitive</td>
+              <td>Scoped metadata search and access strictly for specific Docs, Sheets, and Slides files created by or explicitly opened with the app (avoiding broad <code>drive</code> or <code>drive.readonly</code> access).</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>gmail.readonly</code></th>
+              <td>Restricted</td>
+              <td>Searches matching Gmail messages on user request and reads bounded plain text of selected messages across enabled accounts. Never downloads binary attachments or trains AI models.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>gmail.compose</code></th>
+              <td>Restricted</td>
+              <td>Creates Gmail drafts or sends an explicitly approved email message strictly upon user instruction and after the user clicks Approve in the interactive confirmation card.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>calendar.events</code></th>
+              <td>Sensitive</td>
+              <td>Lists upcoming events within bounded windows (up to 7 days) and creates or updates calendar events strictly after explicit human-in-the-loop approval.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>documents</code></th>
+              <td>Sensitive</td>
+              <td>Reads user-specified Google Docs text and performs bounded append/update operations strictly after explicit per-call user approval.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>spreadsheets</code></th>
+              <td>Sensitive</td>
+              <td>Reads bounded A1 ranges in user-specified Google Sheets and writes/appends user-reviewed cell values strictly after explicit per-call user approval.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>presentations</code></th>
+              <td>Sensitive</td>
+              <td>Reads user-specified Google Slides presentation text and inserts/updates slide text strictly after explicit per-call user approval.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>3. Mandatory Human-in-the-Loop Write Approval</h3>
+      <p>Every Google Workspace write action exposed by <code>google_workspace_write</code> (<code>create_draft</code>, <code>send_message</code>, <code>create_event</code>, <code>update_event</code>, <code>append_doc_text</code>, <code>update_doc</code>, <code>update_values</code>, <code>append_values</code>, <code>append_slide_text</code>, <code>update_presentation</code>) requires:</p>
+      <ul>
+        <li>An explicit user request (<code>userRequested: true</code>) and verified compliant AI provider.</li>
+        <li>Disambiguation of target <code>accountEmail</code> whenever multiple Google accounts are enabled (<code>CONTEXT_ACCOUNT_REQUIRED</code> fail-closed guard).</li>
+        <li>Explicit interactive user approval via the host confirmation dialog (<code>allowed-once</code>) displaying the exact operation, target account, and payload preview before any request reaches Google.</li>
+      </ul>
+
+      <h3>4. Strict Code-Level Data Isolation from DeepSeek &amp; Third-Party AI Controls</h3>
+      <p><code>src/google-data-isolation.js</code> and <code>src/egress-guard.js</code> enforce strict dual-track isolation across all reads and writes:</p>
+      <ul>
+        <li><strong>Unconditional DeepSeek Block:</strong> DSH Dot unconditionally blocks transmitting raw, aggregated, anonymized, or derived Google Workspace data to hosted DeepSeek providers (<code>deepseek-account</code>, <code>deepseek-official</code>) or any <code>*.deepseek.com</code> / <code>*.deepseek.ai</code> endpoint. Any session that accesses or modifies Google Workspace data is persistently tainted; switching the session back to DeepSeek is rejected in <code>agent/pre-step</code> and <code>agent/request</code> before any network request is dispatched.</li>
+        <li><strong>Verified Non-Training Model Allowlist Only:</strong> Google Workspace operations are permitted only with verified commercial API endpoints whose terms prohibit model training on API inputs—specifically <strong>Google Gemini API Paid Services</strong> (<code>generativelanguage.googleapis.com</code> linked to an active Cloud Billing account), Google Cloud Vertex AI (<code>*aiplatform.googleapis.com</code>), Anthropic Commercial API (<code>api.anthropic.com</code>), OpenAI Platform API (<code>api.openai.com</code>), Azure OpenAI (<code>*.openai.azure.com</code>), AWS Bedrock (<code>bedrock-runtime.*.amazonaws.com</code>)—or offline local loopback inference (<code>127.0.0.1</code> / <code>localhost</code>).</li>
+      </ul>
+
+      <h3>5. Local Storage, Workspace AI Tools Addendum &amp; Revocation</h3>
+      <ul>
+        <li><strong>Encrypted Storage:</strong> OAuth refresh tokens are encrypted at rest with AES-256-GCM in your local Harness profile using a master key stored in macOS Keychain (<code>com.oxmumu3.dsh-dot.google-mcp-vault</code>).</li>
+        <li><strong>Per-Service Toggles &amp; Immediate Cleanup on Disconnect:</strong> You can enable or disable individual services (Gmail, Calendar, Docs, Sheets, Slides) per account at any time. Clicking <strong>Disconnect</strong> on an account immediately wipes its local encrypted refresh token, clears in-memory access tokens, and stops all reads and writes, complying with Google Workspace API AI Tools Addendum cleanup expectations.</li>
+        <li><strong>Google Account Revocation:</strong> You can revoke access at Google at any time via <a href="https://myaccount.google.com/connections">myaccount.google.com/connections</a>.</li>
+      </ul>
+
+      <h3>6. Google API Services User Data Policy — Limited Use Disclosure</h3>
+      <p><strong>DSH Dot MCP’s use and transfer to any other app of information received from Google APIs will adhere to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements, and the <a href="https://developers.google.com/workspace/workspace-api-user-data-developer-policy">Google Workspace User Data and Developer Policy</a>.</strong></p>
+      <p>Google Workspace user data is never sold, never used for advertising or creditworthiness, and never transferred to third-party AI/ML providers or endpoints that use user data to train generalized or foundational AI/ML models.</p>
+    </section>
+  </main>
+
+  <footer class="site-footer wrap">
+    <div>
+      <a class="wordmark" href="mcp.html">DSH <strong>Dot MCP</strong></a>
+      <p>牛村木木山 · 社区开源项目<br>非 DeepSeek 或 Google 官方产品。</p>
+    </div>
+    <nav aria-label="页脚导航">
+      <a href="mcp.html">MCP 首页</a>
+      <a href="terms.html">使用条款</a>
+      <a href="mailto:experts@finvo.ai">联系维护者</a>
+      <a href="https://github.com/oxmumu3/dsh-project-companion">GitHub</a>
+    </nav>
+  </footer>
+</body>
+</html>

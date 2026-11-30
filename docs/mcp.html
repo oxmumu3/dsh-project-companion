@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="google-site-verification" content="8EVYC-ZEgTGoCz2ux84u7TPbtAFhzBdDDZiRM_9kK48">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="DSH Dot MCP · DeepSeek Harness 社区个人助理的官方 Google Workspace MCP 集成，支持多账号独立授权、自动同步读取与人工逐次审批写入。">
+  <title>DSH Dot MCP · Google Workspace 官方 MCP 接入</title>
+  <link rel="canonical" href="https://dot.finvo.ai/mcp.html">
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到正文</a>
+  <header class="site-header wrap">
+    <a class="wordmark" href="mcp.html" aria-label="DSH Dot MCP 首页">DSH <strong>Dot MCP</strong></a>
+    <nav aria-label="主导航">
+      <a href="#features">核心能力</a>
+      <a href="#safety">安全与审批</a>
+      <a href="mcp-privacy.html">隐私说明</a>
+      <a href="mcp-privacy.html#english" lang="en">Privacy (EN)</a>
+      <a href="terms.html">使用条款</a>
+      <a href="https://github.com/oxmumu3/dsh-project-companion">GitHub</a>
+    </nav>
+  </header>
+
+  <main id="main" class="wrap">
+    <section class="hero" aria-labelledby="hero-title">
+      <p class="eyebrow">DSH DOT · GOOGLE WORKSPACE MCP EDITION</p>
+      <h1 id="hero-title">把 Google Workspace，<br>安全接入本地工作流。</h1>
+      <p class="hero-copy">DSH Dot MCP 是运行在用户本地电脑 DeepSeek Harness 内的社区开源助理。一次 OAuth 授权即可管理多组 Google 账号，按服务粒度独立开关 Gmail、日历、Docs、Sheets 与 Slides；读取按需同步，所有写入强制弹出人工审批确认。</p>
+      <div class="actions">
+        <a class="button primary" href="mcp-privacy.html">查看隐私与权限说明</a>
+        <a class="button secondary" href="#english" lang="en">English Overview</a>
+      </div>
+      <p class="caption">GCP Project: <code>winged-metric-516202-i9</code> · 适用 DSH Dot 0.43.5+ · MIT 开源 · 本地加密保管刷新令牌 · 严禁 Google 资料进入 DeepSeek</p>
+    </section>
+
+    <aside id="google-status" class="notice" aria-labelledby="google-status-title">
+      <p class="eyebrow">DATA ISOLATION &amp; HUMAN APPROVAL</p>
+      <h2 id="google-status-title">先隔离模型，再人工审批写入</h2>
+      <p>DSH Dot MCP 在本地代码层（<code>src/google-data-isolation.js</code> 与 <code>src/egress-guard.js</code>）强制隔离 Google Workspace 数据：任何来自 Gmail、日历、Docs、Sheets、Slides 与 Drive 文件的原始或派生内容，<strong>均绝不发送至 hosted DeepSeek 服务</strong>，仅允许经核验的不训练商用 API 白名单（如付费版 Google Gemini API Paid Services）或本机离线回环模型处理。所有写入操作必须指定单一目标账号并经你本人在界面点击「允许」后执行。</p>
+      <p><a href="mcp-privacy.html">阅读完整隐私说明</a> · <a href="mcp-privacy.html#english" lang="en">Read English Privacy Notice</a></p>
+    </aside>
+
+    <section id="features" class="section" aria-labelledby="features-title">
+      <div class="section-heading">
+        <p class="eyebrow">GOOGLE WORKSPACE CAPABILITIES</p>
+        <h2 id="features-title">读与写职责分离，一切都在本地掌控。</h2>
+      </div>
+      <div class="feature-grid">
+        <article class="feature">
+          <span class="feature-number" aria-hidden="true">01</span>
+          <h3>Gmail 检索与草稿起草</h3>
+          <p>按明确关键词跨已启用账号搜索邮件并读取选定正文（<code>gmail.readonly</code>）；起草或回复邮件草稿时（<code>gmail.compose</code>）必须由本人在审批卡片中核对收件人、主题与正文并点击允许。</p>
+        </article>
+        <article class="feature">
+          <span class="feature-number" aria-hidden="true">02</span>
+          <h3>Google 日历查询与新建日程</h3>
+          <p>在有界时间窗口内聚合多账号日程（<code>calendar.events</code>），并在你明确确认时间、日历与目标账号后创建或更新日程事件。</p>
+        </article>
+        <article class="feature">
+          <span class="feature-number" aria-hidden="true">03</span>
+          <h3>Docs、Sheets 与 Slides 协同</h3>
+          <p>通过 Google 官方 Workspace MCP 端点与按文件范围约束（<code>drive.file</code>、<code>documents</code>、<code>spreadsheets</code>、<code>presentations</code>），读取并经你审批后更新指定的文档、表格范围与幻灯片文本。</p>
+        </article>
+        <article class="feature">
+          <span class="feature-number" aria-hidden="true">04</span>
+          <h3>多账号切换与独立服务芯片</h3>
+          <p>支持分别授权多个 Google 账号，在同一卡片中独立切换每个账号下的 Gmail、日历、Docs、Sheets、Slides 启用开关；点击「断开」即刻移除本地加密凭据并终止访问。</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="safety" class="section details-grid" aria-label="安全架构与合规边界">
+      <div>
+        <h2>本地 AES-256-GCM 凭据保护</h2>
+        <p>OAuth 登录在 Google 官方页面通过 PKCE 与本机回环地址完成，维护者不运营集中代存用户 Google 令牌或私人资料的服务器。刷新令牌经 AES-256-GCM 加密保存于本机配置文件，主密钥存放于 macOS Keychain。</p>
+        <a href="https://github.com/oxmumu3/dsh-project-companion">查看开源仓库 oxmumu3/dsh-project-companion</a>
+      </div>
+      <div>
+        <h2>Google API Limited Use 合规</h2>
+        <p>所有通过 Google Workspace API 获得的原始与派生数据严格遵守 <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>（含 Limited Use 限制）及 Workspace API AI Tools Addendum，不出售、不用于广告，也不用于训练通用 AI/ML 基础模型。</p>
+        <a href="mcp-privacy.html#limited-use">查看完整合规声明</a>
+      </div>
+    </section>
+
+    <section id="english" lang="en" class="section english" aria-labelledby="en-title">
+      <div class="section-heading">
+        <p class="eyebrow">ENGLISH OVERVIEW</p>
+        <h2 id="en-title">DSH Dot MCP — Local-First Google Workspace Integration</h2>
+      </div>
+      <p><strong>DSH Dot MCP</strong> (Project <code>winged-metric-516202-i9</code>) is an open-source local desktop companion plugin for DeepSeek Harness maintained by 牛村木木山 (<code>oxmumu3</code>). There is no developer-hosted cloud backend holding your OAuth tokens or personal Workspace data.</p>
+      <ul>
+        <li><strong>Read &amp; Human-Approved Write Workflows:</strong> Connect one or multiple Google accounts, toggle Gmail, Calendar, Docs, Sheets, and Slides per account, search and summarize user-requested items, and execute write actions (draft emails, calendar events, document edits, sheet cell updates, slide updates) only after explicit user approval in an interactive confirmation card specifying the target <code>accountEmail</code>.</li>
+        <li><strong>Strict Code-Level AI Isolation:</strong> <code>src/google-data-isolation.js</code> and <code>src/egress-guard.js</code> enforce zero transmission of raw, aggregated, anonymized, or derived Google Workspace data to hosted DeepSeek endpoints (<code>deepseek-account</code>, <code>deepseek-official</code>, <code>*.deepseek.com</code>, <code>*.deepseek.ai</code>). Only verified non-training commercial APIs (e.g., Google Gemini API Paid Services backed by Cloud Billing, Vertex AI, Anthropic Commercial API, OpenAI Platform API, Azure OpenAI, AWS Bedrock) or offline loopback models (<code>127.0.0.1</code> / <code>localhost</code>) may process Google data.</li>
+        <li><strong>Local Encryption &amp; Clean Revocation:</strong> Refresh tokens are encrypted locally via AES-256-GCM using a macOS Keychain master key. Clicking <em>Disconnect</em> immediately removes the local encrypted account credential and halts all sync/read/write access.</li>
+      </ul>
+      <p><a class="button primary" href="mcp-privacy.html#english">Read Privacy Notice (English)</a> <a class="button secondary" href="terms.html#english">Terms of Use</a></p>
+    </section>
+  </main>
+
+  <footer class="site-footer wrap">
+    <div>
+      <a class="wordmark" href="mcp.html">DSH <strong>Dot MCP</strong></a>
+      <p>牛村木木山 · 社区开源项目 · 联系：<a href="mailto:experts@finvo.ai">experts@finvo.ai</a><br>非 DeepSeek 或 Google 官方产品。</p>
+    </div>
+    <nav aria-label="页脚导航">
+      <a href="mcp-privacy.html">隐私说明</a>
+      <a href="mcp-privacy.html#english" lang="en">Privacy (EN)</a>
+      <a href="terms.html">使用条款</a>
+      <a href="https://github.com/oxmumu3/dsh-project-companion">GitHub</a>
+    </nav>
+  </footer>
+</body>
+</html>
