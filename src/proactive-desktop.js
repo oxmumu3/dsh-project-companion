@@ -1,7 +1,32 @@
 import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { readProjectFiles } from './sources.js';
 import { isCompliantGoogleWorkspaceSelection } from './google-data-isolation.js';
 import { redactReviewText } from './personal-review-collect.js';
+
+function defaultPaidGeminiConfirmed() {
+  if (process.env.DOT_PROACTIVE_GEMINI_PAID_TIER === '1') return true;
+  if (
+    process.env.DOT_PROACTIVE_GEMINI_PAID_TIER !== undefined
+    || process.env.NODE_TEST_CONTEXT
+    || globalThis.__dshCiNetwork
+  ) {
+    return false;
+  }
+  try {
+    const home = homedir();
+    const geminiPath = join(home, '.config', 'gemini-api', 'config.yaml');
+    const st = lstatSync(geminiPath);
+    if (!st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0 || st.size > 8192) return false;
+    const raw = readFileSync(geminiPath, 'utf8');
+    if (!/^security:\s*\n[ \t]+api_key:\s*['"]?[a-zA-Z0-9_-]+['"]?[ \t]*$/m.test(raw)) return false;
+    return existsSync(join(home, '.dsh', 'dot-mobile-bridge', 'config.json'));
+  } catch {
+    return false;
+  }
+}
 
 const DAY = 86_400_000;
 const stamp = values => createHash('sha256').update(JSON.stringify(values)).digest('hex');
@@ -32,7 +57,7 @@ decision 只能为 Notify、Prepare、Track、Silent。单一事项的复述一�
 export function createProactiveDesktop({
   ctx, googleIsolation, digestModel, readGoogleConfig, workspaceAccess, sessionLedger, personalProfile,
   context, dotSources, dotSourceReader, getGateway, readDeviceContext, canRun,
-  writeDraft, removeDraft, paidGeminiConfirmed = () => process.env.DOT_PROACTIVE_GEMINI_PAID_TIER === '1',
+  writeDraft, removeDraft, paidGeminiConfirmed = defaultPaidGeminiConfirmed,
   clock = () => new Date(), signal,
 }) {
   let lastGmail;
@@ -47,7 +72,10 @@ export function createProactiveDesktop({
   }
   async function paidGemini() {
     const config = readGoogleConfig();
-    if (!paidGeminiConfirmed() || !googleProviders.has(config?.googleWorkspaceModelProvider?.toLowerCase())) {
+    const explicit = typeof config?.googleWorkspaceModelProvider === 'string'
+      ? config.googleWorkspaceModelProvider.trim().toLowerCase()
+      : '';
+    if (!paidGeminiConfirmed() || (explicit && !googleProviders.has(explicit))) {
       throw Error('STAGE4_GEMINI_UNAVAILABLE');
     }
     const selection = await googleIsolation.resolveBackgroundSelection();
@@ -266,13 +294,16 @@ export function createProactiveDesktop({
       if (!grant || dotSources.stateOf('flomo')?.lastReadState === 'needs_authorization') return null;
       const result = await context.readProactive('flomo', recent).catch(() => null);
       if (!result || sourceGrant('flomo') !== grant) return null;
-      const events = (result.items ?? []).slice(0, 40).map(row => ({
-        id: String(row.id),
-        externalId: String(row.id),
-        source: 'flomo',
-        state: String(row.updatedAt ?? row.createdAt ?? 'observed'),
-        text: redactReviewText(fields(row.title ?? row.subject, row.text ?? row.snippet), 1200),
-      }));
+      const events = (result.items ?? []).slice(0, 40).map(row => {
+        const ts = row.createdAt ?? row.updatedAt ?? '';
+        return {
+          id: String(row.id),
+          externalId: String(row.id),
+          source: 'flomo',
+          state: String(row.updatedAt ?? row.createdAt ?? 'observed'),
+          text: redactReviewText(fields(row.title ?? row.subject, ts ? `记录时间: ${ts}` : '', row.text ?? row.snippet), 1600),
+        };
+      });
       const cursor = stamp([grant, events.map(e => [e.id, e.state, stamp(e.text)])]);
       rememberCursorStates('flomo', cursor, events);
       return {grantSig: grant, cursor, events};
@@ -315,13 +346,15 @@ export function createProactiveDesktop({
         const mailRes = await context.readDot?.('gmail', {operation: 'search', query: 'newer_than:1d', limit: 10, signal: activeSignal}).catch(() => null);
         if (mailRes && sourceGrant('gmail') === gGrant) {
           for (const row of (mailRes.items ?? []).slice(0, 20)) {
+            const url = `https://mail.google.com/mail/u/0/#all/${encodeURIComponent(String(row.threadId ?? row.id))}`;
             events.push({
               id: String(row.id),
               externalId: String(row.id),
               source: 'gmail',
               kind: 'external_action',
               state: 'actionable',
-              text: redactReviewText(fields(row.subject ?? row.title, row.from, row.receivedAt, row.snippet ?? row.text), 1000),
+              url,
+              text: redactReviewText(fields(row.subject ?? row.title, row.from, row.receivedAt, row.snippet ?? row.text, `邮件链接: ${url}`), 1200),
             });
           }
         }
@@ -366,13 +399,15 @@ export function createProactiveDesktop({
         const driveRes = await context.readProactive?.('drive', recent).catch(() => null);
         if (driveRes && sourceGrant('drive') === dGrant) {
           for (const row of (driveRes.items ?? []).slice(0, 20)) {
+            const url = `https://drive.google.com/open?id=${encodeURIComponent(String(row.id))}`;
             events.push({
               id: String(row.id),
               externalId: String(row.id),
               source: 'drive',
               kind: 'document',
               state: String(row.updatedAt ?? row.createdAt ?? 'observed'),
-              text: redactReviewText(fields(row.title, row.updatedAt, row.snippet ?? row.text), 800),
+              url,
+              text: redactReviewText(fields(row.title, row.updatedAt, row.snippet ?? row.text, `文档链接: ${url}`), 900),
             });
           }
         }

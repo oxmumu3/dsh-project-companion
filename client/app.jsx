@@ -44,7 +44,7 @@ export default function createDotClient(require){
     const {TodayOverlay}=createTodayOverlay(React);
     const {Toast,injectStyles}=createUi(React);
     const museStatusColors=`
-      .pc_dot_muse{
+      .pc_dot_muse,.muse-dialog{
         --dot-session-wait:#D4820A;
         --dot-session-run:#3E63DD;
         --dot-session-done:#288054;
@@ -56,9 +56,14 @@ export default function createDotClient(require){
         --dot-proactive:#5C438C;
         --dot-proactive-ring:rgba(126,87,194,.22);
         --dot-wait-ring:rgba(212,130,10,.22);
+        --dot-ink-fill:#191917;
+        --dot-on-ink:#FAF8F3;
+        --dot-c1-bg:#191917;
+        --dot-c1-dot:#FAF8F3;
+        --dot-c1-spark:#9E82D9;
       }
       @media (prefers-color-scheme:dark){
-        .pc_dot_muse{
+        .pc_dot_muse,.muse-dialog{
           --dot-session-wait:#E89D32;
           --dot-session-run:#6889FF;
           --dot-session-done:#47A876;
@@ -70,10 +75,15 @@ export default function createDotClient(require){
           --dot-proactive:#D1C4E9;
           --dot-proactive-ring:rgba(179,157,219,.26);
           --dot-wait-ring:rgba(232,157,50,.22);
+          --dot-ink-fill:#F0EDE6;
+          --dot-on-ink:#141413;
+          --dot-c1-bg:#F0EDE6;
+          --dot-c1-dot:#141413;
+          --dot-c1-spark:#7E57C2;
         }
       }
       @supports (color:light-dark(black,white)){
-        .pc_dot_muse{
+        .pc_dot_muse,.muse-dialog{
           --dot-session-wait:light-dark(#D4820A,#E89D32);
           --dot-session-run:light-dark(#3E63DD,#6889FF);
           --dot-session-done:light-dark(#288054,#47A876);
@@ -85,6 +95,11 @@ export default function createDotClient(require){
           --dot-proactive:light-dark(#5C438C,#D1C4E9);
           --dot-proactive-ring:light-dark(rgba(126,87,194,.22),rgba(179,157,219,.26));
           --dot-wait-ring:light-dark(rgba(212,130,10,.22),rgba(232,157,50,.22));
+          --dot-ink-fill:light-dark(#191917,#F0EDE6);
+          --dot-on-ink:light-dark(#FAF8F3,#141413);
+          --dot-c1-bg:light-dark(#191917,#F0EDE6);
+          --dot-c1-dot:light-dark(#FAF8F3,#141413);
+          --dot-c1-spark:light-dark(#9E82D9,#7E57C2);
         }
       }
     `;
@@ -987,7 +1002,7 @@ function createDotGoalBoardViews(React) {
         };
         const request=async body=>{
           const controller=new AbortController();controllers.current.add(controller);
-          try{const response=await fetch(contextEndpoint,{method:body?'POST':'GET',credentials:'same-origin',redirect:'error',cache:'no-store',signal:AbortSignal.any([controller.signal,AbortSignal.timeout(25000)]),...(body?{headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})});if(!response.ok){let detail;try{detail=await response.json();}catch{}const failure=new Error('context operation failed');if(body?.action==='google_suite_authorize'&&response.status===503&&detail?.code==='GOOGLE_CONNECTION_UNAVAILABLE')failure.code='GOOGLE_CONNECTION_UNAVAILABLE';throw failure;}return await response.json();}
+          try{const response=await fetch(contextEndpoint,{method:body?'POST':'GET',credentials:'same-origin',redirect:'error',cache:'no-store',signal:AbortSignal.any([controller.signal,AbortSignal.timeout(25000)]),...(body?{headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{})});if(!response.ok){let detail;try{detail=await response.json();}catch{}const failure=new Error('context operation failed');if(typeof detail?.error==='string'&&detail.error.length<=200)failure.serverError=detail.error;if(body?.action==='google_suite_authorize'&&response.status===503&&detail?.code==='GOOGLE_CONNECTION_UNAVAILABLE')failure.code='GOOGLE_CONNECTION_UNAVAILABLE';throw failure;}return await response.json();}
           finally{controllers.current.delete(controller);}
         };
         const refresh=async(quiet=false)=>{
@@ -1027,7 +1042,7 @@ function createDotGoalBoardViews(React) {
               // Web hosts may block it; always retain the validated click-only link.
               try{window.open?.(url.toString(),'_blank','noopener,noreferrer');}catch{}
             }else accept(value);
-          }catch(failure){if(active.current&&epoch===contextEpoch.current){if(failure?.code==='GOOGLE_CONNECTION_UNAVAILABLE')setError('尚未打开 Google 授权：本机暂时连不到授权交换接口。已有连接仍保留，请稍后再点连接；不会自动重复授权。');else{invalidate();setError('操作结果暂不确定，请刷新状态核对后重试；不会重复提交。');}}}
+          }catch(failure){if(active.current&&epoch===contextEpoch.current){if(failure?.code==='GOOGLE_CONNECTION_UNAVAILABLE')setError('尚未打开 Google 授权：本机暂时连不到授权交换接口。已有连接仍保留，请稍后再点连接；不会自动重复授权。');else{invalidate();setError(failure?.serverError||'操作结果暂不确定，请刷新状态核对后重试；不会重复提交。');}}}
           finally{if(epoch===contextEpoch.current){inFlight.current=false;if(active.current)setBusy(false);}}
         };
         // Explicit, authenticated UI actions. They carry the current binding
@@ -1170,7 +1185,7 @@ function createDotGoalBoardViews(React) {
         @media(max-width:760px){.pc_scope_guide{display:block;padding:18px}.pc_scope_guide_actions{margin-top:13px;flex-direction:row;flex-wrap:wrap;gap:9px;justify-content:flex-start}.pc_scope_guide_actions p{text-align:left;max-width:none}.pc_scope_connection{padding:18px}.pc_scope_connection_head{align-items:flex-start;flex-wrap:wrap}.pc_goal_page_heading{display:block}.pc_goal_summary{margin-top:15px}.pc_goal_board{grid-template-columns:1fr}.pc_goal_lane{margin-bottom:14px}.pc_goal_card{padding:19px}.pc_goal_sheet{width:100vw}.pc_goal_sheet_header,.pc_goal_sheet_body{padding:17px 19px}.pc_scope_dialog{padding:17px 18px 13px}.pc_scope_dialog h2{font-size:19px}.pc_scope_dialog>footer{align-items:stretch;flex-direction:column;gap:10px}.pc_scope_dialog>footer .pc_dot_actions{width:100%}.pc_scope_dialog>footer .pc_dot_primary{flex:1}.pc_scope_list_heading{align-items:flex-start;flex-wrap:wrap}}
 `;
       function DotIcon({size=20}={}){
-        return h('svg',{width:size,height:size,viewBox:'0 0 24 24',fill:'none','aria-hidden':true},h('circle',{cx:12,cy:12,r:7.25,stroke:'currentColor',strokeWidth:1.5}),h('circle',{cx:12,cy:12,r:2.75,fill:'currentColor'}),h('path',{d:'M18 6l2-2',stroke:'currentColor',strokeWidth:1.5,strokeLinecap:'round'}));
+        return h('svg',{width:size,height:size,viewBox:'0 0 24 24',fill:'none','aria-hidden':true},h('rect',{x:3,y:3,width:18,height:18,rx:5.5,stroke:'currentColor',strokeWidth:1.5}),h('circle',{cx:12,cy:12,r:3.1,fill:'currentColor'}),h('circle',{cx:16.7,cy:7.3,r:1.3,fill:'currentColor'}));
       }
       // Keep drafts only for this plugin lifetime. No private text is stored in
       // browser storage, and a different owner/binding never inherits the cache.
@@ -1336,7 +1351,16 @@ function createDotGoalBoardViews(React) {
         const [mobilePairOpen,setMobilePairOpen]=React.useState(false);
         const [mobilePairData,setMobilePairData]=React.useState(null);
         const [mobilePairLoading,setMobilePairLoading]=React.useState(false);
+        const [mobileHeroDismissed,setMobileHeroDismissed]=React.useState(()=>{try{return globalThis.localStorage?.getItem('dot.mobile.hero.dismissed')==='1';}catch{return false;}});
+        const [contextHintDismissed,setContextHintDismissed]=React.useState(()=>{try{return globalThis.localStorage?.getItem('dot.context.hint.dismissed')==='1';}catch{return false;}});
+        const [day0State,setDay0State]=React.useState({items:null,meta:null,selectedIds:[],query:'',expanded:false,loading:false,saving:false,error:'',skipped:false,pickerOpen:false});
+        const day0PickerBtnRef=React.useRef(null);
         const [undoBanner,setUndoBanner]=React.useState(null);
+        const [connectorAuth,setConnectorAuth]=React.useState(null);
+        const connectorAuthTimer=React.useRef(null);
+        const [googleMcpAuth,setGoogleMcpAuth]=React.useState(null);
+        const [googleMcpBusy,setGoogleMcpBusy]=React.useState(false);
+        const googleMcpTimer=React.useRef(null);
         const catalogFlight=React.useRef(false),catalogEpoch=React.useRef(0);
         const todayPageRef=React.useRef(page),todayPanelRef=React.useRef(activePanelId===undefined||activePanelId===dotPanel);
         todayPageRef.current=page;todayPanelRef.current=activePanelId===undefined||activePanelId===dotPanel;
@@ -1401,7 +1425,7 @@ function createDotGoalBoardViews(React) {
           if(!includeContext||!active.current||revision!==museRevision.current)return;
           try{
             const c=await request('/api/project_companion/context');
-            if(active.current&&revision===museRevision.current&&c?.version===1)setContextSnap(c);
+            if(active.current&&revision===museRevision.current&&(c?.version===1||Array.isArray(c?.sources)||Boolean(c?.googleWorkspaceMcp)))setContextSnap(c);
           }catch{}
         };
         const refresh=async()=>{
@@ -1423,7 +1447,7 @@ function createDotGoalBoardViews(React) {
           }catch{if(active.current){clearCatalog();currentSnapshot.current=null;setSnapshot(null);setError('项目总览暂不可用。请确认 Harness 连接后，点击刷新重试。');}}
           finally{flight.current=false;if(active.current)setBusy(false);}
         };
-        React.useEffect(()=>{active.current=true;void refresh();return()=>{active.current=false;viewEpoch.current++;for(const c of controllers.current)c.abort();controllers.current.clear();};},[]);
+        React.useEffect(()=>{active.current=true;void refresh();return()=>{active.current=false;viewEpoch.current++;if(connectorAuthTimer.current){clearInterval(connectorAuthTimer.current);connectorAuthTimer.current=null;}if(googleMcpTimer.current){clearInterval(googleMcpTimer.current);googleMcpTimer.current=null;}for(const c of controllers.current)c.abort();controllers.current.clear();};},[]);
         React.useEffect(()=>{
           const refreshVisibleMuse=()=>{
             if(todayPanelRef.current&&!conversationOpen&&globalThis.document?.visibilityState!=='hidden'){
@@ -1811,6 +1835,225 @@ function createDotGoalBoardViews(React) {
             if(active.current)setBusy(false);
           }
         };
+        const stopConnectorAuthTimer=()=>{
+          if(connectorAuthTimer.current){clearInterval(connectorAuthTimer.current);connectorAuthTimer.current=null;}
+        };
+        const startConnectorAuth=async connectorId=>{
+          if(!active.current)return;
+          if(connectorId==='wechat'){setSetup(true);return;}
+          const meta={
+            google_suite:{authAction:'google_suite_authorize',authKey:'googleSuiteAuth',target:['https://accounts.google.com','/o/oauth2/v2/auth'],sources:['gmail','calendar','drive'],label:'Google'},
+            flomo:{authAction:'flomo_authorize',authKey:'flomoAuth',target:['https://flomoapp.com','/integration/grant'],sources:['flomo'],label:'flomo'},
+            dida:{authAction:'dida_authorize',authKey:'didaAuth',target:['https://dida365.com','/oauth/authorize'],sources:['dida'],label:'滴答清单'},
+          }[connectorId];
+          if(!meta)return;
+          stopConnectorAuthTimer();
+          setError('');
+          setConnectorAuth({id:connectorId,phase:'starting',message:'正在打开授权页…'});
+          const ctxRequest=async body=>{
+            const res=await fetch('/api/project_companion/context',{
+              method:body===undefined?'GET':'POST',
+              credentials:'same-origin',
+              redirect:'error',
+              cache:'no-store',
+              ...(body!==undefined?{headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{}),
+            });
+            let value={};
+            try{value=await res.json();}catch{}
+            if(!res.ok)throw Object.assign(new Error(value?.error||'暂时无法打开授权页，请稍后重试。'),{code:value?.code});
+            return value;
+          };
+          const autoEnableSources=async(snap,sources)=>{
+            const revision=typeof snap?.bindingRevision==='string'?snap.bindingRevision:null;
+            for(const src of sources){
+              const row=snap?.sources?.find(item=>item.id===src);
+              if(row?.configured===true&&row.enabled!==true){
+                await ctxRequest({action:'connect',source:src,...(revision?{expectedBindingRevision:revision}:{})});
+              }
+            }
+          };
+          try{
+            const snap=await ctxRequest();
+            if(!active.current)return;
+            const alreadySaved=connectorId==='google_suite'
+              ?(snap.googleSuiteAuth?.refreshConfigured===true&&(snap.googleSuiteAuth.grantedSources||[]).length>0)
+              :Boolean(snap.sources?.some(r=>meta.sources.includes(r.id)&&r.configured===true));
+            if(alreadySaved){
+              await autoEnableSources(snap,connectorId==='google_suite'?snap.googleSuiteAuth.grantedSources:meta.sources);
+              if(!active.current)return;
+              await refreshMuseExtras({includeContext:true});
+              await todayStoreRef.current.refreshNow();
+              if(active.current)setConnectorAuth(null);
+              return;
+            }
+            const revision=typeof snap?.bindingRevision==='string'?snap.bindingRevision:null;
+            const value=await ctxRequest({action:meta.authAction,...(revision?{expectedBindingRevision:revision}:{})});
+            if(!active.current)return;
+            const url=new URL(value?.url);
+            if(url.origin!==meta.target[0]||url.pathname!==meta.target[1]||url.username||url.password||url.hash||typeof value?.expiresAt!=='string'||!Number.isFinite(Date.parse(value.expiresAt))||Date.parse(value.expiresAt)<=Date.now()){
+              throw new Error('授权链接无效，请稍后重试。');
+            }
+            try{window.open?.(url.toString(),'_blank','noopener,noreferrer');}catch{}
+            const deadline=Math.min(Date.parse(value.expiresAt),Date.now()+300000);
+            setConnectorAuth({id:connectorId,phase:'waiting',url:url.toString(),deadline,remaining:Math.max(0,Math.ceil((deadline-Date.now())/1000)),label:meta.label});
+            connectorAuthTimer.current=setInterval(async()=>{
+              if(!active.current){stopConnectorAuthTimer();return;}
+              const left=Math.max(0,Math.ceil((deadline-Date.now())/1000));
+              setConnectorAuth(prev=>prev&&prev.id===connectorId&&prev.phase==='waiting'?{...prev,remaining:left}:prev);
+              if(left<=0){
+                stopConnectorAuthTimer();
+                setConnectorAuth({id:connectorId,phase:'error',message:'授权链接已过期，点右侧按钮即可重新打开。'});
+                return;
+              }
+              try{
+                const nextSnap=await ctxRequest();
+                if(!active.current)return;
+                const status=nextSnap?.[meta.authKey];
+                if(!status?.authInProgress){
+                  stopConnectorAuthTimer();
+                  if(status?.lastAttempt?.status==='failed'){
+                    setConnectorAuth({id:connectorId,phase:'error',message:'本次授权未完成，请重试。'});
+                  }else if(status?.refreshConfigured===true||nextSnap?.sources?.some(r=>meta.sources.includes(r.id)&&r.configured===true)){
+                    await autoEnableSources(nextSnap,connectorId==='google_suite'?(status?.grantedSources||meta.sources):meta.sources);
+                    if(!active.current)return;
+                    await refreshMuseExtras({includeContext:true});
+                    await todayStoreRef.current.refreshNow();
+                    if(active.current)setConnectorAuth(null);
+                  }else{
+                    setConnectorAuth({id:connectorId,phase:'error',message:'尚未确认保存授权，请重试。'});
+                  }
+                }
+              }catch{}
+            },2000);
+          }catch(failure){
+            stopConnectorAuthTimer();
+            if(active.current){
+              const msg=failure?.code==='GOOGLE_CONNECTION_UNAVAILABLE'
+                ?'暂时连不到 Google 授权接口，请检查网络/代理后再点一次。'
+                :(failure?.message||'暂时无法打开授权页，请稍后重试。');
+              setConnectorAuth({id:connectorId,phase:'error',message:msg});
+            }
+          }
+        };
+        const stopGoogleMcpTimer=()=>{
+          if(googleMcpTimer.current){clearInterval(googleMcpTimer.current);googleMcpTimer.current=null;}
+        };
+        const ctxJsonRequest=async body=>{
+          const res=await fetch('/api/project_companion/context',{
+            method:body===undefined?'GET':'POST',
+            credentials:'same-origin',
+            redirect:'error',
+            cache:'no-store',
+            ...(body!==undefined?{headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{}),
+          });
+          let value={};
+          try{value=await res.json();}catch{}
+          if(!res.ok)throw Object.assign(new Error(value?.error||'操作尚未生效，请稍后重试。'),{code:value?.code});
+          return value;
+        };
+        const mcpSignature=snap=>(snap?.googleWorkspaceMcp?.accounts||[]).map(a=>`${a.id}:${a.authorizedAt}:${(a.grantedServices||[]).join(',')}`).join('|');
+        const startGoogleMcpAuth=async({loginHint='',addAccount=false}={})=>{
+          if(!active.current)return;
+          stopGoogleMcpTimer();
+          setError('');
+          setGoogleMcpAuth({phase:'starting',message:'正在打开 Google 授权页…'});
+          try{
+            const snap=await ctxJsonRequest();
+            if(!active.current)return;
+            setContextSnap(snap);
+            const beforeSig=mcpSignature(snap);
+            const revision=typeof snap?.bindingRevision==='string'?snap.bindingRevision:null;
+            const value=await ctxJsonRequest({
+              action:'google_mcp_authorize',
+              ...(loginHint?{loginHint}:{}),
+              ...(addAccount?{addAccount:true}:{}),
+              ...(revision?{expectedBindingRevision:revision}:{}),
+            });
+            if(!active.current)return;
+            const url=new URL(value?.url);
+            if(url.origin!=='https://accounts.google.com'||url.pathname!=='/o/oauth2/v2/auth'||url.username||url.password||url.hash||typeof value?.expiresAt!=='string'||!Number.isFinite(Date.parse(value.expiresAt))||Date.parse(value.expiresAt)<=Date.now()){
+              throw new Error('授权链接无效，请稍后重试。');
+            }
+            try{window.open?.(url.toString(),'_blank','noopener,noreferrer');}catch{}
+            const deadline=Math.min(Date.parse(value.expiresAt),Date.now()+300000);
+            setGoogleMcpAuth({phase:'waiting',url:url.toString(),deadline,remaining:Math.max(0,Math.ceil((deadline-Date.now())/1000)),loginHint});
+            googleMcpTimer.current=setInterval(async()=>{
+              if(!active.current){stopGoogleMcpTimer();return;}
+              const left=Math.max(0,Math.ceil((deadline-Date.now())/1000));
+              setGoogleMcpAuth(prev=>prev&&prev.phase==='waiting'?{...prev,remaining:left}:prev);
+              if(left<=0){
+                stopGoogleMcpTimer();
+                setGoogleMcpAuth({phase:'error',message:'授权链接已过期，请再次点击连接 Google 账号。'});
+                return;
+              }
+              try{
+                const nextSnap=await ctxJsonRequest();
+                if(!active.current)return;
+                if(mcpSignature(nextSnap)!==beforeSig){
+                  stopGoogleMcpTimer();
+                  setContextSnap(nextSnap);
+                  setGoogleMcpAuth(null);
+                  await refreshMuseExtras({includeContext:false});
+                  await todayStoreRef.current.refreshNow();
+                }
+              }catch{}
+            },2000);
+          }catch(failure){
+            stopGoogleMcpTimer();
+            if(active.current){
+              const msg=failure?.code==='GOOGLE_CONNECTION_UNAVAILABLE'
+                ?'暂时连不到 Google 授权接口，请检查本机网络或代理后重试。'
+                :(failure?.message||'暂时无法打开 Google 授权页，请稍后重试。');
+              setGoogleMcpAuth({phase:'error',message:msg});
+            }
+          }
+        };
+        const toggleGoogleMcpService=async(accountId,service,enabled)=>{
+          if(!active.current||googleMcpBusy)return;
+          setGoogleMcpBusy(true);
+          try{
+            const snap=contextSnap??await ctxJsonRequest();
+            const revision=typeof snap?.bindingRevision==='string'?snap.bindingRevision:null;
+            const nextSnap=await ctxJsonRequest({
+              action:'google_mcp_toggle_service',
+              accountId,
+              service,
+              enabled,
+              ...(revision?{expectedBindingRevision:revision}:{}),
+            });
+            if(!active.current)return;
+            setContextSnap(nextSnap);
+            setGoogleMcpAuth(null);
+            await refreshMuseExtras({includeContext:false});
+            await todayStoreRef.current.refreshNow();
+          }catch(failure){
+            if(active.current)setGoogleMcpAuth({phase:'error',message:failure?.message||'切换服务开关失败，请刷新重试。'});
+          }finally{
+            if(active.current)setGoogleMcpBusy(false);
+          }
+        };
+        const disconnectGoogleMcpAccount=async accountId=>{
+          if(!active.current||googleMcpBusy)return;
+          setGoogleMcpBusy(true);
+          try{
+            const snap=contextSnap??await ctxJsonRequest();
+            const revision=typeof snap?.bindingRevision==='string'?snap.bindingRevision:null;
+            const nextSnap=await ctxJsonRequest({
+              action:'google_mcp_disconnect',
+              accountId,
+              ...(revision?{expectedBindingRevision:revision}:{}),
+            });
+            if(!active.current)return;
+            setContextSnap(nextSnap);
+            setGoogleMcpAuth(null);
+            await refreshMuseExtras({includeContext:false});
+            await todayStoreRef.current.refreshNow();
+          }catch(failure){
+            if(active.current)setGoogleMcpAuth({phase:'error',message:failure?.message||'断开账号失败，请刷新重试。'});
+          }finally{
+            if(active.current)setGoogleMcpBusy(false);
+          }
+        };
         const dispatchPromise=async(promiseId,draftText='')=>{
           if(!promiseId)return;
           setError('');setBusy(true);
@@ -1864,6 +2107,107 @@ function createDotGoalBoardViews(React) {
           loading:todaySnapshot.phase==='loading'&&!liveToday,
           pinnedKey:pinnedFocusKey,
         });
+        const day0Needed=Boolean(
+          !day0State.skipped
+          && (liveToday?.access?.count??0)===0
+          && (museState?.mountedWorkspaces?.length??0)===0
+          && (workspaceScope.getSnapshot().summary?.selectedCount??0)===0
+        );
+        const loadDay0Workspaces=React.useCallback(async(query='',pickedWorkspaceId)=>{
+          if(!active.current)return;
+          setDay0State(prev=>({...prev,loading:true,error:''}));
+          try{
+            const res=await goalRequest('/api/project_companion/workspaces',{action:'list',query,offset:0,limit:50,...(pickedWorkspaceId?{pickedWorkspaceId}:{})});
+            if(!active.current)return;
+            const items=Array.isArray(res?.items)?res.items:[];
+            setDay0State(prev=>{
+              const nextSel=pickedWorkspaceId&&res?.pickedId
+                ?[...new Set([...prev.selectedIds,res.pickedId])]
+                :(prev.items===null&&Array.isArray(res?.selectedIds)?res.selectedIds:prev.selectedIds);
+              return{...prev,items,meta:{revision:res?.revision,catalogRevision:res?.catalogRevision},selectedIds:nextSel,loading:false,pickerOpen:false};
+            });
+          }catch(failure){
+            if(active.current)setDay0State(prev=>({...prev,loading:false,error:failure?.message||'工作区列表暂时不可用。'}));
+          }
+        },[]);
+        React.useEffect(()=>{
+          if(day0Needed&&day0State.items===null&&!day0State.loading){
+            void loadDay0Workspaces('');
+          }
+        },[day0Needed,day0State.items,day0State.loading,loadDay0Workspaces]);
+        const openMobilePairModal=React.useCallback(async next=>{
+          const openNext=next!==false;
+          setMobilePairOpen(openNext);
+          if(!openNext)return;
+          setMobilePairLoading(true);
+          try{
+            const res=await museAct({action:'mobile_pair_info'});
+            if(active.current&&res?.ok&&res.pair)setMobilePairData(res.pair);
+          }finally{
+            if(active.current)setMobilePairLoading(false);
+          }
+        },[]);
+        const canDay0Pick=Boolean(hasWorkspacePicker(ctx.slots)&&typeof props.renderFactorySlot==='function');
+        const workspaceOnboarding={
+          needed:day0Needed,
+          skipped:day0State.skipped,
+          items:day0State.items||[],
+          selectedIds:day0State.selectedIds,
+          query:day0State.query,
+          expanded:day0State.expanded,
+          loading:day0State.loading,
+          saving:day0State.saving,
+          error:day0State.error,
+          canPick:canDay0Pick,
+          pickerOpen:day0State.pickerOpen,
+          pickerBtnRef:day0PickerBtnRef,
+          onTogglePicker:()=>setDay0State(prev=>({...prev,pickerOpen:!prev.pickerOpen})),
+          renderFolderPicker:()=>canDay0Pick?props.renderFactorySlot('workspace.picker',{
+            open:day0State.pickerOpen,
+            anchorRef:day0PickerBtnRef,
+            selectedId:undefined,
+            onPick:wsId=>{void loadDay0Workspaces('',wsId);},
+            onClose:()=>setDay0State(prev=>({...prev,pickerOpen:false})),
+          }):null,
+          onQueryChange:q=>setDay0State(prev=>({...prev,query:q})),
+          onSearch:q=>{void loadDay0Workspaces(q);},
+          onToggle:id=>setDay0State(prev=>({
+            ...prev,
+            selectedIds:prev.selectedIds.includes(id)?prev.selectedIds.filter(x=>x!==id):[...prev.selectedIds,id],
+          })),
+          onSelectAll:()=>setDay0State(prev=>{
+            const allIds=(prev.items||[]).map(r=>r.id);
+            return{...prev,selectedIds:prev.selectedIds.length>=allIds.length?[]:allIds};
+          }),
+          onExpandAll:()=>setDay0State(prev=>({...prev,expanded:true})),
+          onSkip:()=>{
+            setDay0State(prev=>({...prev,skipped:true}));
+            void openMobilePairModal(true);
+          },
+          onConfirm:async()=>{
+            if(!day0State.meta?.revision||!day0State.meta?.catalogRevision||day0State.selectedIds.length===0||day0State.saving)return;
+            setDay0State(prev=>({...prev,saving:true,error:''}));
+            try{
+              await goalRequest('/api/project_companion/workspaces',{
+                action:'save',
+                expectedRevision:day0State.meta.revision,
+                expectedCatalogRevision:day0State.meta.catalogRevision,
+                workspaceIds:day0State.selectedIds,
+              });
+              try{globalThis.localStorage?.setItem('dot.sample.cleared','1');}catch{}
+              if(active.current){
+                setSampleCleared(true);
+                setDay0State(prev=>({...prev,saving:false,skipped:true}));
+              }
+              await workspaceScope.refresh();
+              await museAct({action:'workspace_brief_refresh'});
+              await todayStoreRef.current.refreshNow();
+              await refresh();
+            }catch(failure){
+              if(active.current)setDay0State(prev=>({...prev,saving:false,error:failure?.message||'保存工作区授权失败，请重试。'}));
+            }
+          },
+        };
         const exitReview=closeReview?h('div',{className:'pc_dot_draft_review',role:'group','aria-label':'未保存的修改'},h('h3',null,'这次修改还没保存'),h('p',null,'保留草稿后，下次打开同一项目的这项内容可继续。关闭不会保存正式记录。'),h('div',{className:'pc_dot_actions'},button('继续编辑',()=>chooseExit('continue'),{className:'pc_dot_primary',disabled:false,autoFocus:true}),button('保留草稿并离开',()=>chooseExit('keep'),{disabled:false}),button('放弃修改并离开',()=>chooseExit('discard'),{disabled:false}))):null;
         return h('div',{className:'pc_dot_muse_shell',ref:workbenchRoot,'data-dot-workbench':true,style:{display:'flex',flexDirection:'column',height:'100%',minHeight:0,width:'100%',position:'relative'}},
           h(MuseWorkbench,{
@@ -1894,17 +2238,17 @@ function createDotGoalBoardViews(React) {
             mobilePairOpen,
             mobilePairData,
             mobilePairLoading,
-            onOpenMobilePair:async next=>{
-              const openNext=next!==false;
-              setMobilePairOpen(openNext);
-              if(!openNext)return;
-              setMobilePairLoading(true);
-              try{
-                const res=await museAct({action:'mobile_pair_info'});
-                if(active.current&&res?.ok&&res.pair)setMobilePairData(res.pair);
-              }finally{
-                if(active.current)setMobilePairLoading(false);
-              }
+            onOpenMobilePair:openMobilePairModal,
+            workspaceOnboarding,
+            mobileHeroDismissed,
+            onDismissMobileHero:()=>{
+              try{globalThis.localStorage?.setItem('dot.mobile.hero.dismissed','1');}catch{}
+              setMobileHeroDismissed(true);
+            },
+            contextHintDismissed,
+            onDismissContextHint:()=>{
+              try{globalThis.localStorage?.setItem('dot.context.hint.dismissed','1');}catch{}
+              setContextHintDismissed(true);
             },
             onRotateMobilePair:async()=>{
               setMobilePairLoading(true);
@@ -1927,8 +2271,16 @@ function createDotGoalBoardViews(React) {
                 :h('p',{className:'muse-rail-empty',style:{padding:16}},desktopTarget?'原生对话要在完整 Harness 窗口中打开；原话和草稿仍保留。':'还没有可用的原生对话。说一句，Dot 会先建一个桌面会话。')),
             renderConnectionsHost:()=>h('div',{style:{paddingTop:12,display:'flex',flexDirection:'column',gap:14}},
               h(WorkspaceConnection,{controller:workspaceScope}),
-              !readOnly?h('div',null,h('button',{type:'button',className:'muse-btn-outline',onClick:()=>setSetup(true)},'管理微信扫码与旧版关注项目')):null,
-              h(ContextPanel,{compact:true,...(!readOnly?{onFirstValue:prompt=>focusCapsuleInput(prompt)}:{}),bindingRevision:contextRevision,bound:contextRevision!==null&&bound})),
+              !readOnly?h('div',null,h('button',{type:'button',className:'muse-btn-outline',onClick:()=>setSetup(true)},'管理微信扫码与旧版关注项目')):null),
+            connectorAuth,
+            onStartConnectorAuth:startConnectorAuth,
+            googleMcp:contextSnap?.googleWorkspaceMcp??null,
+            legacyGoogleConfigured:Boolean(contextSnap?.googleSuiteAuth?.refreshConfigured||contextSnap?.googleCalendarAuth?.refreshConfigured),
+            googleMcpAuth,
+            googleMcpBusy,
+            onStartGoogleMcpAuth:startGoogleMcpAuth,
+            onToggleGoogleMcpService:toggleGoogleMcpService,
+            onDisconnectGoogleMcpAccount:disconnectGoogleMcpAccount,
           }),
           h(WorkspaceDialog,{controller:workspaceScope,onOrganized:()=>{try{globalThis.localStorage?.setItem('dot.sample.cleared','1');}catch{}setSampleCleared(true);setMuseTab('today');void museAct({action:'workspace_brief_refresh'});void refresh();void todayStoreRef.current.refreshNow();},renderFactorySlot:props.renderFactorySlot,slots:ctx.slots}),
           h(ProjectSheet,{controller:logicalProjects,renderConversation:({projectId,target})=>!nativeSuspended&&typeof props.SessionProvider==='function'&&typeof props.renderSlot==='function'?h(DesktopConversation,{target,projectId,owner:'project',SessionProvider:props.SessionProvider,renderSlot:props.renderSlot,slotName:'dot.project.conversation',onOpenHistory:()=>navigate(target.sessionId)}):h('p',{role:'status'},'原生对话组件暂不可用，请恢复 Harness 工作台后重新打开；已有草稿仍保留。')}),

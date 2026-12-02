@@ -1,3 +1,4 @@
+import {basename} from 'node:path';
 import {z} from 'zod';
 
 const noResult = {ok: false, error: '桌面会话状态已变化，请刷新后再试。'};
@@ -5,6 +6,41 @@ const unavailable = {ok: false, status: 503, fallbackHeadless: true, error: '桌
 const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const validId = value => typeof value === 'string' && value.trim().length > 0 && value.length <= 200;
 const isButlerId = value => typeof value === 'string' && /^dot-butler-[A-Za-z0-9._-]+$/.test(value) && value.length <= 200;
+const isMobileWorkerId = value => typeof value === 'string' && /^dot-mobile-[A-Za-z0-9._-]+$/.test(value) && value.length <= 200;
+const cleanLine = (value, max = 240) => typeof value === 'string'
+  ? value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max)
+  : '';
+function cleanQuestions(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, 6).map((item, idx) => {
+    if (!isRecord(item)) return null;
+    const id = validId(item.id) ? item.id.trim() : `q-${idx + 1}`;
+    const prompt = cleanLine(item.question ?? item.prompt ?? item.title ?? item.label ?? '', 260);
+    const header = cleanLine(item.header ?? '', 80);
+    const options = Array.isArray(item.options)
+      ? item.options.slice(0, 10).map((opt, optIdx) => {
+          if (typeof opt === 'string') {
+            const label = cleanLine(opt, 120);
+            return label ? {id: label, label} : null;
+          }
+          if (!isRecord(opt)) return null;
+          const label = cleanLine(opt.label ?? opt.title ?? opt.value ?? '', 120);
+          const optId = validId(opt.id) ? opt.id.trim() : (validId(opt.value) ? opt.value.trim() : (label || `opt-${optIdx + 1}`));
+          const description = cleanLine(opt.description ?? '', 180);
+          return label ? {id: optId, label, ...(description ? {description} : {})} : null;
+        }).filter(Boolean)
+      : [];
+    if (!prompt && options.length === 0) return null;
+    return {
+      id,
+      ...(header ? {header} : {}),
+      prompt: prompt || header || '请确认选项',
+      options,
+      multiple: item.multiple === true || item.multiSelect === true,
+      allowCustom: item.allowCustom !== false,
+    };
+  }).filter(Boolean);
+}
 const timingFields = {after_seconds: 'after', at: 'at', every_seconds: 'every', daily: 'daily', weekly: 'weekly', cron: 'cron', rrule: 'rrule'};
 const createRequest = z.object({title: z.string().trim().min(1).max(120), prompt: z.string().min(1).max(20_000)
   .refine(text => Boolean(text.trim()))});
@@ -40,6 +76,70 @@ export function createNativeMuseGateway({ctx, lifecycle, canRun, foregroundSessi
   const service = key => ctx.get(key, false) ?? ctx.root?.get?.(key, false);
   let ownerPeer;
   let peerPromise;
+  const liveApprovals = new Map();
+  const recentToolCalls = new Map();
+
+  const disposeEvents = typeof ctx?.on === 'function'
+    ? ctx.on('session/event', (session, event) => {
+        const sid = typeof session?.id === 'string' ? session.id : '';
+        if (!sid || !event || isButlerId(sid) || /^family[_-]/.test(sid)) return;
+        if (event.type === 'tool/call') {
+          const callId = validId(event.data?.callId) ? event.data.callId : (validId(event.data?.id) ? event.data.id : '');
+          const toolName = cleanLine(event.data?.toolName ?? event.data?.name ?? '', 80);
+          const rawArgs = event.data?.arguments ?? event.data?.input ?? {};
+          let argObj = isRecord(rawArgs) ? rawArgs : null;
+          if (!argObj && typeof rawArgs === 'string') {
+            try {
+              const parsed = JSON.parse(rawArgs);
+              if (isRecord(parsed)) argObj = parsed;
+            } catch {}
+          }
+          const detail = cleanLine(
+            argObj?.description ?? argObj?.command ?? argObj?.cmd ?? argObj?.path ?? argObj?.file_path ?? argObj?.url ?? '',
+            220,
+          );
+          if (callId && (toolName || detail)) {
+            let map = recentToolCalls.get(sid);
+            if (!map) {
+              map = new Map();
+              recentToolCalls.set(sid, map);
+            }
+            map.set(callId, {toolName, detail});
+            if (map.size > 20) map.delete(map.keys().next().value);
+          }
+        } else if (event.type === 'approval/asked') {
+          const approvalId = validId(event.data?.id) ? event.data.id : undefined;
+          const callId = validId(event.data?.callId) ? event.data.callId : undefined;
+          const callMeta = callId ? recentToolCalls.get(sid)?.get(callId) : null;
+          const toolName = cleanLine(event.data?.toolName ?? callMeta?.toolName ?? '', 80);
+          const reason = cleanLine(event.data?.reason ?? '', 220);
+          const detail = [reason, callMeta?.detail && !reason.includes(callMeta.detail) ? callMeta.detail : ''].filter(Boolean).join(' · ');
+          const summary = cleanLine([toolName, detail].filter(Boolean).join('：'), 260);
+          const askedAt = Number.isFinite(event.time) ? new Date(event.time).toISOString() : new Date().toISOString();
+          const title = cleanLine(session?.title ?? session?.header?.title ?? '', 140);
+          liveApprovals.set(sid, {
+            sessionId: sid,
+            id: approvalId ?? callId ?? 'approval',
+            ...(approvalId ? {approvalId} : {}),
+            ...(callId ? {callId} : {}),
+            kind: 'approval',
+            ...(toolName ? {toolName} : {}),
+            ...(summary ? {summary} : {}),
+            ...(title ? {sessionTitle: title} : {}),
+            askedAt,
+          });
+        } else if (event.type === 'approval/decided') {
+          const cur = liveApprovals.get(sid);
+          const decidedId = validId(event.data?.id) ? event.data.id : null;
+          if (cur && (!decidedId || !cur.approvalId || cur.approvalId === decidedId)) {
+            liveApprovals.delete(sid);
+          }
+        } else if (event.type === 'turn/end') {
+          liveApprovals.delete(sid);
+          recentToolCalls.delete(sid);
+        }
+      })
+    : null;
 
   function peer() {
     if (ownerPeer || lifecycle?.aborted) return Promise.resolve(ownerPeer);
@@ -59,6 +159,9 @@ export function createNativeMuseGateway({ctx, lifecycle, canRun, foregroundSessi
   }
 
   lifecycle?.addEventListener('abort', () => {
+    if (typeof disposeEvents === 'function') disposeEvents();
+    liveApprovals.clear();
+    recentToolCalls.clear();
     void Promise.resolve().then(() => ownerPeer?.dispose?.()).catch(() => {});
   }, {once: true});
 
@@ -95,32 +198,137 @@ export function createNativeMuseGateway({ctx, lifecycle, canRun, foregroundSessi
       Promise.resolve().then(() => foregroundSession?.()).catch(() => null),
     ]);
     const pending = new Map();
+    const rowBySession = new Map();
+    for (const row of rows) {
+      if (validId(row?.sessionId)) rowBySession.set(row.sessionId, row);
+    }
+    const remoteEvents = Array.isArray(api.gateway.getPendingRemoteEvents?.()) ? api.gateway.getPendingRemoteEvents() : [];
     function add(value) {
       const key = JSON.stringify([value.sessionId, value.callId ?? value.approvalId ?? value.id]);
-      pending.set(key, {...value, state: 'needs_user_input'});
+      const prior = pending.get(key) ?? {};
+      const row = rowBySession.get(value.sessionId);
+      const sessionTitle = cleanLine(value.sessionTitle ?? prior.sessionTitle ?? row?.title ?? '', 140);
+      const workspaceTitle = cleanLine(value.workspaceTitle ?? prior.workspaceTitle ?? row?.projectLabel ?? '', 80);
+      pending.set(key, {
+        ...prior,
+        ...value,
+        ...(sessionTitle ? {sessionTitle} : {}),
+        ...(workspaceTitle ? {workspaceTitle} : {}),
+        state: 'needs_user_input',
+      });
     }
     for (const row of rows) {
+      if (isButlerId(row?.sessionId) || /^family[_-]/.test(String(row?.sessionId || ''))) continue;
       if (row.state === 'needs_you' && row.needs?.kind === 'approval') {
-        const {id, callId} = row.needs;
-        add({sessionId: row.sessionId, id: id ?? callId ?? 'approval', approvalId: id, callId, kind: 'approval'});
+        const {id, callId, askedAt} = row.needs;
+        const summary = cleanLine(row.what, 240);
+        const toolFromSummary = summary.includes('：') ? cleanLine(summary.split('：')[0], 80) : '';
+        add({
+          sessionId: row.sessionId,
+          id: id ?? callId ?? 'approval',
+          approvalId: id,
+          callId,
+          kind: 'approval',
+          ...(toolFromSummary ? {toolName: toolFromSummary} : {}),
+          ...(summary ? {summary} : {}),
+          ...(askedAt ? {askedAt} : {}),
+        });
+      }
+    }
+    for (const liveItem of liveApprovals.values()) {
+      if (isButlerId(liveItem.sessionId) || /^family[_-]/.test(liveItem.sessionId)) continue;
+      const match = [...pending.values()].find(item => item.sessionId === liveItem.sessionId && item.kind === 'approval' &&
+        (!liveItem.callId || !item.callId || item.callId === liveItem.callId) &&
+        (!liveItem.approvalId || !item.approvalId || item.approvalId === liveItem.approvalId));
+      if (match) {
+        add({
+          ...match,
+          ...(liveItem.approvalId && !match.approvalId ? {approvalId: liveItem.approvalId} : {}),
+          ...(liveItem.callId && !match.callId ? {callId: liveItem.callId} : {}),
+          ...(liveItem.toolName && !match.toolName ? {toolName: liveItem.toolName} : {}),
+          ...(liveItem.summary && (!match.summary || liveItem.summary.length > match.summary.length) ? {summary: liveItem.summary} : {}),
+          ...(liveItem.sessionTitle && !match.sessionTitle ? {sessionTitle: liveItem.sessionTitle} : {}),
+          ...(liveItem.askedAt && !match.askedAt ? {askedAt: liveItem.askedAt} : {}),
+        });
+      } else {
+        add(liveItem);
       }
     }
     for (const [sessionId, projection] of Object.entries(projections)) {
+      if (isButlerId(sessionId) || /^family[_-]/.test(sessionId)) continue;
       for (const question of Array.isArray(projection.values?.userQuestions?.active) ? projection.values.userQuestions.active : []) {
         if (!validId(question?.callId) || !['open', 'continued'].includes(question.state)) continue;
-        add({sessionId, id: question.callId, callId: question.callId, kind: 'question', questionState: question.state});
+        const qs = cleanQuestions(question.questions);
+        const summary = cleanLine(qs[0]?.prompt ?? question.title ?? question.prompt ?? '', 240);
+        add({
+          sessionId,
+          id: question.callId,
+          callId: question.callId,
+          kind: 'question',
+          questionState: question.state,
+          ...(summary ? {summary} : {}),
+          ...(qs.length ? {questions: qs} : {}),
+        });
       }
     }
-    for (const row of api.gateway.getPendingRemoteEvents?.() ?? []) {
+    for (const row of remoteEvents) {
       if (!validId(row?.agentId) || !['approval/request', 'user-questions/request'].includes(row.event)) continue;
+      if (isButlerId(row.agentId) || /^family[_-]/.test(row.agentId)) continue;
       const kind = row.event === 'approval/request' ? 'approval' : 'question';
-      if (![...pending.values()].some(item => item.sessionId === row.agentId && item.kind === kind)) {
-        add({sessionId: row.agentId, id: row.event, kind});
+      const req = isRecord(row.request) ? row.request : {};
+      const callId = validId(req.callId) ? req.callId : (validId(req.wait?.callId) ? req.wait.callId : undefined);
+      const approvalId = kind === 'approval' && validId(row.eventId) ? row.eventId : undefined;
+      const toolName = kind === 'approval' ? cleanLine(req.toolName ?? req.tool ?? req.name ?? '', 80) : '';
+      const rawDetail = kind === 'approval'
+        ? cleanLine(req.summary ?? req.reason ?? req.description ?? req.command ?? (isRecord(req.input) ? req.input.command ?? req.input.path ?? '' : ''), 260)
+        : '';
+      const qs = kind === 'question' ? cleanQuestions(req.questions) : [];
+      const summary = kind === 'approval'
+        ? cleanLine([toolName, rawDetail].filter(Boolean).join('：'), 260)
+        : cleanLine(qs[0]?.prompt ?? '', 240);
+      const existing = [...pending.values()].find(item => item.sessionId === row.agentId && item.kind === kind &&
+        (!callId || !item.callId || item.callId === callId));
+      const tracked = kind === 'approval' && !existing ? liveApprovals.get(row.agentId) : null;
+      if (existing) {
+        add({
+          ...existing,
+          ...(approvalId && !existing.approvalId ? {approvalId} : {}),
+          ...(callId && !existing.callId ? {callId} : {}),
+          ...(toolName && !existing.toolName ? {toolName} : {}),
+          ...(summary && !existing.summary ? {summary} : {}),
+          ...(qs.length && !(existing.questions?.length) ? {questions: qs} : {}),
+        });
+      } else if (tracked) {
+        add({
+          ...tracked,
+          ...(approvalId && !tracked.approvalId ? {approvalId} : {}),
+          ...(callId && !tracked.callId ? {callId} : {}),
+          ...(toolName && !tracked.toolName ? {toolName} : {}),
+          ...(summary && !tracked.summary ? {summary} : {}),
+        });
+      } else {
+        if (kind === 'approval' && !validId(approvalId) && !validId(callId)) continue;
+        add({
+          sessionId: row.agentId,
+          id: approvalId ?? callId ?? row.event,
+          ...(approvalId ? {approvalId} : {}),
+          ...(callId ? {callId} : {}),
+          kind,
+          ...(toolName ? {toolName} : {}),
+          ...(summary ? {summary} : {}),
+          ...(qs.length ? {questions: qs} : {}),
+        });
       }
     }
     const scoped = await Promise.all([...pending.values()].slice(0, 100).map(async item => {
-      try { return (await gatewaySession(item.sessionId, signal))?.live ? item : null; }
-      catch { return null; }
+      if (isButlerId(item.sessionId) || /^family[_-]/.test(item.sessionId)) return null;
+      if (item.kind === 'approval' && !validId(item.approvalId) && !validId(item.callId)) return null;
+      try {
+        const selected = await gatewaySession(item.sessionId, signal);
+        if (!selected?.live) return null;
+        const fallbackWs = cleanLine(selected.prepared?.grant?.label || (typeof selected.cwd === 'string' ? basename(selected.cwd) : ''), 80);
+        return !item.workspaceTitle && fallbackWs ? {...item, workspaceTitle: fallbackWs} : item;
+      } catch { return null; }
     }));
     const pendingInput = scoped.filter(Boolean);
     return {ok: true, foregroundSessionId: foregroundSessionId || null, pendingInput, needsInputSessionIds: [...new Set(pendingInput.map(row => row.sessionId))]};
@@ -142,6 +350,7 @@ export function createNativeMuseGateway({ctx, lifecycle, canRun, foregroundSessi
       (input.sessionId != null && !validId(input.sessionId)) ||
       (input.cwd != null && (typeof input.cwd !== 'string' || !input.cwd.startsWith('/'))) ||
       (input.butler != null && typeof input.butler !== 'boolean') ||
+      (input.agentPreset != null && !['standard', 'cordis'].includes(input.agentPreset)) ||
       (input.butler === true && input.sessionId != null && !isButlerId(input.sessionId)))) {
       return {ok: false, status: 400, error: '请提供会话与消息。'};
     }
@@ -158,6 +367,12 @@ export function createNativeMuseGateway({ctx, lifecycle, canRun, foregroundSessi
       if (input.cwd) return null;
       return {ok: false, status: 404, error: '当前会话不可访问。'};
     }
+    if (route === 'prompt' && isMobileWorkerId(input.sessionId)) {
+      const target = await gatewaySession(input.sessionId, signal);
+      if (target) return null;
+      if (input.cwd) return null;
+      return {ok: false, status: 404, error: '当前会话不可访问。'};
+    }
     if (route === 'prompt' && (input.sessionId || !input.cwd)) {
       const target = await gatewaySession(input.sessionId, signal);
       if (!target) return {ok: false, status: 404, error: '当前会话不可访问。'};
@@ -166,17 +381,21 @@ export function createNativeMuseGateway({ctx, lifecycle, canRun, foregroundSessi
     return null;
   }
 
-  async function prompt({sessionId, cwd, butler = false, text, operationId, signal, onEvent}) {
+  async function prompt({sessionId, cwd, butler = false, agentPreset = null, text, operationId, signal, onEvent}) {
     const api = await native();
     if (!api) return unavailable;
     if (!await canRun()) return noResult;
+    const presetOpt = agentPreset ? {agentPreset} : {};
     let selected;
     if (butler === true) {
       if (sessionId != null && !isButlerId(sessionId)) return noResult;
       selected = sessionId ? await gatewaySession(sessionId, signal) : null;
       if (!selected && cwd) selected = await createSession?.({cwd, sessionId, butler: true, signal});
+    } else if (isMobileWorkerId(sessionId)) {
+      selected = await gatewaySession(sessionId, signal);
+      if (!selected && cwd) selected = await createSession?.({cwd, sessionId, butler: false, ...presetOpt, signal});
     } else {
-      selected = !sessionId && cwd ? await createSession?.({cwd, signal}) : await gatewaySession(sessionId, signal);
+      selected = !sessionId && cwd ? await createSession?.({cwd, ...presetOpt, signal}) : await gatewaySession(sessionId, signal);
     }
     if (!selected || !await selected.allowed()) return noResult;
     const reply = await streamChat({sessionId: selected.foreground ? null : selected.id,
@@ -210,10 +429,11 @@ export function createNativeMuseGateway({ctx, lifecycle, canRun, foregroundSessi
     }
     if (!['approve', 'reject', 'deny'].includes(action)) return noResult;
     const recorded = selected.needs;
-    const targetId = callId ?? (recorded?.id === approvalId ? recorded?.callId : approvalId);
-    if (!validId(targetId) && !validId(approvalId)) return noResult;
+    const targetId = callId ?? (recorded?.id === approvalId ? recorded?.callId : (recorded?.callId ?? approvalId));
+    const effectiveApprovalId = approvalId ?? recorded?.id;
+    if (!validId(targetId) && !validId(effectiveApprovalId)) return noResult;
     return settleRemoteEvent(api, selected, signal, frame => frame.event === 'approval/request' && (
-      (validId(targetId) && frame.request?.callId === targetId) || frame.eventId === approvalId
+      (validId(targetId) && frame.request?.callId === targetId) || (validId(effectiveApprovalId) && frame.eventId === effectiveApprovalId)
     ), action === 'approve' ? 'allowed-once' : 'rejected');
   }
 

@@ -19,7 +19,9 @@ export function createMuseViews(React) {
     return h('header', {className: 'muse-topbar'},
       h('div', {className: 'muse-topbar-inner'},
         h('div', {className: 'muse-brand'},
-          h('span', {className: 'muse-brand-mark', 'aria-hidden': true}, h('span', {className: 'muse-brand-dot'})),
+          h('span', {className: 'muse-brand-mark', 'aria-hidden': true},
+            h('span', {className: 'muse-brand-dot'}),
+            h('span', {className: 'muse-brand-spark'})),
           h('span', {className: 'muse-brand-name'}, 'Dot'),
           h('span', {className: 'muse-mode-label', 'data-muse-mode': model.mode}, modeLabel)),
         h('nav', {className: 'muse-nav', 'aria-label': 'Dot 视图切换'},
@@ -34,12 +36,14 @@ export function createMuseViews(React) {
         h('div', {className: 'muse-topbar-right'},
           h('button', {
             type: 'button',
-            className: 'muse-ghost-btn',
+            className: `muse-ghost-btn muse-mobile-pill ${mobilePaired ? 'is-paired' : 'is-unpaired'}`,
             'data-muse-open-mobile-pair': true,
             onClick: () => onOpenMobilePair?.(true),
           },
-            h('span', {className: `muse-status-dot ${mobilePaired ? 'ok' : 'info'}`}),
-            mobilePaired ? 'iPhone 已连' : '连手机'),
+            mobilePaired
+              ? h('span', {className: 'muse-status-dot ok'})
+              : h('span', {className: 'muse-session-dot is-ai-inline', 'aria-hidden': true}),
+            mobilePaired ? '手机已连' : '装进手机'),
           h('button', {
             type: 'button',
             className: 'muse-ghost-btn',
@@ -140,6 +144,8 @@ export function createMuseViews(React) {
   function MuseMobilePairDialog({open, pair, loading = false, busy = false, onClose, onRotate}) {
     const dialogRef = React.useRef(null);
     const [copiedPin, setCopiedPin] = React.useState(false);
+    const [platform, setPlatform] = React.useState('ios');
+    const [alreadyInstalled, setAlreadyInstalled] = React.useState(false);
 
     React.useEffect(() => {
       const el = dialogRef.current;
@@ -151,7 +157,10 @@ export function createMuseViews(React) {
         if (typeof el.close === 'function') el.close();
         else el.removeAttribute('open');
       }
-      if (!open) setCopiedPin(false);
+      if (!open) {
+        setCopiedPin(false);
+        setAlreadyInstalled(false);
+      }
     }, [open]);
 
     const expLabel = React.useMemo(() => {
@@ -174,6 +183,11 @@ export function createMuseViews(React) {
       }
     };
 
+    const downloadQr = platform === 'ios' ? pair?.iosDownloadQr : pair?.androidDownloadQr;
+    const downloadUrl = platform === 'ios'
+      ? (pair?.iosDownloadUrl || 'https://apps.apple.com/app/id6835137129')
+      : (pair?.androidDownloadUrl || 'https://github.com/oxmumu3/dsh-project-companion/releases/latest');
+
     return h('dialog', {
       ref: dialogRef,
       className: 'muse-dialog muse-mobile-pair-dialog',
@@ -187,8 +201,8 @@ export function createMuseViews(React) {
     },
       h('header', {className: 'muse-dialog-head'},
         h('div', null,
-          h('h2', {className: 'muse-dialog-title'}, '把 Dot 装进 iPhone'),
-          h('p', {className: 'muse-sheet-sub'}, pair?.deviceName ? `${pair.deviceName} · 端到端加密直连` : '无需账号 · 同 Wi-Fi 或 5G 即连')),
+          h('h2', {className: 'muse-dialog-title'}, '把 Dot 装进手机（iOS / Android）'),
+          h('p', {className: 'muse-sheet-sub'}, pair?.deviceName ? `${pair.deviceName} · 局域网 / 出门 5G 加密直连` : '无需账号 · 支持 iOS 与 Android')),
         h('button', {
           type: 'button',
           className: 'muse-btn-outline',
@@ -199,49 +213,106 @@ export function createMuseViews(React) {
         loading && !pair
           ? h('p', {className: 'muse-pair-loading'}, '正在生成 6 位动态配对码与二维码…')
           : pair
-            ? h('div', {className: 'muse-pair-layout'},
-              h('div', {className: 'muse-pair-qr-col'},
-                h('div', {className: 'muse-pair-qr-box', 'data-muse-mobile-qr': true},
-                  h('svg', {
-                    viewBox: pair.qrViewBox || '0 0 64 64',
-                    className: 'muse-pair-qr-svg',
-                    role: 'img',
-                    'aria-label': 'iPhone DSH Dot 扫码配对二维码',
-                  },
-                    h('rect', {width: '100%', height: '100%', fill: 'white'}),
-                    h('path', {d: pair.qrPathD || '', stroke: 'transparent', fill: '#111111'}))),
-                h('p', {className: 'muse-pair-qr-caption'}, '在手机点「扫码」对准这里')),
-              h('div', {className: 'muse-pair-code-col'},
-                h('div', {className: 'muse-pair-code-meta'},
-                  h('span', {className: 'muse-pair-eyebrow'}, '6 位动态配对码'),
-                  h('span', {className: 'muse-section-note'}, expLabel)),
-                h('div', {
-                  className: 'muse-pair-pin',
-                  'data-muse-mobile-pin': pair.pin,
-                }, pair.pinFormatted || pair.pin),
-                h('div', {className: 'muse-pair-code-actions'},
+            ? h('div', {className: 'muse-pair-dual-grid'},
+              h('section', {className: `muse-pair-step-col${alreadyInstalled ? ' is-dimmed' : ''}`, 'aria-label': '第一步：下载手机端'},
+                h('div', {className: 'muse-pair-step-head'},
+                  h('h3', {className: 'muse-pair-step-title'}, '① 还没装手机 App？先扫这里下载')),
+                h('div', {className: 'muse-platform-tabs', role: 'tablist', 'aria-label': '选择手机平台'},
                   h('button', {
                     type: 'button',
-                    className: 'muse-btn-link',
-                    'data-muse-mobile-rotate': true,
-                    disabled: busy || loading,
-                    onClick: () => onRotate?.(),
-                  }, '换一个新码'),
+                    role: 'tab',
+                    'aria-selected': platform === 'ios',
+                    'data-muse-download-platform': 'ios',
+                    className: `muse-platform-tab${platform === 'ios' ? ' active' : ''}`,
+                    onClick: () => setPlatform('ios'),
+                  }, 'iOS · App Store'),
                   h('button', {
                     type: 'button',
-                    className: 'muse-btn-link',
-                    onClick: handleCopyPin,
-                  }, copiedPin ? '已复制 6 位码' : '复制 6 位码')),
-                h('div', {className: 'muse-pair-routes'},
-                  h('span', {className: 'muse-pair-route-item'},
-                    h('span', {className: `muse-status-dot ${pair.bridgeActive ? 'ok' : 'info'}`}),
-                    pair.bridgeActive ? '局域网直连已就绪' : '正在准备局域网直连'),
-                  h('span', {className: 'muse-pair-route-item'},
-                    h('span', {className: `muse-status-dot ${pair.tunnelReady ? 'ok' : 'info'}`}),
-                    pair.tunnelReady ? '出门 5G 加密隧道已就绪' : '同 Wi-Fi 下无需公网隧道即可配对')),
-                h('ol', {className: 'muse-pair-steps'},
-                  h('li', null, '在 iPhone 打开 DSH Dot，点「扫码」扫左侧二维码，或手动输入上方 6 位数字。'),
-                  h('li', null, '不用注册账号、不用打开终端；配对后同 Wi-Fi 与出门 5G 会自动无感重连。'))))
+                    role: 'tab',
+                    'aria-selected': platform === 'android',
+                    'data-muse-download-platform': 'android',
+                    className: `muse-platform-tab${platform === 'android' ? ' active' : ''}`,
+                    onClick: () => setPlatform('android'),
+                  }, 'Android · 直装 APK')),
+                h('div', {className: 'muse-download-qr-wrap', 'data-muse-download-qr': platform},
+                  downloadQr?.qrPathD
+                    ? h('div', {className: 'muse-download-qr-box'},
+                      h('svg', {
+                        viewBox: downloadQr.qrViewBox || '0 0 64 64',
+                        className: 'muse-pair-qr-svg',
+                        role: 'img',
+                        'aria-label': platform === 'ios' ? 'iPhone App Store 下载二维码' : 'Android 直装 APK 下载二维码',
+                      },
+                        h('rect', {width: '100%', height: '100%', fill: 'white'}),
+                        h('path', {d: downloadQr.qrPathD, stroke: 'transparent', fill: '#111111'})))
+                    : h('p', {className: 'muse-pair-qr-caption'}, downloadUrl),
+                  h('p', {className: 'muse-pair-qr-caption'},
+                    platform === 'ios'
+                      ? '用 iPhone 相机扫码直达 App Store'
+                      : '用手机浏览器扫码下载官方签名 APK（无需 Google Play）')),
+                h('label', {className: 'muse-installed-toggle'},
+                  h('input', {
+                    type: 'checkbox',
+                    'data-muse-mobile-installed-toggle': true,
+                    checked: alreadyInstalled,
+                    onChange: event => setAlreadyInstalled(event.target.checked),
+                  }),
+                  h('span', null, '我手机已装好 DSH Dot'))),
+              h('section', {className: 'muse-pair-step-col', 'aria-label': '第二步：扫码或输码连上电脑'},
+                h('div', {className: 'muse-pair-step-head'},
+                  h('h3', {className: 'muse-pair-step-title'}, '② 打开手机 App，扫此码 10 秒连上')),
+                h('div', {className: 'muse-pair-layout'},
+                  h('div', {className: 'muse-pair-qr-col'},
+                    h('div', {className: 'muse-pair-qr-box', 'data-muse-mobile-qr': true},
+                      h('svg', {
+                        viewBox: pair.qrViewBox || '0 0 64 64',
+                        className: 'muse-pair-qr-svg',
+                        role: 'img',
+                        'aria-label': '手机 DSH Dot 扫码配对二维码',
+                      },
+                        h('rect', {width: '100%', height: '100%', fill: 'white'}),
+                        h('path', {d: pair.qrPathD || '', stroke: 'transparent', fill: '#111111'}))),
+                    h('p', {className: 'muse-pair-qr-caption'}, '在手机点「扫码」对准这里')),
+                  h('div', {className: 'muse-pair-code-col'},
+                    h('div', {className: 'muse-pair-code-meta'},
+                      h('span', {className: 'muse-pair-eyebrow'}, '6 位动态配对码'),
+                      h('span', {className: 'muse-section-note'}, expLabel)),
+                    h('div', {
+                      className: 'muse-pair-pin',
+                      'data-muse-mobile-pin': pair.pin,
+                    }, pair.pinFormatted || pair.pin),
+                    h('div', {className: 'muse-pair-code-actions'},
+                      h('button', {
+                        type: 'button',
+                        className: 'muse-btn-link',
+                        'data-muse-mobile-rotate': true,
+                        disabled: busy || loading,
+                        onClick: () => onRotate?.(),
+                      }, '换一个新码'),
+                      h('button', {
+                        type: 'button',
+                        className: 'muse-btn-link',
+                        onClick: handleCopyPin,
+                      }, copiedPin ? '已复制 6 位码' : '复制 6 位码')),
+                    h('div', {className: 'muse-pair-routes'},
+                      h('span', {className: 'muse-pair-route-item'},
+                        h('span', {className: `muse-status-dot ${pair.bridgeActive ? 'ok' : 'info'}`}),
+                        pair.bridgeActive ? '局域网直连已就绪' : '正在准备局域网直连'),
+                      pair.tailscaleUrl
+                        ? h('span', {className: 'muse-pair-route-item'},
+                          h('span', {className: 'muse-status-dot ok'}),
+                          'Tailscale 私有直连已就绪')
+                        : null,
+                      h('span', {className: 'muse-pair-route-item'},
+                        h('span', {className: `muse-status-dot ${pair.tunnelReady ? 'ok' : 'info'}`}),
+                        pair.tunnelReady
+                          ? '出门 5G 加密隧道已就绪'
+                          : pair.tailscaleUrl
+                            ? '已识别 Tailscale 跨网直连（公网隧道备援准备中）'
+                            : '出门 5G 加密隧道后台准备中（同 Wi-Fi 可先扫码）')),
+                    h('ol', {className: 'muse-pair-steps'},
+                      h('li', null, '在手机（iOS / Android）打开 DSH Dot，点「扫码」对准左侧二维码，或手动输入上方 6 位数字。'),
+                      h('li', null, '不用注册账号、不用打开终端；配对后同 Wi-Fi 与出门 5G 会自动无感重连。'))))))
             : h('p', {className: 'muse-pair-loading'}, '暂时没能读取到配对码，请点右侧按钮重试。')),
       h('footer', {className: 'muse-dialog-foot'},
         h('span', {className: 'muse-section-note'}, pair?.paired ? `已有 ${pair.pairedCount || 1} 台手机配对过` : '仅在主动确认时开放本机只读投影'),
@@ -514,6 +585,105 @@ export function createMuseViews(React) {
       expanded && detail ? h('p', {className: 'muse-hairline-sub muse-day-expanded'}, detail) : null);
   }
 
+  function MuseDayZeroWorkspaceCard({onboarding}) {
+    const items = Array.isArray(onboarding?.items) ? onboarding.items : [];
+    const selectedIds = Array.isArray(onboarding?.selectedIds) ? onboarding.selectedIds : [];
+    const query = onboarding?.query || '';
+    const expanded = onboarding?.expanded === true;
+    const isFixture = row => /fixtures?/i.test(String(row?.disambiguator || '') + ' ' + String(row?.label || ''));
+    const ordered = [...items]
+      .filter(row => query.trim() || !isFixture(row))
+      .sort((a, b) => (Number(b.sessionCount || 0) - Number(a.sessionCount || 0)));
+    const listSource = ordered.length ? ordered : items;
+    const visible = expanded || query.trim() ? listSource : listSource.slice(0, 6);
+    const remainingCount = Math.max(0, listSource.length - visible.length);
+
+    return h('section', {className: 'muse-day0-card', 'data-muse-day0-workspaces': true, 'aria-label': '选择关注工作区'},
+      h('div', {className: 'muse-day0-head'},
+        h('div', null,
+          h('span', {className: 'muse-day0-step-tag'}, '步骤 1 / 2 · 本地工作区'),
+          h('h2', {className: 'muse-day0-title'}, '选几个你想让 Dot 盯住的工作区'),
+          h('p', {className: 'muse-day0-sub'}, '仅只读授权目录内的进度与说明；勾选后立即消化出初见简报，未勾选的目录绝不触碰。'))),
+      h('div', {className: 'muse-day0-toolbar'},
+        h('input', {
+          type: 'search',
+          className: 'muse-input',
+          'aria-label': '搜索工作区',
+          placeholder: '搜索工作区名称…',
+          value: query,
+          disabled: onboarding?.saving,
+          onChange: event => onboarding?.onQueryChange?.(event.target.value),
+          onKeyDown: event => {
+            if (event.key === 'Enter') {
+              event.preventDefault();
+              onboarding?.onSearch?.(query);
+            }
+          },
+        }),
+        onboarding?.canPick
+          ? h('button', {
+            ref: onboarding.pickerBtnRef,
+            type: 'button',
+            className: 'muse-btn-outline',
+            'data-muse-day0-add-folder': true,
+            disabled: onboarding?.saving,
+            onClick: () => onboarding?.onTogglePicker?.(),
+          }, '+ 添加本地文件夹…')
+          : null,
+        items.length > 0
+          ? h('button', {
+            type: 'button',
+            className: 'muse-btn-link',
+            disabled: onboarding?.saving,
+            onClick: () => onboarding?.onSelectAll?.(),
+          }, selectedIds.length >= listSource.length && listSource.length > 0 ? '清空已选' : '全选')
+          : null),
+      onboarding?.canPick ? onboarding?.renderFolderPicker?.() : null,
+      onboarding?.error ? h('p', {className: 'muse-notice-line', role: 'alert'}, onboarding.error) : null,
+      onboarding?.loading && items.length === 0
+        ? h('p', {className: 'muse-rail-empty', role: 'status'}, '正在读取本机已登记的工作区…')
+        : visible.length > 0
+          ? h('div', {className: 'muse-day0-list'},
+            ...visible.map(row => h('label', {key: row.id, className: 'muse-day0-row', 'data-muse-day0-row': row.id},
+              h('input', {
+                type: 'checkbox',
+                checked: selectedIds.includes(row.id),
+                disabled: onboarding?.saving,
+                onChange: () => onboarding?.onToggle?.(row.id),
+              }),
+              h('span', {className: 'muse-day0-row-main'},
+                h('span', {className: 'muse-day0-row-name'}, row.label),
+                row.disambiguator
+                  ? h('span', {className: 'muse-day0-row-meta'}, ` · ${row.disambiguator}`)
+                  : null),
+              h('span', {className: 'muse-day0-row-meta'}, `${row.sessionCount ?? 0} 个会话`))))
+          : h('p', {className: 'muse-rail-empty'},
+            query.trim() ? '没有匹配的工作区，换个关键词或点「添加本地文件夹…」。' : '还没有发现已登记的工作区，可点上方「添加本地文件夹…」或先跳过直接连手机。'),
+      remainingCount > 0
+        ? h('button', {
+          type: 'button',
+          className: 'muse-btn-link',
+          style: {marginTop: 6},
+          onClick: () => onboarding?.onExpandAll?.(),
+        }, `展开全部 ${listSource.length} 个工作区 ▾`)
+        : null,
+      h('div', {className: 'muse-day0-foot'},
+        h('button', {
+          type: 'button',
+          className: 'muse-btn-primary',
+          'data-muse-day0-confirm': true,
+          disabled: onboarding?.saving || selectedIds.length === 0,
+          onClick: () => onboarding?.onConfirm?.(),
+        }, onboarding?.saving ? '正在消化工作区…' : `确认授权并立即消化（${selectedIds.length}）→`),
+        h('button', {
+          type: 'button',
+          className: 'muse-btn-link',
+          'data-muse-day0-skip': true,
+          disabled: onboarding?.saving,
+          onClick: () => onboarding?.onSkip?.(),
+        }, '先跳过，直接连手机')));
+  }
+
   function MuseTodayView({
     model,
     busy,
@@ -527,6 +697,12 @@ export function createMuseViews(React) {
     onOpenWorkspacePicker,
     onOpenTab,
     onMuseAct,
+    onOpenMobilePair,
+    workspaceOnboarding = null,
+    mobileHeroDismissed = false,
+    onDismissMobileHero,
+    contextHintDismissed = false,
+    onDismissContextHint,
   }) {
     const visibleFolded = model.folded.slice(0, 3);
     const hiddenFolded = model.folded.slice(3);
@@ -537,6 +713,10 @@ export function createMuseViews(React) {
       eventCount ? `${eventCount} 场日程` : '',
       ordinaryCount ? `${ordinaryCount} 件在办` : '',
     ].filter(Boolean);
+    const showDay0 = Boolean(workspaceOnboarding?.needed && !workspaceOnboarding?.skipped);
+    const showMobileHero = Boolean(model.mobile && !model.mobile.paired && !mobileHeroDismissed);
+    const hasAuthorizedWorkspaces = model.mountedWorkspaces.length > 0 || model.today.dots.length > 0;
+    const showContextHint = Boolean(!showDay0 && !contextHintDismissed && hasAuthorizedWorkspaces);
 
     return h('div', {className: 'muse-stage'},
       h('section', {className: 'muse-hero'},
@@ -566,9 +746,43 @@ export function createMuseViews(React) {
         : null,
       h('div', {className: 'muse-grid'},
         h('div', {className: 'muse-col-main'},
+          showDay0 ? h(MuseDayZeroWorkspaceCard, {onboarding: workspaceOnboarding}) : null,
+          showMobileHero
+            ? h('section', {className: 'muse-mobile-hero', 'data-muse-mobile-hero': true, 'aria-label': '把 Dot 装进手机'},
+              h('div', {className: 'muse-mobile-hero-copy'},
+                h('div', {className: 'muse-mobile-hero-kicker'},
+                  h('span', {className: 'muse-session-dot is-ai-inline', 'aria-hidden': true}),
+                  h('span', null, showDay0 ? '步骤 2 / 2 · 随身端' : '把 Dot 装进手机')),
+                h('h2', {className: 'muse-mobile-hero-title'}, '出门在外，手机也能随时盯住桌面进度'),
+                h('p', {className: 'muse-mobile-hero-sub'}, '支持 iOS App Store 与 Android 直装 APK · 局域网与出门 5G 加密直连，无需注册账号。')),
+              h('div', {className: 'muse-mobile-hero-actions'},
+                h('button', {
+                  type: 'button',
+                  className: 'muse-btn-primary',
+                  'data-muse-hero-pair-btn': true,
+                  onClick: () => onOpenMobilePair?.(true),
+                }, '扫码下载并连接手机'),
+                onDismissMobileHero
+                  ? h('button', {
+                    type: 'button',
+                    className: 'muse-btn-link',
+                    'data-muse-hero-dismiss': true,
+                    onClick: () => onDismissMobileHero(),
+                  }, '暂不连接')
+                  : null))
+            : null,
           model.focus?.session
             ? h(SessionFocus, {session: model.focus.session, busy, onOpenSession, onMuseAct})
             : h(FocusCard, {focus: model.focus, busy, onAction, onSaveDraft, onAsk}),
+          showContextHint
+            ? h('div', {className: 'muse-context-hint', 'data-muse-context-hint': true},
+              h('span', null, '想让 Dot 顺手盯着日程、邮件或笔记？以后随时去「连接」页按需授权 Google 三件套 / flomo / 滴答清单 / 微信。'),
+              h('div', {className: 'muse-hairline-actions'},
+                h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onOpenTab?.('connections')}, '去连接页看看 →'),
+                onDismissContextHint
+                  ? h('button', {type: 'button', className: 'muse-btn-link muse-dismiss', 'aria-label': '收起提示', onClick: () => onDismissContextHint()}, '×')
+                  : null))
+            : null,
           model.folded.length > 0
             ? h('section', {className: 'muse-section', 'aria-label': '顺手排队的事项'},
               h('div', {className: 'muse-section-head'},
@@ -697,9 +911,21 @@ export function createMuseViews(React) {
             ...summary.map(item => h(SessionStatus, {key: item.status, session: {...item, statusLabel: `${counts[item.status]} ${item.label}`}})))
           : null),
       model.sessionGroups.length
-        ? model.sessionGroups.map(group => h('section', {key: group.workspaceTitle, className: 'muse-session-group'},
-          h('h2', {className: 'muse-section-title'}, `工作区 ${group.workspaceTitle}`),
-          ...group.items.map(session => h(SessionRow, {key: session.id, session, busy, onOpenSession, onMuseAct}))))
+        ? model.sessionGroups.map((group, index) => {
+          const activeCount = group.items.filter(s => ['wait', 'run', 'prebake'].includes(s.status)).length;
+          const defaultOpen = index < 3 || activeCount > 0;
+          return h('details', {
+            key: group.workspaceTitle,
+            className: 'muse-session-group muse-session-group-details',
+            'data-muse-session-group': group.workspaceTitle,
+            open: defaultOpen,
+          },
+            h('summary', {className: 'muse-session-group-summary'},
+              h('span', {className: 'muse-session-group-title'}, `工作区 ${group.workspaceTitle}`),
+              h('span', {className: 'muse-session-group-meta'},
+                activeCount ? `${activeCount} 进行中 · 共 ${group.items.length} 项` : `${group.items.length} 项`)),
+            ...group.items.map(session => h(SessionRow, {key: session.id, session, busy, onOpenSession, onMuseAct})));
+        })
         : h('p', {className: 'muse-rail-empty'}, '眼下没有在办会话。'),
       h('details', {className: 'muse-more-disclosure', 'data-muse-session-archive': true},
         h('summary', null, `查看已办妥与全部历史会话（${model.archivedSessions.length}）`),
@@ -1056,7 +1282,24 @@ export function createMuseViews(React) {
           : null));
   }
 
-  function MuseConnectionsView({model, busy, onMuseAct, onOpenBrief, onOpenMobilePair, onOpenWorkspacePicker, renderConnectionsHost}) {
+  function MuseConnectionsView({
+    model,
+    busy,
+    connectorAuth = null,
+    onStartConnectorAuth,
+    googleMcp = null,
+    legacyGoogleConfigured = false,
+    googleMcpAuth = null,
+    googleMcpBusy = false,
+    onStartGoogleMcpAuth,
+    onToggleGoogleMcpService,
+    onDisconnectGoogleMcpAccount,
+    onMuseAct,
+    onOpenBrief,
+    onOpenMobilePair,
+    onOpenWorkspacePicker,
+    renderConnectionsHost,
+  }) {
     const times = [...new Set(['07:30', '08:00', '08:30', '09:00', '10:00', '12:30', '18:00', '21:00', model.digest.dailyTime])].sort();
     const deliveryModes = [
       {value: 'wechat_and_desktop', label: '桌面和微信一起提醒'},
@@ -1077,34 +1320,142 @@ export function createMuseViews(React) {
       {id: 'full_local', label: '已授权目录内的工作背景'},
       {id: 'curated_only', label: '工作区记忆文件'},
     ];
-    const renderRow = row => h('div', {key: row.id, className: 'muse-source-row', 'data-muse-connector': row.id},
-      h('div', {className: 'muse-hairline-main'},
-        h('div', {className: 'muse-hairline-title'}, row.title),
-        row.id === 'workspace_grants' && model.mountedWorkspaces.length > 0
-          ? h('p', {className: 'muse-hairline-sub'}, `已授权 ${model.mountedWorkspaces.join(' · ')}`)
-          : row.subtitle ? h('p', {className: 'muse-hairline-sub'}, row.subtitle) : null,
-        row.boundaryNote ? h('p', {className: 'muse-hairline-sub'}, row.boundaryNote) : null,
-        row.id === 'workspace_grants' ? h('div', {className: 'muse-hairline-actions muse-context-modes'},
-          ...modeOptions.map(option => h('button', {
-            key: option.id,
+    const fmtRemaining = seconds => {
+      const s = Math.max(0, Number(seconds) || 0);
+      return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+    };
+    const renderAuthFeedback = row => {
+      if (connectorAuth?.id !== row.id) return null;
+      if (connectorAuth.phase === 'waiting' && connectorAuth.url) {
+        return h('p', {className: 'muse-notice-line info', role: 'status', 'data-muse-connector-auth-waiting': row.id},
+          h('span', null, `已在浏览器打开 ${connectorAuth.label} 授权（剩余 ${fmtRemaining(connectorAuth.remaining)}）· `),
+          h('a', {href: connectorAuth.url, target: '_blank', rel: 'noopener noreferrer'}, '没弹出？点此打开'),
+          row.id === 'google_suite'
+            ? [h('span', {key: 'sep'}, ' · '), h('a', {key: 'priv', href: 'https://oxmumu3.github.io/dsh-project-companion/privacy.html', target: '_blank', rel: 'noopener noreferrer'}, '隐私与数据隔离说明')]
+            : null);
+      }
+      if (connectorAuth.phase === 'error' && connectorAuth.message) {
+        return h('p', {className: 'muse-notice-line', role: 'alert', 'data-muse-connector-auth-error': row.id}, connectorAuth.message);
+      }
+      return null;
+    };
+    const hasMcpGoogleCard = Boolean(googleMcp || typeof onStartGoogleMcpAuth === 'function');
+    const mcpAccounts = Array.isArray(googleMcp?.accounts) ? googleMcp.accounts : [];
+    const renderGoogleMcpCard = () => {
+      if (!hasMcpGoogleCard) return null;
+      const ctaLabel = googleMcpAuth?.phase === 'starting'
+        ? '打开中…'
+        : googleMcpAuth?.phase === 'waiting'
+          ? '等待授权…'
+          : mcpAccounts.length > 0
+            ? '+ 添加账号'
+            : '连接 Google 账号';
+      return h('div', {className: 'muse-gws-card', 'data-muse-google-mcp-card': true},
+        h('div', {className: 'muse-gws-head'},
+          h('div', {className: 'muse-hairline-main'},
+            h('div', {className: 'muse-hairline-title'}, 'Google Workspace'),
+            h('p', {className: 'muse-hairline-sub'},
+              h('span', null, '基于 Google 官方 MCP · 多账号隔离 · 读取自动同步，写入需你确认 · '),
+              h('a', {href: 'https://dot.finvo.ai/mcp-privacy.html', target: '_blank', rel: 'noopener noreferrer'}, '隐私与数据隔离说明'))),
+          h('button', {
             type: 'button',
-            className: model.contextMode === option.id ? 'muse-chip active' : 'muse-chip',
-            'aria-pressed': model.contextMode === option.id,
-            'data-muse-context-mode': option.id,
-            disabled: busy || row.canToggle !== true || model.contextMode === option.id,
-            onClick: () => onMuseAct?.({action: 'connector_toggle', id: row.id, contextMode: option.id}),
-          }, option.label))) : null),
-      row.canToggle === true && row.group !== 'iphone_system' && row.id !== 'workspace_grants'
-        ? h('button', {
-          type: 'button',
-          className: 'muse-btn-outline muse-compact-button',
-          'data-muse-connector-toggle': row.id,
-          'aria-label': `${row.enabled ? '停用' : '启用'} ${row.title}`,
-          'aria-pressed': row.enabled === true,
-          disabled: busy,
-          onClick: () => onMuseAct?.({action: 'connector_toggle', id: row.id, enabled: !row.enabled}),
-        }, row.statusText || (row.enabled ? '已开启' : '未启用'))
-        : h('span', {className: 'muse-section-note'}, row.statusText || (row.enabled ? '已开启' : row.known ? '未启用' : '在 iPhone 查看')));
+            className: mcpAccounts.length > 0 ? 'muse-btn-outline muse-compact-button' : 'muse-btn-primary muse-compact-button',
+            'data-muse-google-mcp-connect': true,
+            disabled: busy || googleMcpBusy || googleMcpAuth?.phase === 'starting',
+            onClick: () => onStartGoogleMcpAuth?.({addAccount: mcpAccounts.length > 0}),
+          }, ctaLabel)),
+        mcpAccounts.length === 0 && legacyGoogleConfigured
+          ? h('p', {className: 'muse-notice-line info muse-gws-legacy-note', 'data-muse-google-mcp-legacy-hint': true},
+            '检测到旧版只读连接，点右上角「连接 Google 账号」即可升级到官方 Google Workspace MCP。')
+          : null,
+        googleMcpAuth?.phase === 'waiting' && googleMcpAuth.url
+          ? h('p', {className: 'muse-notice-line info', role: 'status', 'data-muse-google-mcp-waiting': true},
+            h('span', null, `已在浏览器打开 Google 账号授权（剩余 ${fmtRemaining(googleMcpAuth.remaining)}）· `),
+            h('a', {href: googleMcpAuth.url, target: '_blank', rel: 'noopener noreferrer'}, '没弹出？点此打开'),
+            h('span', null, ' · '),
+            h('a', {href: 'https://dot.finvo.ai/mcp-privacy.html', target: '_blank', rel: 'noopener noreferrer'}, '隐私与数据隔离说明'))
+          : null,
+        googleMcpAuth?.phase === 'error' && googleMcpAuth.message
+          ? h('p', {className: 'muse-notice-line', role: 'alert', 'data-muse-google-mcp-error': true}, googleMcpAuth.message)
+          : null,
+        mcpAccounts.length > 0
+          ? h('div', {className: 'muse-gws-accounts'},
+            ...mcpAccounts.map(account => h('div', {key: account.id, className: 'muse-gws-account', 'data-muse-google-mcp-account': account.id},
+              h('div', {className: 'muse-gws-account-head'},
+                h('div', {className: 'muse-gws-identity'},
+                  h('span', {className: 'muse-hairline-title'}, account.email),
+                  h('span', {className: 'muse-gws-badge'}, '已连接')),
+                h('div', {className: 'muse-hairline-actions'},
+                  h('button', {
+                    type: 'button',
+                    className: 'muse-btn-link',
+                    'data-muse-google-mcp-reauth': account.id,
+                    disabled: busy || googleMcpBusy || googleMcpAuth?.phase === 'starting',
+                    onClick: () => onStartGoogleMcpAuth?.({loginHint: account.email}),
+                  }, '重新授权'),
+                  h('button', {
+                    type: 'button',
+                    className: 'muse-btn-link danger',
+                    'data-muse-google-mcp-disconnect': account.id,
+                    disabled: busy || googleMcpBusy,
+                    onClick: () => onDisconnectGoogleMcpAccount?.(account.id),
+                  }, '断开'))),
+              h('div', {className: 'muse-gws-chips', role: 'group', 'aria-label': `${account.email} 可用服务`},
+                ...(account.services || []).map(srv => h('button', {
+                  key: srv.id,
+                  type: 'button',
+                  className: srv.enabled ? 'muse-chip active' : 'muse-chip',
+                  'data-muse-google-mcp-service': `${account.id}:${srv.id}`,
+                  'aria-pressed': srv.enabled === true,
+                  disabled: busy || googleMcpBusy || !srv.granted,
+                  title: srv.granted ? `${srv.label}：${srv.enabled ? '已开启' : '已关闭'}` : `未授予 ${srv.label} 权限，请点击重新授权`,
+                  onClick: () => onToggleGoogleMcpService?.(account.id, srv.id, !srv.enabled),
+                }, srv.label))))))
+          : null);
+    };
+
+    const renderRow = row => {
+      const rowAuth = connectorAuth?.id === row.id ? connectorAuth : null;
+      const authLabel = rowAuth?.phase === 'starting' ? '打开中…' : rowAuth?.phase === 'waiting' ? '等待授权…' : '连接';
+      return h('div', {key: row.id, className: 'muse-source-row', 'data-muse-connector': row.id},
+        h('div', {className: 'muse-hairline-main'},
+          h('div', {className: 'muse-hairline-title'}, row.title),
+          row.id === 'workspace_grants' && model.mountedWorkspaces.length > 0
+            ? h('p', {className: 'muse-hairline-sub'}, `已授权 ${model.mountedWorkspaces.join(' · ')}`)
+            : row.subtitle ? h('p', {className: 'muse-hairline-sub'}, row.subtitle) : null,
+          row.boundaryNote ? h('p', {className: 'muse-hairline-sub'}, row.boundaryNote) : null,
+          renderAuthFeedback(row),
+          row.id === 'workspace_grants' ? h('div', {className: 'muse-hairline-actions muse-context-modes'},
+            ...modeOptions.map(option => h('button', {
+              key: option.id,
+              type: 'button',
+              className: model.contextMode === option.id ? 'muse-chip active' : 'muse-chip',
+              'aria-pressed': model.contextMode === option.id,
+              'data-muse-context-mode': option.id,
+              disabled: busy || row.canToggle !== true || model.contextMode === option.id,
+              onClick: () => onMuseAct?.({action: 'connector_toggle', id: row.id, contextMode: option.id}),
+            }, option.label))) : null),
+        row.group === 'external_apps' && row.connected !== true && typeof onStartConnectorAuth === 'function'
+          ? h('button', {
+            type: 'button',
+            className: 'muse-btn-outline muse-compact-button',
+            'data-muse-connector-auth': row.id,
+            'aria-label': `连接 ${row.title}`,
+            disabled: busy || rowAuth?.phase === 'starting',
+            onClick: () => onStartConnectorAuth(row.id),
+          }, authLabel)
+          : row.canToggle === true && row.group !== 'iphone_system' && row.id !== 'workspace_grants'
+            ? h('button', {
+              type: 'button',
+              className: 'muse-btn-outline muse-compact-button',
+              'data-muse-connector-toggle': row.id,
+              'aria-label': `${row.enabled ? '暂停' : '开启'} ${row.title}`,
+              'aria-pressed': row.enabled === true,
+              disabled: busy,
+              onClick: () => onMuseAct?.({action: 'connector_toggle', id: row.id, enabled: !row.enabled}),
+            }, row.enabled ? '已开启' : '已暂停')
+            : h('span', {className: 'muse-section-note'}, row.statusText || (row.enabled ? '已开启' : row.known ? '已暂停' : '在手机查看')));
+    };
 
     return h('div', {className: 'muse-stage-narrow'},
       h('section', {className: 'muse-hero'},
@@ -1195,19 +1546,22 @@ export function createMuseViews(React) {
       group.id === 'iphone_system'
         ? h('div', {className: 'muse-source-row muse-mobile-pair-row', 'data-muse-mobile-connection-row': true},
           h('div', {className: 'muse-hairline-main'},
-            h('div', {className: 'muse-hairline-title'}, paired ? `已配对 ${pairCount} 台 iPhone` : 'iPhone 尚未配对'),
-            h('div', {className: 'muse-hairline-sub'}, '系统权限在 iPhone 上管理，原始数据留在手机。')),
+            h('div', {className: 'muse-hairline-title'}, paired ? `已配对 ${pairCount} 台手机` : '手机尚未配对'),
+            h('div', {className: 'muse-hairline-sub'}, '系统权限在手机端管理（iOS / Android），原始数据留在手机。')),
           h('button', {
             type: 'button',
             className: 'muse-btn-outline',
             'data-muse-conn-mobile-pair': true,
             disabled: busy,
             onClick: () => onOpenMobilePair?.(true),
-          }, paired ? '添加设备' : '获取配对码')) : null,
-      ...group.items.map(renderRow),
+          }, paired ? '添加新手机' : '下载并配对手机')) : null,
+      ...group.items
+        .filter(row => !(group.id === 'external_apps' && hasMcpGoogleCard && row.id === 'google_suite'))
+        .map(renderRow),
+      group.id === 'external_apps' ? renderGoogleMcpCard() : null,
       group.id === 'external_apps' && renderConnectionsHost
         ? h('details', {className: 'muse-more-disclosure'},
-          h('summary', null, '管理账号授权与微信扫码'),
+          h('summary', null, '管理工作区目录与微信扫码'),
           renderConnectionsHost())
         : null)));
   }
@@ -1363,6 +1717,20 @@ export function createMuseViews(React) {
     mobilePairLoading = false,
     onOpenMobilePair,
     onRotateMobilePair,
+    workspaceOnboarding = null,
+    mobileHeroDismissed = false,
+    onDismissMobileHero,
+    contextHintDismissed = false,
+    onDismissContextHint,
+    connectorAuth = null,
+    onStartConnectorAuth,
+    googleMcp = null,
+    legacyGoogleConfigured = false,
+    googleMcpAuth = null,
+    googleMcpBusy = false,
+    onStartGoogleMcpAuth,
+    onToggleGoogleMcpService,
+    onDisconnectGoogleMcpAccount,
   }) {
     const scrollRef = React.useRef(null);
     const [prebakeDetailId, setPrebakeDetailId] = React.useState(null);
@@ -1409,6 +1777,12 @@ export function createMuseViews(React) {
             onMuseAct,
             onOpenWorkspacePicker,
             onOpenTab: onTab,
+            onOpenMobilePair,
+            workspaceOnboarding,
+            mobileHeroDismissed,
+            onDismissMobileHero,
+            contextHintDismissed,
+            onDismissContextHint,
           })
           : tab === 'threads'
             ? h(MuseThreadsView, {model, onAsk, busy, onMuseAct, onOpenSession: selectSession})
@@ -1424,6 +1798,15 @@ export function createMuseViews(React) {
               : h(MuseConnectionsView, {
                 model,
                 busy,
+                connectorAuth,
+                onStartConnectorAuth,
+                googleMcp,
+                legacyGoogleConfigured,
+                googleMcpAuth,
+                googleMcpBusy,
+                onStartGoogleMcpAuth,
+                onToggleGoogleMcpService,
+                onDisconnectGoogleMcpAccount,
                 onMuseAct,
                 onOpenBrief: onBriefOpen,
                 onOpenMobilePair,

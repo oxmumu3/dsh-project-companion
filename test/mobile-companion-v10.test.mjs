@@ -18,6 +18,7 @@ async function fixture(t, options) {
       autoStart: false,
       embeddedServer: true,
       allowLoopbackProbe: false,
+      clock: () => new Date(nowIso),
       ...options,
     });
     t.after(() => companion.dispose());
@@ -60,7 +61,7 @@ test('v10 snapshot orders active native sessions and preserves full documents an
         {
           id: 'wait',
           state: 'stuck',
-          title: '电脑同源 电脑原有 主会话新建 分身',
+          title: '电脑同源 电脑原有 主会话新建',
           workspaceTitle: 'Finvo',
           checklist: [{ id: 'a', text: '准备发票', checked: true }, { id: 'b', text: '核对总额', checked: false }],
           updatedAt: nowIso,
@@ -91,7 +92,7 @@ test('v10 snapshot orders active native sessions and preserves full documents an
   assert.equal(snapshot.routines[0].lastReceipt, '08:30 已发送');
   assert.deepEqual(snapshot.messages, []);
   assert.deepEqual(snapshot.reminders, []);
-  assert.doesNotMatch(JSON.stringify(snapshot), /电脑同源|电脑原有|主会话新建|分身/);
+  assert.doesNotMatch(JSON.stringify(snapshot), /电脑同源|电脑原有|主会话新建/);
 });
 
 test('v10 preserves native checklist statuses and derives progress with legacy checked fallback', async (t) => {
@@ -311,4 +312,55 @@ test('v10 memory mutations preserve provenance, mirror compatibility fields, and
   assert.deepEqual(remove.snapshot.memoryItems, []);
   const restore = await (await request('/api/undo', { undoToken: remove.undoToken })).json();
   assert.deepEqual(restore.snapshot.memoryItems, off.snapshot.memoryItems);
+});
+
+test('v10 wire projection preserves user messages and host paths verbatim while rewriting internal labels', async () => {
+  const { createWireTextStream, projectMessages, stringifyWire, projectDossier } = await import('../src/mobile-wire.js');
+  let streamed = '';
+  const push = createWireTextStream((delta) => { streamed += delta; });
+  push('对外就叫「AI分');
+  push('身工作台」，已清理电脑');
+  push('同源与 /Users/demo/secret 完成');
+  push('', true);
+  assert.equal(streamed, '对外就叫「AI分身工作台」，已清理工作区与 /Users/demo/secret 完成');
+
+  const projected = projectMessages([
+    { id: 'u1', role: 'user', text: '说错了是“AI分身工作台”（保留电脑同源 /Users/demo/project ）', createdAt: nowIso },
+    { id: 'a1', role: 'assistant', text: '好的，对外统一叫「AI分身工作台」（原电脑同源 /Users/demo/project ）', createdAt: nowIso },
+  ], nowIso);
+  assert.equal(projected[0].text, '说错了是“AI分身工作台”（保留电脑同源 /Users/demo/project ）');
+  assert.equal(projected[1].text, '好的，对外统一叫「AI分身工作台」（原工作区 /Users/demo/project ）');
+
+  const wire = JSON.parse(stringifyWire({ messages: projected }));
+  assert.equal(wire.messages[0].text, '说错了是“AI分身工作台”（保留电脑同源 /Users/demo/project ）');
+  assert.equal(wire.messages[1].text, '好的，对外统一叫「AI分身工作台」（原工作区 /Users/demo/project ）');
+
+  const dossier = projectDossier({
+    id: 'twin-1',
+    state: 'doing',
+    title: 'AI分身工作台 Build in Public',
+    workspaceTitle: 'AI分身工作台',
+    updatedAt: nowIso,
+  }, nowIso);
+  assert.equal(dossier.title, 'AI分身工作台 Build in Public');
+  assert.equal(dossier.workspaceTitle, 'AI分身工作台');
+});
+
+test('v10 snapshot demotes stale wait (> 7 days) below active run while keeping fresh wait on top', async (t) => {
+  const { paired } = await fixture(t, {
+    readLiveState: async () => ({
+      sessions: [
+        { id: 'quiet', state: 'watching', title: '跟进', updatedAt: nowIso },
+        { id: 'doc', state: 'done', title: '成稿', artifactMarkdown: '# Done', updatedAt: nowIso },
+        { id: 'stale-wait', state: 'needs_you', title: '陈年拍板', updatedAt: '2026-11-10T15:00:00.000Z' },
+        { id: 'run', state: 'doing', title: '推进中任务', updatedAt: nowIso },
+        { id: 'fresh-wait', state: 'needs_you', title: '新鲜拍板', updatedAt: '2026-11-18T15:00:00.000Z' },
+      ],
+    }),
+  });
+  assert.deepEqual(
+    paired.snapshot.carouselCards.map(({ id }) => id),
+    ['fresh-wait', 'run', 'stale-wait', 'doc', 'quiet'],
+  );
+  assert.equal(paired.snapshot.todayFocus.id, 'fresh-wait');
 });

@@ -574,6 +574,27 @@ test('Muse v10 labels progress only from a document or a populated checklist', (
   assert.equal(labels.get('empty-checklist'), '');
 });
 
+test('Muse v10 demotes stale wait (> 7 days) below active run in carouselCards', () => {
+  const now = new Date('2026-11-30T15:00:00.000Z');
+  const model = buildMuseViewModel({
+    now,
+    muse: {
+      dossiers: [
+        {id: 'quiet', title: '跟进', status: 'quiet', updatedAt: '2026-11-30T14:00:00.000Z'},
+        {id: 'doc', title: '成稿', status: 'done', artifactKind: 'doc', artifactWordCount: 100, updatedAt: '2026-11-30T14:00:00.000Z'},
+        {id: 'stale-wait', title: '陈年拍板', status: 'wait', updatedAt: '2026-11-19T14:00:00.000Z'},
+        {id: 'run', title: '实时推进', status: 'run', updatedAt: '2026-11-30T14:30:00.000Z'},
+        {id: 'fresh-wait', title: '新鲜拍板', status: 'wait', updatedAt: '2026-11-28T14:00:00.000Z'},
+      ],
+    },
+  });
+  assert.deepEqual(
+    model.carouselCards.map(card => card.id),
+    ['fresh-wait', 'run', 'stale-wait', 'doc', 'quiet'],
+  );
+  assert.equal(model.todayFocus.id, 'fresh-wait');
+});
+
 test('Muse v10 shows the active cards, opens native sessions and restores an archived session', async t => {
   const {createMuseViews} = await loadMuseViews(t);
   const {React, expand} = runtime();
@@ -627,7 +648,7 @@ test('Muse v10 renders memory provenance, effects, real routine receipts, and gr
   ]);
   assert.match(allText(connections), /已开 3\/6 项/);
   assert.match(allText(connections), /Agent · Finvo/);
-  assert.match(allText(connections), /2 台 iPhone/);
+  assert.match(allText(connections), /2 台手机/);
   const external = findAll(connections, item => item.props['data-muse-connector-group'] === 'external_apps')[0];
   assert.deepEqual(findAll(external, item => item.props['data-muse-connector']).map(item => item.props['data-muse-connector']), [
     'google_suite', 'flomo', 'dida', 'wechat',
@@ -655,5 +676,225 @@ test('Muse v10 counts only iPhone permissions an actual paired device reported',
   assert.match(allText(unpaired), /已开 3\/6 项/);
   assert.doesNotMatch(allText(unpaired), /已同步日历与提醒/);
   const health = findAll(paired, item => item.props['data-muse-connector'] === 'ios_health')[0];
-  assert.match(allText(health), /在 iPhone 查看/);
+  assert.match(allText(health), /在手机查看/);
+});
+
+test('Muse Day-0 onboarding, dual-platform download/pair dialog, and collapsible session groups', async t => {
+  const {createMuseViews} = await loadMuseViews(t);
+  const {React, expand} = runtime();
+  const {MuseTodayView, MuseThreadsView, MuseMobilePairDialog} = createMuseViews(React);
+  const model = buildMuseViewModel({
+    muse: {
+      ...v10Snapshot,
+      mountedWorkspaces: [{id: 'w1', label: 'Agent'}],
+      mobile: {paired: false, available: true, bridgeActive: true},
+      dossiers: [
+        {id: 's1', title: 'A', workspaceTitle: 'W1', status: 'wait'},
+        {id: 's2', title: 'B', workspaceTitle: 'W2', status: 'quiet'},
+        {id: 's3', title: 'C', workspaceTitle: 'W3', status: 'quiet'},
+        {id: 's4', title: 'D', workspaceTitle: 'W4', status: 'quiet'},
+      ],
+    },
+  });
+
+  const day0Actions = [];
+  const findProp = (node, prop) => findAll(node, item => item?.props && Object.hasOwn(item.props, prop));
+  const today = expand(React.createElement(MuseTodayView, {
+    model,
+    workspaceOnboarding: {
+      needed: true,
+      skipped: false,
+      items: [{id: 'project_1', label: 'Agent', sessionCount: 12}],
+      selectedIds: ['project_1'],
+      onConfirm: () => day0Actions.push('confirm'),
+      onSkip: () => day0Actions.push('skip'),
+    },
+  }));
+  assert.equal(findProp(today, 'data-muse-day0-workspaces').length, 1);
+  assert.equal(findProp(today, 'data-muse-mobile-hero').length, 1);
+  assert.equal(findAll(today, item => hasClass(item, 'muse-focus-card')).length, 1);
+  findProp(today, 'data-muse-day0-confirm')[0].props.onClick();
+  findProp(today, 'data-muse-day0-skip')[0].props.onClick();
+  assert.deepEqual(day0Actions, ['confirm', 'skip']);
+
+  const postSetupToday = expand(React.createElement(MuseTodayView, {
+    model,
+    workspaceOnboarding: {needed: false, skipped: false},
+  }));
+  assert.equal(findProp(postSetupToday, 'data-muse-context-hint').length, 1);
+
+  const sessions = expand(React.createElement(MuseThreadsView, {model}));
+  const groups = findProp(sessions, 'data-muse-session-group');
+  assert.equal(groups.length, 4);
+  assert.equal(groups[0].props.open, true);
+  assert.equal(groups[3].props.open, false);
+
+  const pairDialog = expand(React.createElement(MuseMobilePairDialog, {
+    open: true,
+    pair: {
+      pin: '123456',
+      pinFormatted: '123 · 456',
+      qrViewBox: '0 0 64 64',
+      qrPathD: 'M0 0h1v1z',
+      iosDownloadQr: {qrViewBox: '0 0 64 64', qrPathD: 'M1 1h2v2z'},
+      androidDownloadQr: {qrViewBox: '0 0 64 64', qrPathD: 'M2 2h3v3z'},
+    },
+  }));
+  assert.equal(findProp(pairDialog, 'data-muse-download-platform').length, 2);
+  assert.equal(findProp(pairDialog, 'data-muse-download-qr').length, 1);
+  assert.equal(findProp(pairDialog, 'data-muse-mobile-installed-toggle').length, 1);
+  assert.equal(findProp(pairDialog, 'data-muse-mobile-pin')[0].props['data-muse-mobile-pin'], '123456');
+});
+
+test('MuseConnectionsView triggers direct 1-click auth for disconnected external apps and shows waiting/error inline', async t => {
+  const {createMuseViews} = await loadMuseViews(t);
+  const {React, expand} = runtime();
+  const {MuseConnectionsView} = createMuseViews(React);
+  const model = buildMuseViewModel({
+    muse: {
+      ...v10Snapshot,
+      connectors: [
+        {id: 'mac_bridge', group: 'mac_base', connected: true, enabled: true, statusText: '已连接'},
+        {id: 'workspace_grants', group: 'mac_base', enabled: true, canToggle: true},
+        {id: 'google_suite', group: 'external_apps', connected: false, enabled: false, canToggle: true, statusText: '待授权'},
+        {id: 'flomo', group: 'external_apps', connected: true, enabled: true, canToggle: true, statusText: '已授权'},
+      ],
+    },
+  });
+  const actions = [];
+  const authCalls = [];
+  const tree = expand(React.createElement(MuseConnectionsView, {
+    model,
+    onMuseAct: payload => actions.push(payload),
+    onStartConnectorAuth: id => authCalls.push(id),
+    renderConnectionsHost: () => React.createElement('div', {'data-google-suite-connect': true}, 'host'),
+  }));
+  const googleAuthBtns = findAll(tree, item => item.props['data-muse-connector-auth'] === 'google_suite');
+  assert.equal(googleAuthBtns.length, 1);
+  assert.equal(findAll(tree, item => item.props['data-muse-connector-toggle'] === 'google_suite').length, 0);
+  googleAuthBtns[0].props.onClick();
+  assert.deepEqual(authCalls, ['google_suite']);
+  assert.deepEqual(actions, []);
+
+  const waitingTree = expand(React.createElement(MuseConnectionsView, {
+    model,
+    connectorAuth: {id: 'google_suite', phase: 'waiting', label: 'Google', url: 'https://accounts.google.com/o/oauth2/v2/auth?x=1', remaining: 185},
+    onStartConnectorAuth: id => authCalls.push(id),
+  }));
+  assert.equal(findAll(waitingTree, item => item.props['data-muse-connector-auth-waiting'] === 'google_suite').length, 1);
+  assert.match(allText(waitingTree), /等待授权…/);
+  assert.match(allText(waitingTree), /没弹出？点此打开/);
+
+  const errorTree = expand(React.createElement(MuseConnectionsView, {
+    model,
+    connectorAuth: {id: 'google_suite', phase: 'error', message: '暂时连不到 Google 授权接口'},
+    onStartConnectorAuth: id => authCalls.push(id),
+  }));
+  assert.equal(findAll(errorTree, item => item.props['data-muse-connector-auth-error'] === 'google_suite').length, 1);
+
+  const flomoToggle = findAll(tree, item => item.props['data-muse-connector-toggle'] === 'flomo');
+  assert.equal(flomoToggle.length, 1);
+  flomoToggle[0].props.onClick();
+  assert.deepEqual(actions, [{action: 'connector_toggle', id: 'flomo', enabled: false}]);
+});
+
+test('MuseConnectionsView renders multi-account Google Workspace MCP card with direct service toggles and zero legacy contradiction copy', async t => {
+  const {createMuseViews} = await loadMuseViews(t);
+  const {React, expand} = runtime();
+  const {MuseConnectionsView} = createMuseViews(React);
+  const model = buildMuseViewModel({
+    muse: {
+      ...v10Snapshot,
+      connectors: [
+        {id: 'mac_bridge', group: 'mac_base', connected: true, enabled: true, statusText: '已连接'},
+        {id: 'workspace_grants', group: 'mac_base', enabled: true, canToggle: true},
+        {id: 'google_suite', group: 'external_apps', connected: true, enabled: true, canToggle: false, statusText: '已开启'},
+        {id: 'flomo', group: 'external_apps', connected: false, enabled: false, canToggle: false, statusText: '待连接'},
+      ],
+    },
+  });
+
+  const authCalls = [];
+  const toggleCalls = [];
+  const disconnectCalls = [];
+
+  // 1. Disconnected initial state with legacy migration notice
+  const emptyTree = expand(React.createElement(MuseConnectionsView, {
+    model,
+    googleMcp: {configured: false, accounts: []},
+    legacyGoogleConfigured: true,
+    onStartGoogleMcpAuth: opts => authCalls.push(opts),
+    onToggleGoogleMcpService: (...args) => toggleCalls.push(args),
+    onDisconnectGoogleMcpAccount: id => disconnectCalls.push(id),
+  }));
+  const emptyText = allText(emptyTree);
+  assert.doesNotMatch(emptyText, /已启用 0\/3/);
+  assert.doesNotMatch(emptyText, /启用只读来源/);
+  assert.equal(findAll(emptyTree, item => item.props['data-muse-connector'] === 'google_suite').length, 0);
+  assert.equal(findAll(emptyTree, item => item.props['data-muse-google-mcp-legacy-hint']).length, 1);
+  const firstConnectBtn = findAll(emptyTree, item => item.props['data-muse-google-mcp-connect']);
+  assert.equal(firstConnectBtn.length, 1);
+  assert.match(allText(firstConnectBtn[0]), /连接 Google 账号/);
+  firstConnectBtn[0].props.onClick();
+  assert.deepEqual(authCalls[0], {addAccount: false});
+
+  // 2. Multi-account connected state with direct service toggles, re-auth, disconnect, and + 添加账号
+  const multiTree = expand(React.createElement(MuseConnectionsView, {
+    model,
+    googleMcp: {
+      configured: true,
+      accounts: [
+        {
+          id: 'gws_1',
+          email: 'alice@example.com',
+          services: [
+            {id: 'gmail', label: 'Gmail', granted: true, enabled: true},
+            {id: 'calendar', label: '日历', granted: true, enabled: true},
+            {id: 'docs', label: 'Docs', granted: true, enabled: true},
+            {id: 'sheets', label: 'Sheets', granted: true, enabled: false},
+            {id: 'slides', label: 'Slides', granted: false, enabled: false},
+          ],
+        },
+        {
+          id: 'gws_2',
+          email: 'bob@example.com',
+          services: [
+            {id: 'gmail', label: 'Gmail', granted: true, enabled: true},
+            {id: 'calendar', label: '日历', granted: true, enabled: true},
+            {id: 'docs', label: 'Docs', granted: true, enabled: true},
+            {id: 'sheets', label: 'Sheets', granted: true, enabled: true},
+            {id: 'slides', label: 'Slides', granted: true, enabled: true},
+          ],
+        },
+      ],
+    },
+    onStartGoogleMcpAuth: opts => authCalls.push(opts),
+    onToggleGoogleMcpService: (...args) => toggleCalls.push(args),
+    onDisconnectGoogleMcpAccount: id => disconnectCalls.push(id),
+  }));
+  const multiText = allText(multiTree);
+  assert.doesNotMatch(multiText, /已启用 0\/3/);
+  assert.doesNotMatch(multiText, /启用只读来源/);
+  assert.match(multiText, /alice@example\.com/);
+  assert.match(multiText, /bob@example\.com/);
+  const addBtn = findAll(multiTree, item => item.props['data-muse-google-mcp-connect'])[0];
+  assert.match(allText(addBtn), /\+ 添加账号/);
+  addBtn.props.onClick();
+  assert.deepEqual(authCalls[1], {addAccount: true});
+
+  const sheetsChip = findAll(multiTree, item => item.props['data-muse-google-mcp-service'] === 'gws_1:sheets')[0];
+  assert.equal(sheetsChip.props['aria-pressed'], false);
+  sheetsChip.props.onClick();
+  assert.deepEqual(toggleCalls, [['gws_1', 'sheets', true]]);
+
+  const ungrantedChip = findAll(multiTree, item => item.props['data-muse-google-mcp-service'] === 'gws_1:slides')[0];
+  assert.equal(ungrantedChip.props.disabled, true);
+
+  const reauthBtn = findAll(multiTree, item => item.props['data-muse-google-mcp-reauth'] === 'gws_1')[0];
+  reauthBtn.props.onClick();
+  assert.deepEqual(authCalls[2], {loginHint: 'alice@example.com'});
+
+  const disconnectBtn = findAll(multiTree, item => item.props['data-muse-google-mcp-disconnect'] === 'gws_2')[0];
+  disconnectBtn.props.onClick();
+  assert.deepEqual(disconnectCalls, ['gws_2']);
 });

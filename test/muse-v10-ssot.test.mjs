@@ -291,3 +291,119 @@ test('a symlink in the granted root path cannot redirect a presented document', 
   append('deliverables/presented', 0, {files: [{path: 'secret.md'}]});
   assert.equal((await host.readSession(id)).artifactKind, 'none');
 });
+
+test('streamChat maps LLM TRANSPORT failure to llm_transport_failed and allows headless fallback only before side effects', async () => {
+  const bus = new EventEmitter();
+  const ledger = createSessionLedger({store: memoryStore()});
+  const one = {id: 'native-transport', header: {id: 'native-transport', cwd: '/work/project'}};
+  let emitToolBeforeError = false;
+  const agent = {id: one.id, status: 'idle', session: one, followup(message) {
+    bus.emit('agent/inbox/claimed', {agent, message, turn: 1});
+    if (emitToolBeforeError) {
+      bus.emit('session/event', one, {
+        type: 'tool/call',
+        data: {turn: 1, callId: 'call-1', toolName: 'bash', arguments: '{"command":"echo hi"}'},
+      });
+    }
+    bus.emit('session/event', one, {
+      type: 'turn/end',
+      data: {turn: 1, reason: {kind: 'error', error: {code: 'TRANSPORT', message: 'DeepSeek Messages transport failed'}}},
+    });
+  }};
+  const services = {
+    agents: new Map([[one.id, agent]]),
+    sessionPersistence: {stat: async () => ({header: one.header})},
+    sessionController: {
+      projections: async () => ({kind: 'sequenced', asOfSeq: 0, values: {workingDirectory: one.header.cwd}}),
+      page: async () => ({records: []}),
+    },
+  };
+  await ledger.apply({sessionId: one.id, root: one.header.cwd, title: 'Transport test', kind: 'start', projectLabel: ''});
+  const grant = {root: one.header.cwd, label: 'Agent'};
+  const access = {capture: async () => ({grants: [grant]}), authorizeSync: () => true, assertCurrent: async () => true};
+  const host = createMuseSessionHost({
+    ctx: {get: key => services[key], on(name, listener) {
+      bus.on(name, listener);
+      return () => bus.off(name, listener);
+    }},
+    ledger, workspaceAccess: access, foregroundSession: async () => null, isForeground: async () => false,
+    canRun: async () => true,
+  });
+
+  const zeroSideEffect = await host.streamChat({sessionId: one.id, text: 'hello'});
+  assert.deepEqual(zeroSideEffect, {
+    ok: false,
+    code: 'llm_transport_failed',
+    error: '电脑端模型连接暂时中断，请稍后再试。',
+    fallbackHeadless: true,
+  });
+
+  emitToolBeforeError = true;
+  const afterToolCall = await host.streamChat({sessionId: one.id, text: 'hello again'});
+  assert.deepEqual(afterToolCall, {
+    ok: false,
+    code: 'llm_transport_failed',
+    error: '电脑端模型连接暂时中断，请稍后再试。',
+  });
+  assert.equal('fallbackHeadless' in afterToolCall, false);
+});
+
+test('streamChat ignores internal tool-jobs and agent-instructions inbox claims mid-turn, while rejecting competing user inputs', async () => {
+  const bus = new EventEmitter();
+  const ledger = createSessionLedger({store: memoryStore()});
+  const one = {id: 'native-inbox', header: {id: 'native-inbox', cwd: '/work/project'}};
+  let injectCompetingUser = false;
+  const agent = {id: one.id, status: 'idle', session: one, followup(message) {
+    bus.emit('agent/inbox/claimed', {agent, message, turn: 17});
+    bus.emit('agent/inbox/claimed', {
+      agent,
+      message: {id: 'job-notice', source: {kind: 'tool-jobs', form: 'notice'}},
+      turn: 17,
+    });
+    bus.emit('agent/inbox/claimed', {
+      agent,
+      message: {id: 'instr-notice', source: {kind: 'agent-instructions', form: 'instructions'}},
+      turn: 17,
+    });
+    if (injectCompetingUser) {
+      bus.emit('agent/inbox/claimed', {
+        agent,
+        message: {id: 'competing-user', source: {kind: 'user', rpcId: 'other-rpc'}},
+        turn: 17,
+      });
+    }
+    bus.emit('session/event', one, {
+      type: 'assistant/message',
+      seq: 1,
+      time: Date.now(),
+      data: {turn: 17, message: {content: [{type: 'text', text: '企划已写完。'}]}},
+    });
+    bus.emit('session/event', one, {type: 'turn/end', data: {turn: 17, reason: {kind: 'completed'}}});
+  }};
+  const services = {
+    agents: new Map([[one.id, agent]]),
+    sessionPersistence: {stat: async () => ({header: one.header})},
+    sessionController: {
+      projections: async () => ({kind: 'sequenced', asOfSeq: 1, values: {workingDirectory: one.header.cwd}}),
+      page: async () => ({records: []}),
+    },
+  };
+  await ledger.apply({sessionId: one.id, root: one.header.cwd, title: 'Inbox guard test', kind: 'start', projectLabel: ''});
+  const grant = {root: one.header.cwd, label: 'Agent'};
+  const access = {capture: async () => ({grants: [grant]}), authorizeSync: () => true, assertCurrent: async () => true};
+  const host = createMuseSessionHost({
+    ctx: {get: key => services[key], on(name, listener) {
+      bus.on(name, listener);
+      return () => bus.off(name, listener);
+    }},
+    ledger, workspaceAccess: access, foregroundSession: async () => null, isForeground: async () => false,
+    canRun: async () => true,
+  });
+
+  const okRes = await host.streamChat({sessionId: one.id, text: '生成企划'});
+  assert.deepEqual(okRes, {ok: true, reply: '企划已写完。'});
+
+  injectCompetingUser = true;
+  const conflictRes = await host.streamChat({sessionId: one.id, text: '再次生成'});
+  assert.deepEqual(conflictRes, {ok: false, error: '会话状态已变化，请刷新后再试。'});
+});

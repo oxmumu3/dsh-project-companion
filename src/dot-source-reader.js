@@ -240,6 +240,7 @@ export function createDotSourceReader({
       allDay: row.allDay === true,
       location: typeof row.location === 'string' ? row.location : '',
       status: row.status,
+      ...(typeof row.accountEmail === 'string' && row.accountEmail ? {accountEmail: row.accountEmail} : {}),
     })), coverage: result.coverage ?? {pages: 1, hasMore: false}};
   }
 

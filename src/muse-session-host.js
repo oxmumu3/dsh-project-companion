@@ -4,7 +4,7 @@ import {basename, dirname, relative, resolve, sep} from 'node:path';
 import {createUserMessage} from '@deepseek-ai/dsh-llm';
 import {effectiveCwd} from './coordination.js';
 import {grantForCwd} from './session-ledger.js';
-import {compactHistoryEvents, createWireTextStream} from './mobile-wire.js';
+import {compactHistoryEvents, createWireTextStream, dossierStatusRank} from './mobile-wire.js';
 import {createNativeMuseGateway} from './muse-native-gateway.js';
 
 const undoWindow = 12_000;
@@ -18,11 +18,32 @@ const BUTLER_CTL_LABELS = {
   routine: '例行安排',
   delegate: '后台专办',
   confirm: '准奏确认',
+  search: '检索档案',
+  wiki: '实体档案',
+  track: '待跟进悬念',
+  device: '手机端能力',
+  smarthome: '全屋智能',
+  tab5: '桌面终端',
+  dossier: '在办事项',
+  worker: '后台进度',
+  doc: '整理文稿',
+  microcard: '微卡片',
+  ledger: '委派台账',
 };
 const FILE_DETAIL_TOOLS = new Set([
   'read', 'read_file', 'view_file', 'glob', 'grep', 'list_dir', 'ls',
   'edit', 'write', 'edit_file', 'write_file', 'apply_patch', 'multi_edit',
 ]);
+const SECRET_DETAIL_RE = /\b(?:secret|password|passwd|apikey|api_key|access_token|refresh_token|private[_-]?key|bearer|authorization)\b|xox[a-z]-|sk-[a-zA-Z0-9_-]{8,}|AIza[0-9A-Za-z_-]{10,}|-----BEGIN\s|[A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)\s*=\s*['"]?[A-Za-z0-9_.+/-]{6,}/i;
+
+function sanitizeSafeDetail(raw, max = 64) {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned || SECRET_DETAIL_RE.test(cleaned)) return '';
+  const chars = [...cleaned];
+  return chars.length <= max ? cleaned : `${chars.slice(0, max).join('')}…`;
+}
+
 function safeToolDetail(step, rawArgs) {
   let args = rawArgs;
   if (typeof rawArgs === 'string') {
@@ -43,14 +64,51 @@ function safeToolDetail(step, rawArgs) {
     if (!cleaned || /^\.env|^credentials|\.credentials/i.test(cleaned)) return '';
     return cleaned.slice(0, 48);
   }
-  if (step === 'bash' || step === 'run_command') {
+  if (step === 'bash' || step === 'run_command' || step === 'shell') {
     const cmd = typeof (args.command ?? args.cmd) === 'string' ? (args.command ?? args.cmd).trim() : '';
+    if (cmd) {
+      const ctlMatch = cmd.match(/(?:^|\/)dot-butler-ctl(?:\.mjs)?\s+(status|reminder|memory|routine|delegate|confirm|search|wiki|track|device|smarthome|tab5|dossier|worker|doc|microcard|ledger)\b/);
+      if (ctlMatch) return BUTLER_CTL_LABELS[ctlMatch[1]] || '';
+      if (/(?:^|\/)asc-publish\b/.test(cmd)) return 'App Store Connect';
+      if (/^git\s+(status|log|diff|show)\b/.test(cmd)) return '版本记录';
+    }
+    const desc = sanitizeSafeDetail(args.description, 56);
+    if (desc) return desc;
     if (!cmd) return '';
-    const ctlMatch = cmd.match(/(?:^|\/)dot-butler-ctl(?:\.mjs)?\s+(status|reminder|memory|routine|delegate|confirm)\b/);
-    if (ctlMatch) return BUTLER_CTL_LABELS[ctlMatch[1]] || '';
-    if (/(?:^|\/)asc-publish\b/.test(cmd)) return 'App Store Connect';
-    if (/^git\s+(status|log|diff|show)\b/.test(cmd)) return '版本记录';
+    const firstLine = cmd.split(/\r?\n/, 1)[0];
+    return sanitizeSafeDetail(firstLine, 56);
+  }
+  if (step === 'web_search' || step === 'search_web') {
+    return sanitizeSafeDetail(args.query, 52);
+  }
+  if (step === 'web_fetch' || step === 'fetch') {
+    if (typeof args.url === 'string' && args.url.trim()) {
+      try {
+        return sanitizeSafeDetail(new URL(args.url.trim()).hostname, 52);
+      } catch {
+        return sanitizeSafeDetail(args.url, 52);
+      }
+    }
     return '';
+  }
+  if (step === 'cua_run_code') {
+    return sanitizeSafeDetail(args.description, 52);
+  }
+  if (step === 'skill') {
+    return sanitizeSafeDetail(args.name, 48);
+  }
+  if (step === 'plugin_manager') {
+    const targetName = typeof args.target === 'string' && args.target.trim() ? basename(args.target.trim()) : '';
+    return sanitizeSafeDetail([args.action, targetName].filter(Boolean).join(' '), 52);
+  }
+  if (step === 'finder_lookup' || step === 'finder_search' || step === 'finder_create') {
+    return sanitizeSafeDetail(args.goal ?? args.query ?? args.name ?? '', 52);
+  }
+  if (typeof step === 'string' && step.startsWith('mcp__')) {
+    return sanitizeSafeDetail(args.description ?? args.query ?? args.channel ?? step.slice(5).replace(/__/g, ':'), 52);
+  }
+  if (typeof args.description === 'string') {
+    return sanitizeSafeDetail(args.description, 52);
   }
   return '';
 }
@@ -59,7 +117,7 @@ const emptyTranscript = () => ({messages: [], checklist: [], markdown: null});
 const textBlocks = blocks => Array.isArray(blocks) ? blocks
   .filter(block => block?.type === 'text' && typeof block.text === 'string')
   .map(block => block.text).join('\n') : '';
-const cleanWorkspace = value => String(value ?? '').replace(/(?:电脑同源|电脑原有|主会话新建|分身)/g, '').trim();
+const cleanWorkspace = value => String(value ?? '').replace(/(?:电脑同源|电脑原有|主会话新建)/g, '').trim();
 const statusLabels = {wait: '待你拍板', run: '推进中', done: '成稿就绪', quiet: '跟进中'};
 const ranks = {wait: 0, run: 1, done: 2, quiet: 3};
 export const isProjectSessionHeader = header => Boolean(header && !header.isSeeded &&
@@ -301,8 +359,10 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
       }
       await workspaceAccess.assertCurrent(access);
       const visible = dossiers.filter(row => row && !getPrebakeMetadata(row.id)?.hidden);
+      const parsedClockMs = new Date(clock()).getTime();
+      const nowMs = Number.isFinite(parsedClockMs) ? parsedClockMs : Date.now();
       visible.sort((a, b) => Number(b.origin === 'proactive_prebake') - Number(a.origin === 'proactive_prebake') ||
-        ranks[a.status] - ranks[b.status] || Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+        dossierStatusRank(a, nowMs) - dossierStatusRank(b, nowMs) || (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
       const carouselCards = visible.filter(row => !row.archived);
       return {dossiers: visible, carouselCards, todayFocus: carouselCards[0] ?? null};
     } catch { return {dossiers: [], carouselCards: [], todayFocus: null}; }
@@ -433,6 +493,7 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
         let turn = null;
         let mixed = false;
         let settled = false;
+        let sideEffect = false;
         const completed = [];
         let attempt = null;
         const disposers = [];
@@ -451,6 +512,7 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
           ? {ok: false, code: 'turn_timeout', error: '后台仍在继续推进，稍后可打开会话查看结果。'}
           : {ok: false, error: '等候回复已结束，可打开原会话查看进展。'});
         const matchesInput = input => native ? input?.source?.rpcId === operationId : input?.id === message.id;
+        const isCompetingUserInput = input => Boolean(input && [undefined, 'user', 'prompt'].includes(input.source?.kind));
         if (native) disposers.push(ctx.on('agent/inbox/inserted', payload => {
           if (payload?.agent === agent && matchesInput(payload.message)) recordAdmission(payload.message);
         }));
@@ -459,7 +521,7 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
           if (matchesInput(payload.message)) {
             turn = payload.turn;
             mixed ||= competingTurns.has(turn);
-          } else {
+          } else if (isCompetingUserInput(payload.message)) {
             competingTurns.add(payload.turn);
             mixed ||= payload.turn === turn;
           }
@@ -472,6 +534,7 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
           } else if (frame.type === 'chunk' && attempt?.id === frame.attemptId &&
             attempt.revision === frame.revision && frame.chunk?.type === 'text-delta' &&
             typeof frame.chunk.text === 'string' && frame.chunk.text) {
+            sideEffect = true;
             emitText(!attempt.text && completed.length ? `\n${frame.chunk.text}` : frame.chunk.text);
             attempt.text += frame.chunk.text;
           }
@@ -482,6 +545,7 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
           if (event.type === 'assistant/message' && event.data.interrupted !== true) {
             const chunk = textBlocks(event.data.message?.content);
             if (!chunk) return;
+            sideEffect = true;
             if (!attempt?.text) emitText(completed.length ? `\n${chunk}` : chunk);
             else if (chunk.startsWith(attempt.text)) emitText(chunk.slice(attempt.text.length));
             emitText('', true);
@@ -489,9 +553,41 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
             attempt = null;
           } else if (event.type === 'turn/end') {
             const reason = event.data.reason?.kind;
-            finish(reason === 'completed' ? {ok: true, reply: completed.join('\n')}
-              : {ok: false, error: '本轮已结束，请打开原会话查看进展。'});
+            if (reason === 'completed') {
+              return finish({ok: true, reply: completed.join('\n')});
+            }
+            const failure = event.data?.reason?.error ?? event.data?.reason?.failure;
+            const failureCode = typeof failure?.code === 'string' ? failure.code : '';
+            if (reason === 'error' && ['TRANSPORT', 'TIMEOUT', 'SERVER', 'EMPTY_RESPONSE', 'RATE_LIMIT', 'AUTH', 'UNAUTHORIZED'].includes(failureCode)) {
+              if (failureCode === 'RATE_LIMIT') {
+                return finish({
+                  ok: false,
+                  code: 'llm_rate_limit',
+                  error: '电脑端模型请求较密集，请稍后再试。',
+                  ...(!sideEffect ? {fallbackHeadless: true} : {}),
+                });
+              }
+              return finish({
+                ok: false,
+                code: 'llm_transport_failed',
+                error: '电脑端模型连接暂时中断，请稍后再试。',
+                ...(!sideEffect ? {fallbackHeadless: true} : {}),
+              });
+            }
+            if (reason === 'aborted') {
+              return finish({
+                ok: false,
+                code: 'turn_aborted',
+                error: isButlerId(id) ? '本轮对话已中断，请重发一次。' : '本轮已中断，可重发或打开原会话查看。',
+              });
+            }
+            return finish({
+              ok: false,
+              code: reason || 'turn_incomplete',
+              error: isButlerId(id) ? '本轮未能完成回复，请稍后再试。' : '本轮已暂停，请打开原会话查看进展。',
+            });
           } else if (event.type === 'tool/call') {
+            sideEffect = true;
             const rawCallId = event.data?.callId ?? event.data?.id ?? event.data?.call?.id;
             const callId = typeof rawCallId === 'string' ? rawCallId.trim().slice(0, 80) : '';
             const rawTool = event.data?.toolName ?? event.data?.name ?? event.data?.call?.toolName;
@@ -571,7 +667,23 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
     const foregroundId = await foregroundSession();
     const id = sessionId || foregroundId;
     if (typeof id !== 'string' || /^family[_-]/.test(id) || getPrebakeMetadata(id)?.hidden) return null;
-    if (isButlerId(id) && id !== foregroundId) {
+    const isMobileWorker = typeof id === 'string' && /^dot-mobile-[A-Za-z0-9._-]+$/.test(id) && id.length <= 200;
+    if ((isButlerId(id) || isMobileWorker) && id !== foregroundId) {
+      const selected = isMobileWorker ? await scope(id) : null;
+      if (selected && selected.row.state !== 'handled') {
+        const allowed = async () => {
+          if (signal?.aborted || lifecycle?.aborted || getPrebakeMetadata(id)?.hidden) return false;
+          const agent = ctx.get('agents', false)?.get?.(id);
+          return workspaceAccess.authorizeSync(selected.snapshot) && !await isForeground(id) &&
+            (!agent || grantForCwd(effectiveCwd(ctx, agent), selected.snapshot.grants)?.root === selected.grant.root);
+        };
+        const header = await nativeHeader(id, signal);
+        if (header && grantForCwd(header.cwd, selected.snapshot.grants)?.root === selected.grant.root && await allowed()) {
+          const live = ctx.get('agents', false)?.get?.(id);
+          return {id, allowed, needs: selected.row.needs, cwd: header.cwd, foreground: false, butler: false,
+            prepared: {grant: selected.grant, snapshot: selected.snapshot}, live: live?.id === id && live.session?.id === id};
+        }
+      }
       const access = await workspaceAccess.capture();
       if (access.contextMode !== 'full_local' || !workspaceAccess.authorizeSync(access)) return null;
       const header = await nativeHeader(id, signal);
@@ -582,11 +694,29 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
         workspaceAccess.authorizeSync(access) && await canRun();
       if (!await allowed()) return null;
       const live = ctx.get('agents', false)?.get?.(id);
-      return {id, allowed, needs: null, cwd: header.cwd, foreground: false, butler: true,
+      return {id, allowed, needs: null, cwd: header.cwd, foreground: false, butler: isButlerId(id),
         prepared: {grant, snapshot: access}, live: live?.id === id && live.session?.id === id};
     }
     const selected = id === foregroundId ? null : await scope(id);
-    if (id !== foregroundId && (!selected || selected.row.state === 'handled')) return null;
+    if (id !== foregroundId && (!selected || selected.row.state === 'handled')) {
+      if (isButlerId(id)) return null;
+      const access = await workspaceAccess.capture();
+      if (access.contextMode !== 'full_local' || !workspaceAccess.authorizeSync(access) || await isForeground(id)) return null;
+      const header = await nativeHeader(id, signal);
+      const grant = header && grantForCwd(header.cwd, access.grants);
+      if (!header || !grant || !isProjectSessionHeader(header)) return null;
+      await workspaceAccess.assertCurrent(access);
+      const allowed = async () => {
+        if (signal?.aborted || lifecycle?.aborted || getPrebakeMetadata(id)?.hidden) return false;
+        const agent = ctx.get('agents', false)?.get?.(id);
+        return workspaceAccess.authorizeSync(access) && !await isForeground(id) && await canRun() &&
+          (!agent || grantForCwd(effectiveCwd(ctx, agent), access.grants)?.root === grant.root);
+      };
+      if (!await allowed()) return null;
+      const live = ctx.get('agents', false)?.get?.(id);
+      return {id, allowed, needs: selected?.row.needs ?? null, cwd: header.cwd, foreground: false, butler: false,
+        prepared: {grant, snapshot: access}, live: live?.id === id && live.session?.id === id};
+    }
     const allowed = async () => {
       if (signal?.aborted || lifecycle?.aborted || getPrebakeMetadata(id)?.hidden) return false;
       if (!selected) return await foregroundSession() === id;
@@ -602,18 +732,22 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
       live: live?.id === id && live.session?.id === id};
   }
 
-  async function createGatewaySession({cwd, sessionId: requestedId, butler = false, signal}) {
+  async function createGatewaySession({cwd, sessionId: requestedId, butler = false, agentPreset = null, signal}) {
     if (butler && requestedId != null && !isButlerId(requestedId)) return null;
     const snapshot = await workspaceAccess.capture();
     const grant = grantForCwd(cwd, snapshot.grants);
     const api = controller();
     if (!grant || cwd !== grant.root || snapshot.contextMode !== 'full_local' ||
       typeof api?.create !== 'function' || realpathSync(cwd) !== cwd) return null;
-    const id = butler && isButlerId(requestedId) ? requestedId : `dot-mobile-${randomUUID()}`;
+    const isMobileReq = typeof requestedId === 'string' && /^dot-mobile-[A-Za-z0-9._-]+$/.test(requestedId) && requestedId.length <= 200;
+    const id = butler && isButlerId(requestedId)
+      ? requestedId
+      : (!butler && isMobileReq ? requestedId : `dot-mobile-${randomUUID()}`);
     const allowed = () => !signal?.aborted && !lifecycle?.aborted && workspaceAccess.authorizeSync(snapshot);
     await workspaceAccess.assertCurrent(snapshot);
     if (!allowed() || !await canRun()) return null;
-    const created = await api.create({sessionId: id, cwd, ...(butler ? {} : {agentPreset: 'standard'})}, signal);
+    const resolvedPreset = agentPreset === 'cordis' ? 'cordis' : 'standard';
+    const created = await api.create({sessionId: id, cwd, ...(butler ? {} : {agentPreset: resolvedPreset})}, signal);
     if (created?.sessionId !== id || !allowed()) return null;
     return {id, cwd, allowed, butler: Boolean(butler), prepared: {grant, snapshot}};
   }

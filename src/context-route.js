@@ -4,7 +4,9 @@ import {safeGoogleReadDiagnostic} from './google-suite-rest.js';
 import {createContextSummaryProbe} from './context-summary-probe.js';
 import {bindingRevision,matchesBindingRevision} from './workbench-scope.js';
 const bound = value => value?.state === 'bound' && typeof value.sessionId === 'string' && value.sessionId.length > 0 && value.sessionId.length <= 200 && /^[a-f0-9]{64}$/.test(value.bindingKey ?? '');
-const same = (left, right) => bound(left) && bound(right) && left.sessionId === right.sessionId && left.bindingKey === right.bindingKey;
+const standaloneStates = new Set(['missing', 'waiting-qr', 'scanned', 'awaiting-message', 'failed', 'auth-unavailable']);
+const standalone = value => value?.state === 'unbound';
+const same = (left, right) => (bound(left) && bound(right) && left.sessionId === right.sessionId && left.bindingKey === right.bindingKey) || (standalone(left) && standalone(right));
 const invalid = () => { throw new Error('Context 操作未完成，请刷新连接状态。'); };
 const sourceIds = new Set(['gmail','calendar','drive','docs','sheets','slides','dida','flomo']);
 const readStages=new Set(['scope','build','catalog','call','projection']);
@@ -13,11 +15,11 @@ const summaryProbeHints={closed:'简报检查已关闭，请返回 Dot 刷新页
 const rejectSummaryProbe=stage=>{throw Object.assign(new Error('SUMMARY_PROBE_UNAVAILABLE'),{code:'SUMMARY_PROBE_UNAVAILABLE',summaryProbeStage:stage});};
 
 /** Owner-authenticated native settings facade. GET never resumes or queries a source. */
-export function createContextRoute({context,googleAuth,googleCalendarAuth,googleSuiteAuth,flomoAuth,didaAuth,checkGoogleConnection,checkCalendarToken,readConnection,readSummaryConnection=readConnection,resolveOwner,activateOwner,canRun=async()=>true,isClosed=()=>false,authCheckTimeoutMs=30000,readCheckClock=()=>new Date(),summarizeSynthetic,summaryCheckTimeoutMs=60000}={}){
+export function createContextRoute({context,googleAuth,googleCalendarAuth,googleSuiteAuth,googleMcpAccounts,flomoAuth,didaAuth,checkGoogleConnection,checkCalendarToken,readConnection,readSummaryConnection=readConnection,resolveOwner,activateOwner,canRun=async()=>true,isClosed=()=>false,authCheckTimeoutMs=30000,readCheckClock=()=>new Date(),summarizeSynthetic,summaryCheckTimeoutMs=60000}={}){
   let closed=false;
   const connectionChecks=new Set();
   const open=()=>{if(closed||isClosed())invalid();};
-  const connection=async()=>{open();try{const value=await readConnection();return bound(value)?{state:'bound',sessionId:value.sessionId,bindingKey:value.bindingKey}:{state:'unknown'};}catch{return{state:'unknown'};}};
+  const connection=async()=>{open();try{const value=await readConnection();return bound(value)?{state:'bound',sessionId:value.sessionId,bindingKey:value.bindingKey}:standaloneStates.has(value?.state)?{state:'unbound'}:{state:'unknown'};}catch{return{state:'unknown'};}};
   // Diagnostics may use the strictly derived shared Owner route. Account
   // credentials and source operations retain their existing legacy binding.
   const summaryConnection=async()=>{open();try{const value=await readSummaryConnection();return bound(value)?{state:'bound',sessionId:value.sessionId,bindingKey:value.bindingKey}:{state:'unknown'};}catch{return{state:'unknown'};}};
@@ -55,7 +57,8 @@ export function createContextRoute({context,googleAuth,googleCalendarAuth,google
     const summaryRevision=bindingRevision(summaryCurrent)===bindingRevision(summaryAfter)?bindingRevision(summaryAfter):null;
     const after=await connection();
     if(bindingRevision(current)!==bindingRevision(after))invalid();
-    return{bindingRevision:bindingRevision(current),summaryBindingRevision:summaryRevision,sources:value.sources,googleAuth:authStatus(),...(googleCalendarAuth?{googleCalendarAuth:authStatus(googleCalendarAuth)}:{}),...(googleSuiteAuth?{googleSuiteAuth:{...authStatus(googleSuiteAuth),grantedSources:['gmail','calendar','drive'].filter(source=>googleSuiteAuth.status?.().grantedSources?.includes(source))}}:{}),...(flomoAuth?{flomoAuth:authStatus(flomoAuth)}:{}),...(didaAuth?{didaAuth:authStatus(didaAuth)}:{})};
+    const mcpStatus=googleMcpAccounts?.status?.()??{configured:false,protocol:'google-workspace-mcp',services:['gmail','calendar','docs','sheets','slides'],enabledServices:[],accounts:[]};
+    return{bindingRevision:bindingRevision(current),summaryBindingRevision:summaryRevision,sources:value.sources,googleAuth:authStatus(),...(googleCalendarAuth?{googleCalendarAuth:authStatus(googleCalendarAuth)}:{}),...(googleSuiteAuth?{googleSuiteAuth:{...authStatus(googleSuiteAuth),grantedSources:['gmail','calendar','drive'].filter(source=>googleSuiteAuth.status?.().grantedSources?.includes(source))}}:{}),googleWorkspaceMcp:mcpStatus,...(flomoAuth?{flomoAuth:authStatus(flomoAuth)}:{}),...(didaAuth?{didaAuth:authStatus(didaAuth)}:{})};
   }
   async function checkAuthorization(input){
     if(!Number.isFinite(authCheckTimeoutMs)||authCheckTimeoutMs<=0||authCheckTimeoutMs>30000)invalid();
@@ -113,6 +116,14 @@ export function createContextRoute({context,googleAuth,googleCalendarAuth,google
       const keys=Object.keys(input).filter(key=>key!=='expectedBindingRevision');
       if(['google_authorize','google_calendar_authorize','google_suite_authorize','flomo_authorize','dida_authorize'].includes(input.action)){
         if(keys.length!==1||!await canRun())invalid();
+      }else if(input.action==='google_mcp_authorize'){
+        if(keys.some(key=>!['action','loginHint','addAccount'].includes(key))||!await canRun())invalid();
+        if(Object.hasOwn(input,'loginHint')&&(typeof input.loginHint!=='string'||input.loginHint.length>254||/[\u0000-\u001f\u007f]/u.test(input.loginHint)))invalid();
+        if(Object.hasOwn(input,'addAccount')&&typeof input.addAccount!=='boolean')invalid();
+      }else if(input.action==='google_mcp_toggle_service'){
+        if(keys.length!==4||typeof input.accountId!=='string'||!input.accountId||typeof input.service!=='string'||typeof input.enabled!=='boolean')invalid();
+      }else if(input.action==='google_mcp_disconnect'){
+        if(keys.length!==2||typeof input.accountId!=='string'||!input.accountId)invalid();
       }else if(input.action==='check_summary'){
         if(keys.some(key=>!['action','preset'].includes(key))||typeof input.expectedBindingRevision!=='string'||Object.hasOwn(input,'preset')&&!['basic','five_source_complex','five_source_changed'].includes(input.preset))invalid();
       }else if(input.action==='check_authorization'){
@@ -125,8 +136,16 @@ export function createContextRoute({context,googleAuth,googleCalendarAuth,google
       if(input.action==='check_summary')return summaryProbe.check(input);
       if(['check_authorization','check_read'].includes(input.action))return checkAuthorization(input);
       const expected=await connection();
-      if(!bound(expected)||!matchesBindingRevision(input,expected))invalid();
-      const owner=await readyOwner(expected);
+      let owner=null,expectedBinding=null;
+      if(bound(expected)){
+        if(!matchesBindingRevision(input,expected))invalid();
+        owner=await readyOwner(expected);
+        expectedBinding={sessionId:expected.sessionId,bindingKey:expected.bindingKey};
+      }else if(standalone(expected)){
+        if(Object.hasOwn(input,'expectedBindingRevision'))invalid();
+      }else{
+        invalid();
+      }
       if(['google_authorize','google_calendar_authorize','google_suite_authorize','flomo_authorize','dida_authorize'].includes(input.action)){
         if(!await canRun())invalid();
         await check(expected);
@@ -143,7 +162,36 @@ export function createContextRoute({context,googleAuth,googleCalendarAuth,google
         await check(expected);
         return{url:value.url,expiresAt:value.expiresAt};
       }
-      await context.act(owner,{action:input.action,source:input.source,userRequested:true,expectedBinding:{sessionId:expected.sessionId,bindingKey:expected.bindingKey},authorizeMutation:async()=>{await check(expected);return true;}});
+      if(input.action==='google_mcp_authorize'){
+        if(!await canRun())invalid();
+        await check(expected);
+        if(typeof googleMcpAccounts?.start!=='function')invalid();
+        if(typeof checkGoogleConnection==='function'){
+          const checkController=new AbortController();connectionChecks.add(checkController);
+          try{if(await checkGoogleConnection({signal:checkController.signal})!==true)invalid();}
+          catch(failure){await check(expected);if(!await canRun())invalid();await check(expected);throw failure;}
+          finally{connectionChecks.delete(checkController);}
+          await check(expected);if(!await canRun())invalid();
+        }
+        const value=await googleMcpAccounts.start({loginHint:input.loginHint,addAccount:input.addAccount,authorizeMutation:async()=>{await check(expected);if(!await canRun())invalid();await check(expected);return true;}});
+        await check(expected);
+        return{status:'started',protocol:value.protocol,url:value.url,expiresAt:value.expiresAt,expiresIn:value.expiresIn};
+      }
+      if(input.action==='google_mcp_toggle_service'){
+        await check(expected);
+        if(typeof googleMcpAccounts?.toggleService!=='function')invalid();
+        await googleMcpAccounts.toggleService(input.accountId,input.service,input.enabled,{authorizeMutation:async()=>{await check(expected);return true;}});
+        await check(expected);
+        return snapshot();
+      }
+      if(input.action==='google_mcp_disconnect'){
+        await check(expected);
+        if(typeof googleMcpAccounts?.disconnect!=='function')invalid();
+        await googleMcpAccounts.disconnect(input.accountId,{authorizeMutation:async()=>{await check(expected);return true;}});
+        await check(expected);
+        return snapshot();
+      }
+      await context.act(owner,{action:input.action,source:input.source,userRequested:true,...(expectedBinding?{expectedBinding}:{}),authorizeMutation:async()=>{await check(expected);return true;}});
       await check(expected);
       return snapshot();
     },

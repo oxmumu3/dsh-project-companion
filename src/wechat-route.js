@@ -69,6 +69,7 @@ export async function readWechatSetup(ctx,{fetch=globalThis.fetch}={}){
     return await Promise.race([(async()=>{
       const response=await fetch(new URL('/wechat/api/status',url),{method:'GET',redirect:'error',signal:controller.signal});
       if(response.status===404)return{state:'missing'};
+      if(response.status===401||response.status===403)return{state:'auth-unavailable'};
       const status=await readStatus(response);
       if(!status||!Array.isArray(status.users)||![0,1].includes(status.userCount)||status.users.length!==status.userCount)return unknown();
       // Re-scanning preserves the old mapping. Show recovery before considering

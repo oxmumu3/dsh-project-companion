@@ -10,13 +10,28 @@ const DOSSIER_STATUS = {
   done: 'done',
 };
 const DOSSIER_PRIORITY = { wait: 0, run: 1, done: 2, quiet: 3 };
+export const STALE_WAIT_DAYS = 7;
+export const STALE_WAIT_MS = STALE_WAIT_DAYS * 24 * 60 * 60 * 1000;
+
+export function dossierStatusRank(dossier, nowMs = Date.now()) {
+  const status = dossier?.status;
+  if (status === 'wait' || status === 'stuck') {
+    const updatedMs = Date.parse(dossier?.updatedAt || '');
+    if (Number.isFinite(updatedMs) && (nowMs - updatedMs) > STALE_WAIT_MS) {
+      return 2;
+    }
+    return 0;
+  }
+  if (status === 'run') return 1;
+  if (status === 'done') return 3;
+  return 4;
+}
 const CHECKLIST_STATUSES = new Set(['pending', 'in_progress', 'completed']);
 const MEMORY_SOURCES = new Set(['chat', 'workspace', 'flomo', 'manual']);
 const ICON_CATEGORIES = new Set(['work', 'admin', 'life', 'birthday', 'note']);
 const DOSSIER_ORIGINS = new Set(['user', 'proactive_prebake', 'adopted_prebake']);
-const legacyLabels = new Map([['电脑同源', '工作区'], ['电脑原有', '工作区'], ['主会话新建', '新事项'], ['分身', '协办事项']]);
-const userPath = /\/Users\/[^\s"'\x60)\]}]+/g;
-const LEGACY_WORKSPACE_LABEL = /电脑同源|电脑原有|主会话新建|分身/;
+const legacyLabels = new Map([['电脑同源', '工作区'], ['电脑原有', '工作区'], ['主会话新建', '新事项']]);
+const LEGACY_WORKSPACE_LABEL = /电脑同源|电脑原有|主会话新建/;
 
 const CONNECTORS = [
   ['mac_base', 'mac_bridge', 'Mac 守护桥', '手机与电脑共享工作进展', '只有已配对设备可访问'],
@@ -36,18 +51,17 @@ export function replaceLegacyLabels(value) {
 }
 
 export function createWireTextStream(emit) {
-  const prefixes = [...legacyLabels.keys(), '/Users/'].flatMap(value =>
+  const prefixes = [...legacyLabels.keys()].flatMap(value =>
     Array.from({length: value.length - 1}, (_unused, index) => value.slice(0, index + 1)));
   let tail = '';
   return (chunk, flush = false) => {
     const text = tail + chunk;
-    const partialPath = flush ? '' : (text.match(/\/Users\/[^\s"'\x60)\]}]*$/)?.[0] ?? '');
-    let hold = partialPath.length;
+    let hold = 0;
     if (!flush) for (const prefix of prefixes) {
       if (text.endsWith(prefix)) hold = Math.max(hold, prefix.length);
     }
     tail = hold ? text.slice(-hold) : '';
-    const delta = replaceLegacyLabels(text.slice(0, text.length - hold)).replace(userPath, '[本机工作区]');
+    const delta = replaceLegacyLabels(text.slice(0, text.length - hold));
     if (delta) emit(delta);
   };
 }
@@ -55,26 +69,34 @@ export function createWireTextStream(emit) {
 export function cleanWireText(value, fallback = '') {
   if (typeof value !== 'string') return fallback;
   const cleaned = replaceLegacyLabels(value)
-    .replace(userPath, '[本机工作区]')
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ');
   return cleaned.trim() ? cleaned : fallback;
 }
 
 export function stringifyWire(payload) {
-  return JSON.stringify(payload, (_key, value) => typeof value === 'string' ? replaceLegacyLabels(value) : value);
+  return JSON.stringify(payload, function (key, value) {
+    if (typeof value !== 'string') return value;
+    if (key === 'text' && this && typeof this === 'object' && this.role === 'user') return value;
+    return replaceLegacyLabels(value);
+  });
 }
 
 export function projectMessages(rows, nowIso) {
-  return asArray(rows).filter((row) => row && typeof row.text === 'string').map((row, index) => ({
-    id: String(row.id || `message-${index + 1}`),
-    role: row.role === 'assistant' ? 'assistant' : 'user',
-    text: cleanWireText(row.text),
-    createdAt: wireDate(row.createdAt, nowIso),
-    ...(row.tier ? { tier: row.tier } : {}),
-    ...(row.briefCard ? { briefCard: row.briefCard } : {}),
-    ...(row.widgets ? { widgets: row.widgets } : {}),
-    ...(row.toolSteps ? { toolSteps: row.toolSteps } : {}),
-  }));
+  return asArray(rows).filter((row) => row && typeof row.text === 'string').map((row, index) => {
+    const role = row.role === 'assistant' ? 'assistant' : 'user';
+    return {
+      id: String(row.id || `message-${index + 1}`),
+      role,
+      text: role === 'user'
+        ? row.text.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ')
+        : cleanWireText(row.text),
+      createdAt: wireDate(row.createdAt, nowIso),
+      ...(row.tier ? { tier: row.tier } : {}),
+      ...(row.briefCard ? { briefCard: row.briefCard } : {}),
+      ...(row.widgets ? { widgets: row.widgets } : {}),
+      ...(row.toolSteps ? { toolSteps: row.toolSteps } : {}),
+    };
+  });
 }
 
 /** Compact only the mobile projection. Raw logs, user input and cursors stay intact. */
@@ -187,11 +209,11 @@ export function projectDossier(row, nowIso) {
   };
 }
 
-export function projectCarousel(dossiers) {
+export function projectCarousel(dossiers, nowMs = Date.now()) {
   const isPrebake = row => row.origin === 'proactive_prebake';
   const carouselCards = dossiers.filter((row) => !row.archived).sort((a, b) =>
     Number(isPrebake(b)) - Number(isPrebake(a)) ||
-    DOSSIER_PRIORITY[a.status] - DOSSIER_PRIORITY[b.status] || Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).slice(0, 5);
+    dossierStatusRank(a, nowMs) - dossierStatusRank(b, nowMs) || (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0)).slice(0, 5);
   const first = carouselCards[0];
   const todayFocus = first ? {
     ...first,

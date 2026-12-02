@@ -15,11 +15,23 @@ import {
   asArray, cleanWireText, projectCarousel, projectConnectorLedger, projectDossier, projectLiveInsight, projectMemoryItem, projectMessages,
   projectReminderFields, projectRoutine, projectSchedule, stringifyWire,
 } from './mobile-wire.js';
+import {
+  deriveRendezvousMaterial,
+  publishPinBootstrapBeacon,
+  publishRendezvousBeacon,
+} from './mobile-rendezvous.js';
+import {
+  ensureCloudflaredBinary,
+  findCloudflaredBinary,
+  startQuickTunnel,
+} from './mobile-tunnel.js';
 
 const execFileAsync = promisify(execFile);
 
 export const DEFAULT_MOBILE_PORT = 58471;
 export const MOBILE_PIN_TTL_MS = 15 * 60 * 1000;
+export const IOS_APP_STORE_URL = 'https://apps.apple.com/app/id6835137129';
+export const ANDROID_APK_DOWNLOAD_URL = 'https://github.com/oxmumu3/dsh-project-companion/releases/latest/download/DSH-Dot-android.apk';
 const UNDO_TTL_MS = 12_000;
 const CHECKLIST_READ_ONLY_MESSAGE = '执行步骤由会话自动推进，请在对话中直接回复。';
 
@@ -49,6 +61,10 @@ export function computeTokenFingerprint(bearerToken) {
 }
 
 export function deriveRendezvousTopic(bearerToken) {
+  const cleanHex = String(bearerToken || '').trim().toLowerCase();
+  if (/^[0-9a-f]{64}$/.test(cleanHex)) {
+    return deriveRendezvousMaterial(cleanHex).topic;
+  }
   const mac = crypto
     .createHmac('sha256', Buffer.from(String(bearerToken || ''), 'utf8'))
     .update('dot-mobile-rendezvous-topic-v1')
@@ -63,7 +79,7 @@ export function listLanIPv4Addresses() {
     const out = [];
     for (const [name, entries] of Object.entries(nets)) {
       if (!Array.isArray(entries)) continue;
-      if (/^(lo|utun|llw|awdl|bridge|gif|stf|anpi)/i.test(name)) continue;
+      if (/^(lo|utun|llw|awdl|bridge|gif|stf|anpi|vEthernet|wsl|docker|br-|virbr|tailscale|tun|tap)/i.test(name)) continue;
       for (const entry of entries) {
         if (entry && entry.family === 'IPv4' && !entry.internal && entry.address) {
           out.push(entry.address);
@@ -78,10 +94,15 @@ export function listLanIPv4Addresses() {
 
 export function listTailscaleAddresses(interfaces) {
   try {
-    const addresses = new Set();
+    const ipv4 = new Set();
+    const ipv6 = new Set();
     for (const [name, entries] of Object.entries(interfaces ?? os.networkInterfaces())) {
-      if (!/^utun\d+$/.test(name) || !Array.isArray(entries)) continue;
-      const v4 = [], v6 = [];
+      if (!Array.isArray(entries)) continue;
+      const isUtun = /^utun\d+$/i.test(name);
+      const isNamedTailscale = /^(tailscale\d*|Tailscale.*)$/i.test(name);
+      if (!isUtun && !isNamedTailscale) continue;
+      const v4 = [];
+      const v6 = [];
       for (const entry of entries) {
         if (entry?.internal || typeof entry?.address !== 'string') continue;
         const address = entry.address.split('%')[0];
@@ -89,20 +110,26 @@ export function listTailscaleAddresses(interfaces) {
           const [first, second] = address.split('.').map(Number);
           if (first === 100 && second >= 64 && second <= 127) v4.push(address);
         } else if ((entry.family === 'IPv6' || entry.family === 6) && isIPv6(address) &&
-            /^fd7a:115c:a1e0:/i.test(address)) v6.push(address);
+            /^fd7a:115c:a1e0:/i.test(address)) {
+          v6.push(address.toLowerCase());
+        }
       }
-      if (v4.length && v6.length) for (const address of [...v4, ...v6]) addresses.add(address);
+      if (isUtun && (!v4.length || !v6.length)) continue;
+      if (isNamedTailscale && !v4.length && !v6.length) continue;
+      for (const address of v4) ipv4.add(address);
+      for (const address of v6) ipv6.add(address);
     }
-    return [...addresses];
+    return [...ipv4, ...ipv6];
   } catch {
     return [];
   }
 }
 
-export function buildMobilePairUrl({ pin, lanUrl, remoteUrl, deviceName }) {
+export function buildMobilePairUrl({ pin, lanUrl, tailscaleUrl, remoteUrl, deviceName }) {
   const params = new URLSearchParams();
   params.set('pin', String(pin || ''));
   if (lanUrl) params.set('lan', String(lanUrl));
+  if (tailscaleUrl) params.set('ts', String(tailscaleUrl));
   if (remoteUrl) params.set('remote', String(remoteUrl));
   if (deviceName) params.set('name', String(deviceName));
   return `dotmobile://pair?${params.toString()}`;
@@ -116,6 +143,25 @@ export function extractQrSvgParts(text) {
     qrViewBox: viewBoxMatch?.[1] || '0 0 64 64',
     qrPathD: pathMatch?.[1] || '',
   };
+}
+
+let cachedDownloadQrs = null;
+function getDownloadQrs() {
+  if (!cachedDownloadQrs) {
+    cachedDownloadQrs = {
+      iosDownloadUrl: IOS_APP_STORE_URL,
+      androidDownloadUrl: ANDROID_APK_DOWNLOAD_URL,
+      iosDownloadQr: {
+        url: IOS_APP_STORE_URL,
+        ...extractQrSvgParts(IOS_APP_STORE_URL),
+      },
+      androidDownloadQr: {
+        url: ANDROID_APK_DOWNLOAD_URL,
+        ...extractQrSvgParts(ANDROID_APK_DOWNLOAD_URL),
+      },
+    };
+  }
+  return cachedDownloadQrs;
 }
 
 function generatePin() {
@@ -230,29 +276,86 @@ function readJsonBody(req, maxBytes = 256 * 1024) {
 
 function startBonjour({ port, deviceName, lanUrl = '', fingerprint = '' }) {
   const dnsSdBin = '/usr/bin/dns-sd';
-  if (!fs.existsSync(dnsSdBin)) return { active: false, stop() {} };
+  let currentLanUrl = String(lanUrl || '').trim();
+  if (!fs.existsSync(dnsSdBin)) {
+    return {
+      active: false,
+      updateLanUrl(nextLanUrl) {
+        const next = String(nextLanUrl || '').trim();
+        if (next === currentLanUrl) return false;
+        currentLanUrl = next;
+        return true;
+      },
+      stop() {},
+    };
+  }
   let stopped = false;
   let child = null;
+  let relaunchTimer = null;
+  let immediateRestart = false;
   const launch = () => {
     if (stopped) return;
+    if (relaunchTimer) {
+      clearTimeout(relaunchTimer);
+      relaunchTimer = null;
+    }
     const txtRecords = ['v=1', 'app=dot-mobile', `host=${deviceName}`];
-    if (lanUrl) txtRecords.push(`lan=${String(lanUrl).trim()}`);
+    if (currentLanUrl) txtRecords.push(`lan=${currentLanUrl}`);
     if (fingerprint) txtRecords.push(`fp=${String(fingerprint).trim()}`);
-    child = spawn(
+    const spawned = spawn(
       dnsSdBin,
       ['-R', `Dot · ${deviceName}`, '_dotmobile._tcp', 'local', String(port), ...txtRecords],
       { stdio: 'ignore' }
     );
-    child.on('exit', () => {
-      if (!stopped) setTimeout(launch, 3000).unref();
+    child = spawned;
+    spawned.on('exit', () => {
+      if (child !== spawned) return;
+      child = null;
+      if (stopped) return;
+      if (immediateRestart) {
+        immediateRestart = false;
+        setImmediate(launch);
+        return;
+      }
+      relaunchTimer = setTimeout(() => {
+        relaunchTimer = null;
+        launch();
+      }, 3000);
+      relaunchTimer.unref?.();
     });
-    child.on('error', () => {});
+    spawned.on('error', () => {});
   };
   launch();
   return {
     active: true,
+    updateLanUrl(nextLanUrl) {
+      const next = String(nextLanUrl || '').trim();
+      if (next === currentLanUrl) return false;
+      currentLanUrl = next;
+      if (stopped) return true;
+      if (relaunchTimer) {
+        clearTimeout(relaunchTimer);
+        relaunchTimer = null;
+      }
+      if (child && !child.killed) {
+        immediateRestart = true;
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          immediateRestart = false;
+        }
+      } else {
+        launch();
+      }
+      return true;
+    },
     stop() {
       stopped = true;
+      immediateRestart = false;
+      if (relaunchTimer) {
+        clearTimeout(relaunchTimer);
+        relaunchTimer = null;
+      }
       if (child && !child.killed) {
         try {
           child.kill('SIGTERM');
@@ -260,6 +363,7 @@ function startBonjour({ port, deviceName, lanUrl = '', fingerprint = '' }) {
           // Ignore
         }
       }
+      child = null;
     },
   };
 }
@@ -330,6 +434,8 @@ export function createMobileCompanion(options = {}) {
   const allowLoopbackProbe = Boolean(options.allowLoopbackProbe ?? !isTestOrSynthetic);
   const enableBonjour = options.enableBonjour !== false && !isTestOrSynthetic;
   const enableNotifications = options.enableNotifications !== false && !isTestOrSynthetic;
+  const enableTunnel = options.enableTunnel ?? (!isTestOrSynthetic && process.env.DOT_MOBILE_DISABLE_TUNNEL !== '1');
+  const enableRendezvous = options.enableRendezvous ?? (!isTestOrSynthetic && process.env.DOT_MOBILE_DISABLE_RENDEZVOUS !== '1');
   const fetchImpl = options.fetchImpl || globalThis.fetch;
 
   let memoryConfig = null;
@@ -372,9 +478,13 @@ export function createMobileCompanion(options = {}) {
   let externalHealth = null;
   let embeddedServer = null;
   let bonjourHandle = { stop() {} };
+  let tunnelHandle = { stop() {}, checkNow: async () => ({ healthy: false, skipped: true }) };
   let heartbeatTimer = null;
+  let beaconRefreshInterval = null;
+  let networkWatchInterval = null;
   let boundPort = configuredPort;
   let startingPromise = null;
+  let beaconSyncPromise = Promise.resolve();
   const sseClients = new Set();
   const pairAttemptsByKey = new Map();
   const chatQueues = new Map();
@@ -424,6 +534,7 @@ export function createMobileCompanion(options = {}) {
     const pinExpiresAt = pinValid ? current.pinExpiresAt : now + MOBILE_PIN_TTL_MS;
 
     const next = {
+      ...(current && typeof current === 'object' ? current : {}),
       version: 1,
       port,
       bearerToken,
@@ -454,6 +565,21 @@ export function createMobileCompanion(options = {}) {
       }
     }
     return next;
+  }
+
+  function updateRemoteUrl(remoteUrl) {
+    const cfg = loadOrCreateConfig();
+    cfg.remoteUrl = remoteUrl || null;
+    cfg.updatedAt = new Date().toISOString();
+    memoryConfig = cfg;
+    if (configPath) {
+      try {
+        atomicWriteJson(configPath, cfg);
+      } catch {
+        // Non-fatal in read-only environments
+      }
+    }
+    return cfg;
   }
 
   function recordPairingSuccess(deviceInfo = {}) {
@@ -542,7 +668,7 @@ export function createMobileCompanion(options = {}) {
       if (typeof id === 'string' && id) uniqueSessions.set(id, { ...row, id });
     }
     const dossiers = Array.from(uniqueSessions.values(), (row) => projectDossier(row, nowIso));
-    const { carouselCards, todayFocus, secondaryQueue } = projectCarousel(dossiers);
+    const { carouselCards, todayFocus, secondaryQueue } = projectCarousel(dossiers, date.getTime());
     const counts = {
       wait: carouselCards.filter((d) => d.status === 'wait').length,
       run: carouselCards.filter((d) => d.status === 'run').length,
@@ -640,15 +766,70 @@ export function createMobileCompanion(options = {}) {
 
   function currentLanUrls() {
     const p = boundPort > 0 ? boundPort : loadOrCreateConfig().port;
-    const ips = listLanIPv4Addresses();
-    return [...new Set([...ips.map((ip) => `http://${ip}:${p}`), ...currentTailscaleUrls()])];
+    return listLanIPv4Addresses().map((ip) => `http://${ip}:${p}`);
   }
 
-  function currentTailscaleUrls() {
-    const p = boundPort > 0 ? boundPort : loadOrCreateConfig().port;
+  function currentTailscaleUrls(cfg = loadOrCreateConfig()) {
+    const p = boundPort > 0 ? boundPort : cfg.port;
     const addresses = listTailscaleAddresses();
-    return addresses.filter(address => host === '::' || (host === '0.0.0.0' && isIPv4(address)) || host === address)
-      .map(address => `http://${isIPv6(address) ? `[${address}]` : address}:${p}`);
+    const detected = addresses
+      .filter((address) => host === '::' || (host === '0.0.0.0' && isIPv4(address)) || host === address)
+      .map((address) => `http://${isIPv6(address) ? `[${address}]` : address}:${p}`);
+    const overrideRaw = String(process.env.DOT_TAILSCALE_URL || cfg?.tailscaleUrl || '').trim();
+    const override = /^https?:\/\/[^/\s]+/i.test(overrideRaw) ? overrideRaw.replace(/\/+$/, '') : null;
+    return [...new Set([...(override ? [override] : []), ...detected])];
+  }
+
+  function connectionUrls(cfg = loadOrCreateConfig()) {
+    const lanUrls = currentLanUrls();
+    const tailscaleUrls = currentTailscaleUrls(cfg);
+    const remoteUrl = cfg?.namedTunnelUrl || cfg?.remoteUrl || null;
+    return {
+      lanUrl: lanUrls[0] || null,
+      lanUrls,
+      tailscaleUrl: tailscaleUrls[0] || null,
+      tailscaleUrls,
+      remoteUrl,
+      reachableUrls: [...new Set([...lanUrls, ...tailscaleUrls, ...(remoteUrl ? [remoteUrl] : [])])],
+    };
+  }
+
+  async function runSyncBeacons(remoteUrlOverride) {
+    if (!enableRendezvous) return;
+    const cfg = loadOrCreateConfig();
+    const urls = connectionUrls(cfg);
+    const lanUrl = urls.lanUrl || `http://127.0.0.1:${boundPort > 0 ? boundPort : cfg.port}`;
+    const remoteUrl = remoteUrlOverride ?? urls.remoteUrl ?? null;
+    await publishRendezvousBeacon({
+      bearerTokenHex: cfg.bearerToken,
+      lanUrl,
+      tailscaleUrl: urls.tailscaleUrl,
+      tailscaleUrls: urls.tailscaleUrls,
+      remoteUrl,
+      deviceName: cfg.deviceName,
+      port: boundPort > 0 ? boundPort : cfg.port,
+      fetchImpl,
+    });
+    if (cfg.pinExpiresAt > Date.now()) {
+      await publishPinBootstrapBeacon({
+        pin: cfg.pairingPin,
+        expiresAt: cfg.pinExpiresAt,
+        lanUrl,
+        tailscaleUrl: urls.tailscaleUrl,
+        tailscaleUrls: urls.tailscaleUrls,
+        remoteUrl,
+        deviceName: cfg.deviceName,
+        fetchImpl,
+      });
+    }
+  }
+
+  function syncBeacons(remoteUrlOverride) {
+    const next = beaconSyncPromise
+      .catch(() => {})
+      .then(() => runSyncBeacons(remoteUrlOverride));
+    beaconSyncPromise = next;
+    return next;
   }
 
   function checkRateLimit(req) {
@@ -1095,7 +1276,7 @@ export function createMobileCompanion(options = {}) {
   }
 
   async function handleCommandBody(body = {}) {
-    const text = sanitizeForMobile(String(body.text || ''));
+    const text = String(body.text || '').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim();
     if (!text) return { ok: false, error: '内容不能为空', snapshot: await buildSnapshot() };
     const nowIso = new Date().toISOString();
     appendMainMessage('user', text);
@@ -1172,7 +1353,7 @@ export function createMobileCompanion(options = {}) {
       let latestCfg = loadOrCreateConfig();
       try {
         if (req.method === 'GET' && pathname === '/api/health') {
-          const lanUrls = currentLanUrls();
+          const urls = connectionUrls(latestCfg);
           sendJson(res, 200, {
             ok: true,
             app: 'dsh-dot-embedded',
@@ -1180,12 +1361,12 @@ export function createMobileCompanion(options = {}) {
             deviceName: latestCfg.deviceName,
             port: boundPort,
             fingerprint: computeTokenFingerprint(latestCfg.bearerToken),
-            lanUrl: lanUrls[0] || null,
+            ...urls,
             paired: Boolean(latestCfg.lastPairedAt || Number(latestCfg.pairedCount || 0) > 0),
             pairedCount: Number(latestCfg.pairedCount || 0),
             lastPairedAt: latestCfg.lastPairedAt || null,
             dshDetected: true,
-            tunnelReady: Boolean(latestCfg.remoteUrl),
+            tunnelReady: Boolean(urls.remoteUrl),
           });
           return;
         }
@@ -1242,16 +1423,16 @@ export function createMobileCompanion(options = {}) {
             return;
           }
           latestCfg = recordPairingSuccess({ deviceName: body?.deviceName });
-          const lanUrls = currentLanUrls();
+          const urls = connectionUrls(latestCfg);
           sendJson(res, 200, {
             ok: true,
             token: latestCfg.bearerToken,
             fingerprint: computeTokenFingerprint(latestCfg.bearerToken),
             deviceName: latestCfg.deviceName,
             port: boundPort,
-            lanUrl: lanUrls[0] || `http://127.0.0.1:${boundPort}`,
-            lanUrls,
-            remoteUrl: latestCfg.remoteUrl || null,
+            ...urls,
+            lanUrl: urls.lanUrl || (urls.tailscaleUrl ? null : `http://127.0.0.1:${boundPort}`),
+            tunnelReady: Boolean(urls.remoteUrl),
             rendezvousTopic: deriveRendezvousTopic(latestCfg.bearerToken),
             snapshot: await buildSnapshot(),
           });
@@ -1264,16 +1445,13 @@ export function createMobileCompanion(options = {}) {
         }
 
         if (req.method === 'GET' && pathname === '/api/bootstrap') {
-          const lanUrls = currentLanUrls();
+          const urls = connectionUrls(latestCfg);
           sendJson(res, 200, {
             ok: true,
             connection: {
               deviceName: latestCfg.deviceName,
               port: boundPort,
-              lanUrl: lanUrls[0] || null,
-              lanUrls,
-              tailscaleUrls: currentTailscaleUrls(),
-              remoteUrl: latestCfg.remoteUrl || null,
+              ...urls,
               rendezvousTopic: deriveRendezvousTopic(latestCfg.bearerToken),
             },
             snapshot: await buildSnapshot(),
@@ -1494,14 +1672,78 @@ export function createMobileCompanion(options = {}) {
         embeddedServer = server;
         const addr = server.address();
         boundPort = typeof addr === 'object' && addr ? addr.port : configuredPort;
+        const expectedFingerprint = computeTokenFingerprint(cfg.bearerToken);
         if (enableBonjour) {
           bonjourHandle = startBonjour({
             port: boundPort,
             deviceName: cfg.deviceName,
             lanUrl: currentLanUrls()[0] || '',
-            fingerprint: computeTokenFingerprint(cfg.bearerToken),
+            fingerprint: expectedFingerprint,
           });
         }
+        const launchTunnel = (binary) => {
+          if (isClosed() || embeddedServer !== server) return;
+          const curCfg = loadOrCreateConfig();
+          tunnelHandle = startQuickTunnel({
+            localPort: boundPort,
+            stateDir,
+            binary,
+            expectedFingerprint,
+            namedTunnel: curCfg.namedTunnelUrl
+              ? {
+                  name: curCfg.namedTunnelName,
+                  url: curCfg.namedTunnelUrl,
+                  credentialsFile: curCfg.namedTunnelCredentialsFile,
+                  token: curCfg.cloudflareTunnelToken,
+                }
+              : null,
+            onUrl: (url) => {
+              updateRemoteUrl(url);
+              syncBeacons(url).catch(() => {});
+            },
+          });
+        };
+        if (enableTunnel) {
+          const existingBin = findCloudflaredBinary(stateDir);
+          if (existingBin) {
+            launchTunnel(existingBin);
+          } else {
+            void ensureCloudflaredBinary({ stateDir })
+              .then((res) => {
+                if (res?.ok && res.binary && !isClosed() && embeddedServer === server) {
+                  launchTunnel(res.binary);
+                }
+              })
+              .catch(() => {});
+          }
+        }
+        if (!(enableTunnel && cfg.namedTunnelUrl)) {
+          syncBeacons().catch(() => {});
+        }
+        if (enableRendezvous) {
+          beaconRefreshInterval = setInterval(() => {
+            syncBeacons().catch(() => {});
+          }, 4 * 60_000);
+          beaconRefreshInterval.unref?.();
+        }
+        let lastPrimaryLanUrl = currentLanUrls()[0] || '';
+        let lastTailscaleUrl = currentTailscaleUrls()[0] || null;
+        let lastWatchTickAt = Date.now();
+        networkWatchInterval = setInterval(() => {
+          const nowTs = Date.now();
+          const wokeFromSleep = nowTs - lastWatchTickAt > 45_000;
+          lastWatchTickAt = nowTs;
+          const nextPrimaryLanUrl = currentLanUrls()[0] || '';
+          const nextTailscaleUrl = currentTailscaleUrls()[0] || null;
+          if (nextPrimaryLanUrl !== lastPrimaryLanUrl || nextTailscaleUrl !== lastTailscaleUrl || wokeFromSleep) {
+            lastPrimaryLanUrl = nextPrimaryLanUrl;
+            lastTailscaleUrl = nextTailscaleUrl;
+            bonjourHandle.updateLanUrl?.(nextPrimaryLanUrl);
+            tunnelHandle.checkNow?.({ immediateRecycle: true }).catch(() => {});
+            syncBeacons().catch(() => {});
+          }
+        }, 12_000);
+        networkWatchInterval.unref?.();
         heartbeatTimer = setInterval(() => {
           for (const client of sseClients) {
             try {
@@ -1539,7 +1781,9 @@ export function createMobileCompanion(options = {}) {
     if (allowLoopbackProbe && !embeddedServer) {
       await probeExternalBridge();
     }
-    const lanUrls = currentLanUrls();
+    const urls = connectionUrls(cfg);
+    const remoteUrl = cfg.namedTunnelUrl || cfg.remoteUrl || externalHealth?.remoteUrl || null;
+    const tailscaleUrl = urls.tailscaleUrl || externalHealth?.tailscaleUrl || null;
     const pairedCount = Math.max(
       Number(cfg.pairedCount || 0),
       Number(externalHealth?.pairedCount || 0)
@@ -1565,9 +1809,12 @@ export function createMobileCompanion(options = {}) {
       pairedCount,
       lastPairedAt: cfg.lastPairedAt || externalHealth?.lastPairedAt || null,
       lastPairedDevice: cfg.lastPairedDevice || null,
-      tunnelReady: Boolean(cfg.remoteUrl || externalHealth?.tunnelReady),
+      tunnelReady: Boolean(remoteUrl || externalHealth?.tunnelReady),
+      tailscaleReady: Boolean(tailscaleUrl),
       bridgeActive: Boolean(embeddedServer || externalHealth?.ok),
-      lanUrl: lanUrls[0] || externalHealth?.lanUrl || null,
+      lanUrl: urls.lanUrl || externalHealth?.lanUrl || null,
+      tailscaleUrl,
+      remoteUrl,
       iphoneSystem,
     };
   }
@@ -1582,6 +1829,9 @@ export function createMobileCompanion(options = {}) {
       await startEmbeddedServer();
     }
     const cfg = loadOrCreateConfig({ rotate });
+    if (rotate && embeddedServer) {
+      syncBeacons().catch(() => {});
+    }
     if (ext?.ok && allowLoopbackProbe && typeof fetchImpl === 'function') {
       const probePort = configuredPort > 0 ? configuredPort : cfg.port;
       fetchImpl(`http://127.0.0.1:${probePort}/api/pair/request-pin`, {
@@ -1591,17 +1841,25 @@ export function createMobileCompanion(options = {}) {
         signal: AbortSignal.timeout(450),
       }).catch(() => {});
     }
-    const lanUrls = currentLanUrls();
-    const lanUrl = lanUrls[0] || `http://127.0.0.1:${boundPort || cfg.port}`;
+    const urls = connectionUrls(cfg);
+    const lanUrl = urls.lanUrl || ext?.lanUrl || `http://127.0.0.1:${boundPort || cfg.port}`;
+    const tailscaleUrls = urls.tailscaleUrls.length
+      ? urls.tailscaleUrls
+      : asArray(ext?.tailscaleUrls).filter((u) => typeof u === 'string' && u.trim());
+    const tailscaleUrl = tailscaleUrls[0] || ext?.tailscaleUrl || null;
+    const remoteUrl = cfg.namedTunnelUrl || cfg.remoteUrl || ext?.remoteUrl || null;
     const qrUrl = buildMobilePairUrl({
       pin: cfg.pairingPin,
       lanUrl,
-      remoteUrl: cfg.remoteUrl,
+      tailscaleUrl,
+      remoteUrl,
       deviceName: cfg.deviceName,
     });
     const { qrViewBox, qrPathD } = extractQrSvgParts(qrUrl);
     const pairedCount = Math.max(Number(cfg.pairedCount || 0), Number(ext?.pairedCount || 0));
     const paired = Boolean(cfg.lastPairedAt || pairedCount > 0 || ext?.paired);
+    const downloads = getDownloadQrs();
+    const tunnelReady = Boolean(remoteUrl || ext?.tunnelReady);
     return {
       ok: true,
       pair: {
@@ -1611,14 +1869,22 @@ export function createMobileCompanion(options = {}) {
         deviceName: cfg.deviceName,
         port: boundPort || cfg.port,
         lanUrl,
-        remoteUrl: cfg.remoteUrl || null,
-        tunnelReady: Boolean(cfg.remoteUrl || ext?.tunnelReady),
+        tailscaleUrl,
+        tailscaleUrls,
+        tailscaleReady: Boolean(tailscaleUrl),
+        remoteUrl,
+        tunnelReady,
+        tunnelState: tunnelReady ? 'ready' : (enableTunnel && embeddedServer ? 'starting' : 'unavailable'),
         bridgeActive: Boolean(embeddedServer || ext?.ok),
         paired,
         pairedCount,
         qrUrl,
         qrViewBox,
         qrPathD,
+        iosDownloadUrl: downloads.iosDownloadUrl,
+        androidDownloadUrl: downloads.androidDownloadUrl,
+        iosDownloadQr: downloads.iosDownloadQr,
+        androidDownloadQr: downloads.androidDownloadQr,
       },
     };
   }
@@ -1632,8 +1898,21 @@ export function createMobileCompanion(options = {}) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
     }
+    if (beaconRefreshInterval) {
+      clearInterval(beaconRefreshInterval);
+      beaconRefreshInterval = null;
+    }
+    if (networkWatchInterval) {
+      clearInterval(networkWatchInterval);
+      networkWatchInterval = null;
+    }
     try {
       bonjourHandle.stop();
+    } catch {
+      // Ignore
+    }
+    try {
+      tunnelHandle.stop();
     } catch {
       // Ignore
     }

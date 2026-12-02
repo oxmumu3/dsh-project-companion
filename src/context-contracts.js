@@ -216,6 +216,7 @@ function projectRow(source, row, operation) {
   if (!plain(row)) return null;
   const coverage = { truncated: false };
   const base = { id: firstText(row.id, row.documentId, row.presentationId, row.spreadsheetId, row.fileId, row.taskId), title: firstText(row.title, row.name, row.summary, row.subject), text: '' };
+  if (typeof row.accountEmail === 'string' && row.accountEmail.includes('@')) base.accountEmail = cleanText(row.accountEmail).slice(0, 200);
   const modified = firstText(row.updated_at, row.updatedAt, row.updated, row.modifiedTime, row.modifiedDate); if (modified && Number.isFinite(Date.parse(modified))) base.updatedAt = modified;
   const created=firstText(row.created_at,row.createdAt,row.createdTime);if(created&&Number.isFinite(Date.parse(created)))base.createdAt=new Date(created).toISOString();
   const url = safeUrl(firstText(row.url, row.htmlLink, row.webViewLink, row.viewUrl), source); if (url) base.url = url;
@@ -348,6 +349,7 @@ export function projectDotBulk(source, canonical, { operation } = {}) {
         from: clipped(firstText(row.from, message?.from, header(message, 'From')), 200),
         ...(received && Number.isFinite(Date.parse(received)) ? {receivedAt: new Date(received).toISOString()} : {}),
         snippet: clipped(firstText(row.snippet, message?.snippet, row.text), 600),
+        ...(typeof row.accountEmail === 'string' && row.accountEmail.includes('@') ? {accountEmail: clipped(row.accountEmail, 200)} : {}),
       });
     }
     return {items, truncated: value?.truncated === true || rows.length > 30};
@@ -412,6 +414,7 @@ export function projectDotBulk(source, canonical, { operation } = {}) {
         ...(endAt ? { endAt } : {}),
         ...(allDay ? { allDay: true } : {}),
         ...(['confirmed', 'tentative', 'cancelled'].includes(row.status) ? { status: row.status } : {}),
+        ...(typeof row.accountEmail === 'string' && row.accountEmail.includes('@') ? { accountEmail: clipped(row.accountEmail, 200) } : {}),
       });
     }
     return { items, truncated: rows.length > 500 };

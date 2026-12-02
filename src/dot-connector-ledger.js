@@ -13,7 +13,7 @@ const SOURCE_SHORT_LABEL = {
   gmail: 'Gmail', calendar: '日历', drive: 'Drive', docs: 'Docs', sheets: 'Sheets', slides: 'Slides', flomo: 'flomo', dida: '滴答清单',
 };
 
-export function createDotConnectorLedger({dotSources, context, workspaceAccess, readMobile, readWechat, canEnable, onChange}) {
+export function createDotConnectorLedger({dotSources, context, workspaceAccess, readMobile, readWechat, readGoogleMcp, canEnable, onChange}) {
   const credential = source => {
     try { return context.credentialFingerprint(source); }
     catch { return {configured: false, key: null}; }
@@ -23,9 +23,10 @@ export function createDotConnectorLedger({dotSources, context, workspaceAccess, 
     return current.configured && row?.credentialKey === current.key ? current.key : null;
   };
   async function snapshot() {
-    const [sources, mobile, wechat, workspace] = await Promise.all([
+    const [sources, mobile, wechat, workspace, googleMcp] = await Promise.all([
       dotSources.snapshot(), readMobile(), readWechat(),
       workspaceAccess.capture().catch(() => null),
+      Promise.resolve(readGoogleMcp?.()).catch(() => null),
     ]);
     const rows = new Map(sources.sources.map(row => [row.source, row]));
     const contextMode = workspace?.contextMode ?? 'full_local';
@@ -41,6 +42,21 @@ export function createDotConnectorLedger({dotSources, context, workspaceAccess, 
         boundaryNote: '读取范围限于已授权的工作区。', connected: hasGrants, enabled: hasGrants,
         contextMode, statusText: hasGrants ? '已授权' : '待选择', canToggle: workspace !== null},
       ...outside.map(({sources: ids, ...item}) => {
+        if (item.id === 'google_suite' && Array.isArray(googleMcp?.accounts) && googleMcp.accounts.length > 0) {
+          const accs = googleMcp.accounts;
+          const active = accs.some(acc => Array.isArray(acc.enabledServices) && acc.enabledServices.length > 0);
+          const emails = accs.map(acc => acc.email).filter(Boolean).join('、');
+          return {
+            ...item,
+            title: 'Google Workspace',
+            subtitle: emails ? `已连接 ${emails}` : item.subtitle,
+            group: 'external_apps',
+            connected: true,
+            enabled: active,
+            canToggle: false,
+            statusText: active ? '已开启' : '已暂停',
+          };
+        }
         const connected = ids
           ? ids.some(id => Boolean(grantKey(id, rows.get(id))))
           : wechat === true;
@@ -56,7 +72,7 @@ export function createDotConnectorLedger({dotSources, context, workspaceAccess, 
         const subtitle = enabled && reconnectNames.length ? `${item.subtitle} · ${reconnectNames.join('、')}待重连` : item.subtitle;
         return {...item, subtitle, group: 'external_apps', connected, enabled,
           canToggle: connected || Boolean(ids?.some(id => rows.get(id)?.enabled === true)),
-          statusText: enabled ? '已授权' : connected ? '已关闭' : configured ? '请在桌面连接' : '待授权'};
+          statusText: enabled ? '已开启' : connected ? '已暂停' : configured ? '请在桌面连接' : '待连接'};
       }),
     ];
     return {connectors, enabledCount: connectors.filter(item => item.enabled).length,

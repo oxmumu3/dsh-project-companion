@@ -14,10 +14,23 @@ const SESSION_STATUS = {
   prebake: {rank: -1, label: '预办就绪'},
   wait: {rank: 0, label: '待你拍板'},
   run: {rank: 1, label: '推进中'},
-  done: {rank: 2, label: '成稿就绪'},
-  quiet: {rank: 3, label: '跟进中'},
+  done: {rank: 3, label: '成稿就绪'},
+  quiet: {rank: 4, label: '跟进中'},
 };
 const STATE_STATUS = {needs_you: 'wait', stuck: 'wait', doing: 'run', done: 'done'};
+const STALE_WAIT_MS = 7 * 24 * 60 * 60 * 1000;
+
+function sessionRank(session, nowMs) {
+  if (session.status === 'prebake') return -1;
+  if (session.status === 'wait') {
+    const updatedMs = Date.parse(session.updatedAt || '');
+    if (Number.isFinite(updatedMs) && (nowMs - updatedMs) > STALE_WAIT_MS) {
+      return 2;
+    }
+    return 0;
+  }
+  return SESSION_STATUS[session.status]?.rank ?? 4;
+}
 
 export const MEMORY_BUCKETS = [
   {id: 'proactive_rules', label: '参谋分寸'},
@@ -74,7 +87,7 @@ function sessionFocusCard(session) {
 
 const CONNECTOR_GROUPS = [
   {id: 'mac_base', title: '这台 Mac 与工作区底座', items: [
-    {id: 'mac_bridge', title: 'Mac 守护桥', subtitle: '连接 iPhone 与此 Mac 的工作会话'},
+    {id: 'mac_bridge', title: 'Mac 守护桥', subtitle: '连接手机（iOS / Android）与此 Mac 的工作会话'},
     {id: 'workspace_grants', title: 'Mac 工作区目录读取范围', subtitle: '仅使用已授权工作区'},
   ]},
   {id: 'external_apps', title: '外部信息与效率应用', items: [
@@ -83,9 +96,9 @@ const CONNECTOR_GROUPS = [
     {id: 'dida', title: '滴答清单', subtitle: '查看待办与截止时间'},
     {id: 'wechat', title: '微信通知', subtitle: '接收早报与需要你拍板的提醒'},
   ]},
-  {id: 'iphone_system', title: 'iPhone 随身端系统感知与配对状态', items: [
+  {id: 'iphone_system', title: '手机随身端系统感知与配对状态', items: [
     {id: 'ios_eventkit', title: '系统日历与提醒事项'},
-    {id: 'ios_health', title: 'Apple Health 睡眠与运动'},
+    {id: 'ios_health', title: '睡眠与运动节律'},
     {id: 'ios_location', title: '地理位置感知'},
     {id: 'ios_focus', title: '专注模式联动'},
     {id: 'ios_voice_vision', title: '语音听写与相机扫描'},
@@ -200,8 +213,9 @@ export function buildMuseViewModel({
     .filter(row => row.origin !== 'proactive_prebake' ||
       (['todo', 'doc'].includes(row.artifactKind) && row.status !== 'run' && row.state !== 'doing'))
     .map(row => sessionModel(row, safeNow));
+  const nowMs = safeNow.getTime();
   const carouselCards = sessions.filter(row => !row.archived)
-    .sort((a, b) => SESSION_STATUS[a.status].rank - SESSION_STATUS[b.status].rank || byNewest(a, b));
+    .sort((a, b) => sessionRank(a, nowMs) - sessionRank(b, nowMs) || byNewest(a, b));
   const archivedSessions = sessions.filter(row => row.archived).sort(byNewest);
   const groupedSessions = new Map();
   for (const session of carouselCards) {
@@ -266,9 +280,11 @@ export function buildMuseViewModel({
       pairedCount: Number(mobileRaw.pairedCount || 0),
       deviceName: clean(mobileRaw.deviceName) || 'Mac',
       tunnelReady: mobileRaw.tunnelReady === true,
+      tailscaleReady: mobileRaw.tailscaleReady === true,
       bridgeActive: mobileRaw.bridgeActive === true,
       iphoneSystem: Array.isArray(mobileRaw.iphoneSystem) ? mobileRaw.iphoneSystem : [],
       lanUrl: clean(mobileRaw.lanUrl) || null,
+      tailscaleUrl: clean(mobileRaw.tailscaleUrl) || null,
       lastPairedAt: mobileRaw.lastPairedAt || null,
     }
     : null;

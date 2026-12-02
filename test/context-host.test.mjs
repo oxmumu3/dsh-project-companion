@@ -31,7 +31,7 @@ async function fixture(t,options={}){
   const transport={catalog:async(source,{signal})=>{calls.push({type:'catalog',source});return options.catalog?.(source,{signal})??{tools:[{name:'list_projects',inputSchema:{type:'object',properties:{limit:{type:'integer'},offset:{type:'integer'}}}}],fetchedAt:'2026-10-19T12:00:00Z'};},call:async(source,name,args,{signal})=>{calls.push({type:'call',source,name,args});return options.call?.(source,name,args,{signal})??{value:{structuredContent:{projects:[{id:'p1',name:'当前事项'}]}},fetchedAt:'2026-10-19T12:00:00Z'};},close:async()=>closed.push('transport')};
   const googleAuth={status:()=>({clientConfigured:false,refreshConfigured:false,authInProgress:false}),start:async()=>{calls.push({type:'google_authorize'});return{url:'https://accounts.google.com/o/oauth2/v2/auth?state=synthetic',expiresAt:'2026-10-19T12:05:00Z'};},getToken:async()=>{throw new Error('must not access Google');},close:async()=>closed.push('googleAuth')};
   options.onRoot?.(ctx);
-  const plugin=await ctx.plugin({name:'synthetic-context-host',inject:['tools','commands','storageDomain','sessions','systemPrompt'],async apply(scope){adapter=await installCompanion(scope,{clock:()=>new Date('2026-10-19T12:00:00Z'),readSetup:async()=>connection,readNativeRoute:options.readNativeRoute??(async()=>({kind:'unbound'})),readBinding:async()=>null,context:{readConfig:()=>({...config}),...(googleTokenVault?{googleTokenVault}:{}),googlePublisher:options.googlePublisher??null,fetch:options.contextFetch??(async()=>{throw new Error('Synthetic context host must not contact real services');}),transport,googleAuth,...(options.flomoAuth?{flomoAuth:options.flomoAuth}:{}),...(options.didaAuth?{didaAuth:options.didaAuth}:{}),...(options.googleCalendarAuth?{googleCalendarAuth:options.googleCalendarAuth}:{}),...(options.googleSuiteAuth?{googleSuiteAuth:options.googleSuiteAuth}:{}),...(options.suiteTransport?{suiteTransport:options.suiteTransport}:{}),...(options.calendarTransport?{calendarTransport:options.calendarTransport}:{})},timers:{setInterval(){throw new Error('context must not start timers');},clearInterval(){}}});}});
+  const plugin=await ctx.plugin({name:'synthetic-context-host',inject:['tools','commands','storageDomain','sessions','systemPrompt'],async apply(scope){adapter=await installCompanion(scope,{clock:()=>new Date('2026-10-19T12:00:00Z'),...(options.useRealSetup?{}:{readSetup:async()=>connection}),...(options.fetch?{fetch:options.fetch}:{}),readNativeRoute:options.readNativeRoute??(async()=>({kind:'unbound'})),readBinding:async()=>null,context:{readConfig:()=>({...config}),...(googleTokenVault?{googleTokenVault}:{}),googlePublisher:options.googlePublisher??null,fetch:options.contextFetch??(async()=>{throw new Error('Synthetic context host must not contact real services');}),transport,googleAuth,...(options.flomoAuth?{flomoAuth:options.flomoAuth}:{}),...(options.didaAuth?{didaAuth:options.didaAuth}:{}),...(options.googleCalendarAuth?{googleCalendarAuth:options.googleCalendarAuth}:{}),...(options.googleSuiteAuth?{googleSuiteAuth:options.googleSuiteAuth}:{}),...(options.googleMcpAccounts?{googleMcpAccounts:options.googleMcpAccounts}:{}),...(options.suiteTransport?{suiteTransport:options.suiteTransport}:{}),...(options.calendarTransport?{calendarTransport:options.calendarTransport}:{})},timers:{setInterval(){throw new Error('context must not start timers');},clearInterval(){}}});}});
   let number=0;
   const tool=async args=>{const response=await ctx.tools.execute({callId:'context-test-'+(++number),name:'personal_context',arguments:args,agent,signal:new AbortController().signal});assert.equal(response.isError,false,JSON.stringify(response));return response.value;};
   const project=async args=>{const response=await ctx.tools.execute({callId:'context-project-'+(++number),name:'project_companion',arguments:args,agent,signal:new AbortController().signal});assert.equal(response.isError,false,JSON.stringify(response));return response.value;};
@@ -287,4 +287,130 @@ test('Google startup disposal observer ignores other fibers and is removed with 
 test('Google callback attempt status is sanitized independently of an existing saved authorization',async t=>{
  const suite={status:()=>({clientConfigured:true,refreshConfigured:true,authInProgress:false,grantedSources:['gmail'],lastAttempt:{status:'failed',reason:'code_rejected',secret:'PRIVATE',url:'https://PRIVATE',code:'PRIVATE'}}),credentialState:()=>({configured:false,key:'d'.repeat(64)})};
  const h=await fixture(t,{googleSuiteAuth:suite});const r=await h.get();assert.deepEqual(r.value.googleSuiteAuth.lastAttempt,{status:'failed',reason:'code_rejected'});assert.equal(r.value.googleSuiteAuth.refreshConfigured,true);assert.doesNotMatch(JSON.stringify(r.value),/PRIVATE|secret|https:\/\/PRIVATE/);
+});
+
+test('standalone Desktop without WeChat binding allows Google Suite OAuth and connect/disconnect while unknown still fails closed',async t=>{
+ for(const standaloneState of ['waiting-qr','missing','auth-unavailable']){
+  const calls=[];
+  const suite={status:()=>({clientConfigured:true,refreshConfigured:false,authInProgress:false,grantedSources:[]}),credentialState:()=>({configured:false,key:'d'.repeat(64)}),start:async settings=>{assert.equal(await settings.authorizeMutation(),true);calls.push('suite_start');return{url:'https://accounts.google.com/o/oauth2/v2/auth?state=standalone',expiresAt:'2099-01-01T00:00:00Z'};}};
+  const h=await fixture(t,{googleSuiteAuth:suite,contextFetch:async()=>new Response('',{status:404})});
+  h.setConnection({state:standaloneState});
+  const snap=await h.get();
+  assert.equal(snap.status,200);
+  assert.equal(snap.value.bindingRevision,null);
+  const authRes=await h.post({action:'google_suite_authorize'});
+  assert.equal(authRes.status,200);
+  assert.match(authRes.value.url,/^https:\/\/accounts\.google\.com\/o\/oauth2\/v2\/auth/);
+  assert.deepEqual(calls,['suite_start']);
+  const connRes=await h.post({action:'connect',source:'dida'});
+  assert.equal(connRes.status,200);
+  assert.equal(connRes.value.sources.find(row=>row.id==='dida').enabled,true);
+  const discRes=await h.post({action:'disconnect',source:'dida'});
+  assert.equal(discRes.status,200);
+  assert.equal(discRes.value.sources.find(row=>row.id==='dida').enabled,false);
+  assert.equal((await h.post({action:'google_suite_authorize',expectedBindingRevision:'a'.repeat(64)})).status,400);
+  h.setConnection({state:'unknown'});
+  assert.equal((await h.post({action:'google_suite_authorize'})).status,400);
+  assert.equal((await h.post({action:'connect',source:'dida'})).status,400);
+ }
+});
+
+test('real readWechatSetup on host webServer 401 still allows Google Suite OAuth and connect/disconnect',async t=>{
+ const suite={status:()=>({clientConfigured:true,refreshConfigured:false,authInProgress:false,grantedSources:[]}),credentialState:()=>({configured:false,key:'d'.repeat(64)}),start:async settings=>{assert.equal(await settings.authorizeMutation(),true);return{url:'https://accounts.google.com/o/oauth2/v2/auth?state=web401',expiresAt:'2099-01-01T00:00:00Z'};}};
+ const h=await fixture(t,{
+  useRealSetup:true,
+  onRoot:ctx=>ctx.provide('webServer',{getOrigin:()=>'http://127.0.0.1:12345'}),
+  fetch:async()=>new Response('unauthorized',{status:401}),
+  googleSuiteAuth:suite,
+  contextFetch:async()=>new Response('',{status:404}),
+ });
+ const snap=await h.get();
+ assert.equal(snap.status,200);
+ assert.equal(snap.value.bindingRevision,null);
+ const authRes=await h.post({action:'google_suite_authorize'});
+ assert.equal(authRes.status,200);
+ assert.match(authRes.value.url,/^https:\/\/accounts\.google\.com\/o\/oauth2\/v2\/auth/);
+ const connRes=await h.post({action:'connect',source:'dida'});
+ assert.equal(connRes.status,200);
+ assert.equal(connRes.value.sources.find(row=>row.id==='dida').enabled,true);
+ assert.equal((await h.post({action:'disconnect',source:'dida'})).status,200);
+});
+
+test('context route exposes googleWorkspaceMcp multi-account authorize, toggle and disconnect actions',async t=>{
+ let mcpState={
+  configured:false,
+  protocol:'google-workspace-mcp',
+  projectId:'winged-metric-516202-i9',
+  services:['gmail','calendar','docs','sheets','slides'],
+  enabledServices:[],
+  accounts:[],
+ };
+ const fakeMcpAccounts={
+  status:()=>structuredClone(mcpState),
+  listEnabledAccounts:src=>mcpState.accounts.filter(a=>a.enabledServices.includes(src)),
+  hasEnabledService:src=>mcpState.enabledServices.includes(src),
+  credentialState:src=>({configured:mcpState.enabledServices.includes(src),key:'e'.repeat(64),accountId:mcpState.accounts[0]?.id??'',email:mcpState.accounts[0]?.email??''}),
+  start:async({loginHint}={})=>({
+   status:'started',
+   protocol:'google-workspace-mcp',
+   url:`https://accounts.google.com/o/oauth2/v2/auth?client_id=test-mcp${loginHint?`&login_hint=${encodeURIComponent(loginHint)}`:''}`,
+   expiresAt:'2099-01-01T00:00:00Z',
+   expiresIn:300,
+  }),
+  toggleService:async(accountId,service,enabled)=>{
+   const acc=mcpState.accounts.find(a=>a.id===accountId);
+   assert.ok(acc);
+   acc.enabledServices=enabled?[...new Set([...acc.enabledServices,service])]:acc.enabledServices.filter(s=>s!==service);
+   mcpState.enabledServices=[...new Set(mcpState.accounts.flatMap(a=>a.enabledServices))];
+   return structuredClone(mcpState);
+  },
+  disconnect:async accountId=>{
+   mcpState.accounts=mcpState.accounts.filter(a=>a.id!==accountId);
+   mcpState.configured=mcpState.accounts.length>0;
+   mcpState.enabledServices=[...new Set(mcpState.accounts.flatMap(a=>a.enabledServices))];
+   return structuredClone(mcpState);
+  },
+  close:async()=>{},
+ };
+ const h=await fixture(t,{
+  useRealSetup:true,
+  onRoot:ctx=>ctx.provide('webServer',{getOrigin:()=>'http://127.0.0.1:12345'}),
+  fetch:async()=>new Response('unauthorized',{status:401}),
+  contextFetch:async()=>new Response('',{status:404}),
+ });
+ // Verify default snapshot includes googleWorkspaceMcp shape even before any account is added
+ const initial=await h.get();
+ assert.equal(initial.status,200);
+ assert.equal(initial.value.googleWorkspaceMcp.protocol,'google-workspace-mcp');
+ assert.deepEqual(initial.value.googleWorkspaceMcp.accounts,[]);
+
+ // Fixture with injected fakeMcpAccounts exercising startup dotSources sync, authorize, toggle_service, and disconnect
+ mcpState={
+  ...mcpState,
+  configured:true,
+  enabledServices:['gmail','docs'],
+  accounts:[{id:'gws_1',email:'alice@example.com',grantedServices:['gmail','calendar','docs','sheets','slides'],enabledServices:['gmail','docs']}],
+ };
+ const h2=await fixture(t,{
+  useRealSetup:true,
+  onRoot:ctx=>ctx.provide('webServer',{getOrigin:()=>'http://127.0.0.1:12345'}),
+  fetch:async()=>new Response('unauthorized',{status:401}),
+  contextFetch:async()=>new Response('',{status:404}),
+  googleMcpAccounts:fakeMcpAccounts,
+ });
+ const snap2=await h2.get();
+ assert.equal(snap2.value.sources.find(s=>s.id==='gmail').state,'connected');
+ assert.equal(snap2.value.sources.find(s=>s.id==='docs').state,'connected');
+ const authRes=await h2.post({action:'google_mcp_authorize',loginHint:'alice@example.com',addAccount:true});
+ assert.equal(authRes.status,200);
+ assert.equal(authRes.value.status,'started');
+ assert.match(authRes.value.url,/login_hint=alice%40example\.com/);
+
+ const toggleRes=await h2.post({action:'google_mcp_toggle_service',accountId:'gws_1',service:'sheets',enabled:true});
+ assert.equal(toggleRes.status,200);
+ assert.equal(toggleRes.value.googleWorkspaceMcp.accounts[0].enabledServices.includes('sheets'),true);
+
+ const discRes=await h2.post({action:'google_mcp_disconnect',accountId:'gws_1'});
+ assert.equal(discRes.status,200);
+ assert.equal(discRes.value.googleWorkspaceMcp.accounts.length,0);
 });

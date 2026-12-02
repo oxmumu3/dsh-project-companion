@@ -1071,3 +1071,438 @@ test('Stage 6 loopback gateway serves /gateway/proactive/cursor and /gateway/pro
   assert.equal(curGoogleOff.ok, true);
   assert.equal(curGoogleOff.cursor, null);
 });
+
+test('Stage 8 allows empty googleWorkspaceModelProvider via resolveBackgroundSelection and appends deep links', async t => {
+  const {createProactiveDesktop} = await import('../src/proactive-desktop.js');
+  const key = 'a'.repeat(64);
+  const sources = {
+    stateOf: s => ['gmail', 'drive'].includes(s) ? {enabled: true, generation: 1, credentialKey: key, lastReadState: 'ok'} : {enabled: false},
+  };
+  const workspace = {
+    capture: async () => ({grants: []}),
+    authorizeSync: () => true,
+    assertCurrent: async () => {},
+  };
+  const proactiveDesktop = createProactiveDesktop({
+    ctx: {get: () => null},
+    googleIsolation: {resolveBackgroundSelection: async () => ({provider: 'google', model: 'gemini-2.5-flash', baseURL: 'https://generativelanguage.googleapis.com'})},
+    digestModel: {summarize: async () => ({output: {proposals: []}, usage: {}})},
+    readGoogleConfig: () => ({googleWorkspaceModelProvider: ''}),
+    workspaceAccess: workspace,
+    sessionLedger: {internal: async () => ({sessions: []})},
+    personalProfile: {upsertStage4Memory: async () => {}},
+    context: {
+      credentialFingerprint: s => ({configured: ['gmail', 'drive'].includes(s), key}),
+      readProactive: async (src) => src === 'drive'
+        ? {items: [{id: 'drv-42', title: 'Atlas Tariff Doc', updatedAt: '2026-11-23T08:00:00Z'}]}
+        : {items: []},
+      diagnoseDot: async () => ({cursor: 'hist-88'}),
+      readDot: async () => ({items: [{id: 'msg-88', threadId: 'thr-88', subject: '张元菁一面', from: '周瑶 <hr@example.com>', receivedAt: '2026-11-23T09:13:00Z', snippet: '请确认三个时间'}]}),
+    },
+    dotSources: {stateOf: s => sources.stateOf(s)},
+    dotSourceReader: {refreshIfStale: async () => {}, snapshot: () => ({sources: [], promises: [], events: []})},
+    getGateway: () => null,
+    canRun: async () => true,
+    paidGeminiConfirmed: () => true,
+  });
+
+  const cur = await proactiveDesktop.proactiveCursor({source: 'google_suite'});
+  assert.equal(cur.ok, true);
+  assert.ok(typeof cur.cursor === 'string' && cur.cursor.length >= 32);
+
+  const delta = await proactiveDesktop.proactiveDelta({source: 'google_suite', previous: null, cursor: cur.cursor});
+  assert.equal(delta.ok, true);
+  const mailEvent = delta.events.find(e => e.source === 'gmail');
+  const driveEvent = delta.events.find(e => e.source === 'drive');
+  assert.ok(mailEvent?.text?.includes('https://mail.google.com/mail/u/0/#all/thr-88'));
+  assert.equal(mailEvent?.url, 'https://mail.google.com/mail/u/0/#all/thr-88');
+  assert.ok(driveEvent?.text?.includes('https://drive.google.com/open?id=drv-42'));
+});
+
+test('readProactive flomo recent filters out-of-window calendar-date memos instead of failing cursor', async () => {
+  const {createPersonalContext} = await import('../src/context-service.js');
+  const {createDotSources} = await import('../src/dot-sources.js');
+  const memos = [
+    {id: 'old-same-day', content: 'OUT_OF_WINDOW_MEMO', created_at: '2026-11-22T02:00:00Z'},
+    {id: 'fresh-memo', content: 'IN_WINDOW_MEMO', created_at: '2026-11-23T12:00:00Z'},
+  ];
+  let stored = null;
+  const dotSources = createDotSources({
+    store: {get: async () => stored, put: async (_k, v) => { stored = v; }},
+  });
+  const service = createPersonalContext({
+    dotSources,
+    store: {get: async () => null, put: async () => {}},
+    readConfig: () => ({flomoToken: 'synthetic-flomo'}),
+    readBinding: async () => ({kind: 'unbound'}),
+    foregroundSession: async () => true,
+    transport: {
+      catalog: async () => ({tools: [{name: 'memo_search', inputSchema: {type: 'object'}}]}),
+      call: async () => ({value: {memos}}),
+    },
+  });
+  try {
+    await service.act({sessionId: 'fg-1', cwd: '/synthetic'}, {action: 'connect', source: 'flomo', userRequested: true});
+    const res = await service.readProactive('flomo', {
+      operation: 'recent',
+      from: '2026-11-22T15:00:00Z',
+      to: '2026-11-23T15:00:00Z',
+      limit: 5,
+    });
+    assert.equal(res.items.length, 1);
+    assert.equal(res.items[0].id, 'fresh-memo');
+    assert.ok(!JSON.stringify(res).includes('OUT_OF_WINDOW_MEMO'));
+  } finally {
+    await service.close();
+  }
+});
+
+test('Stage 9 native gateway enriches pendingInput with approval/question details and adopts fresh dot-mobile-* sessions without 404', async t => {
+  const {createNativeMuseGateway} = await import('../src/muse-native-gateway.js');
+  const lifecycle = new AbortController();
+  t.after(() => lifecycle.abort());
+  const createdSessions = [];
+  const gateway = {
+    invoke: async () => ({accepted: true}),
+    stream: async function* (_req) {
+      yield {
+        type: 'baseline',
+        value: {
+          projections: {
+            'ses-q': {
+              values: {
+                userQuestions: {
+                  active: [{
+                    callId: 'q-call-1',
+                    state: 'open',
+                    questions: [{
+                      id: 'q1',
+                      header: '发布策略',
+                      question: '是否同步推 TestFlight？',
+                      options: [{id: 'yes', label: '立即推送'}, {id: 'no', label: '稍后再推'}],
+                      multiple: false,
+                    }],
+                  }],
+                },
+              },
+            },
+          },
+        },
+      };
+    },
+    getPendingRemoteEvents: () => [{
+      agentId: 'ses-a',
+      event: 'approval/request',
+      eventId: 'ev-apr-1',
+      request: {callId: 'call-bash-1', toolName: 'bash', command: 'git status -sb'},
+    }],
+  };
+  const services = {connection: {createPeer: () => ({dispose() {}})}, typertGateway: gateway};
+  const host = createNativeMuseGateway({
+    ctx: {get: key => services[key]},
+    lifecycle: lifecycle.signal,
+    canRun: async () => true,
+    gatewaySession: async id => (['ses-a', 'ses-q'].includes(id) ? {id, live: true, allowed: async () => true} : null),
+    createSession: async ({cwd, sessionId}) => {
+      createdSessions.push({cwd, sessionId});
+      return {id: sessionId, cwd, allowed: async () => true, live: true};
+    },
+    ledger: {
+      internal: async () => ({
+        sessions: [
+          {
+            sessionId: 'ses-a',
+            title: '修复线上构建',
+            projectLabel: 'dot-ios-mobile',
+            state: 'needs_you',
+            what: 'bash：运行 git status 检查状态',
+            needs: {kind: 'approval', id: 'ev-apr-1', callId: 'call-bash-1', askedAt: '2026-11-24T01:00:00Z'},
+          },
+          {
+            sessionId: 'ses-q',
+            title: '发版确认',
+            projectLabel: 'Agent',
+            state: 'doing',
+          },
+        ],
+      }),
+    },
+    streamChat: async () => ({ok: true, reply: '桌面已接手执行'}),
+  });
+
+  const h = await host.health();
+  assert.equal(h.ok, true);
+  assert.equal(h.pendingInput.length, 2);
+  const apr = h.pendingInput.find(i => i.kind === 'approval');
+  assert.equal(apr.sessionTitle, '修复线上构建');
+  assert.equal(apr.workspaceTitle, 'dot-ios-mobile');
+  assert.equal(apr.toolName, 'bash');
+  assert.match(apr.summary, /git status/);
+  const q = h.pendingInput.find(i => i.kind === 'question');
+  assert.equal(q.sessionTitle, '发版确认');
+  assert.equal(q.questions.length, 1);
+  assert.equal(q.questions[0].options.length, 2);
+
+  // Fresh dot-mobile-* worker with authorized cwd MUST NOT 404 in preflight
+  const pre = await host.preflight('prompt', {
+    sessionId: 'dot-mobile-fresh-123',
+    cwd: '/approved-workspace',
+    text: '检查构建状态',
+  }, lifecycle.signal);
+  assert.equal(pre, null);
+  const promptRes = await host.prompt({
+    sessionId: 'dot-mobile-fresh-123',
+    cwd: '/approved-workspace',
+    text: '检查构建状态',
+    operationId: 'op-fresh-1',
+    signal: lifecycle.signal,
+  });
+  assert.equal(promptRes.ok, true);
+  assert.equal(promptRes.sessionId, 'dot-mobile-fresh-123');
+  assert.equal(createdSessions.length, 1);
+});
+
+test('gateway attaches to raw authorized desktop sessions not yet in companion ledger while blocking ungranted dirs', async () => {
+  const {createMuseSessionHost} = await import('../src/muse-session-host.js');
+  const bus = new EventEmitter();
+  const headers = new Map([
+    ['raw-desktop-1', {id: 'raw-desktop-1', cwd: '/approved-workspace/sub'}],
+    ['raw-outside-1', {id: 'raw-outside-1', cwd: '/outside-workspace'}],
+  ]);
+  const agent = {id: 'raw-desktop-1', status: 'idle', session: {id: 'raw-desktop-1', header: headers.get('raw-desktop-1')}, followup() {
+    assert.fail('native gateway path handles follow/invoke');
+  }};
+  const services = {
+    agents: new Map([['raw-desktop-1', agent]]),
+    connection: {createPeer: () => ({dispose() {}})},
+    typertGateway: {
+      pendingProjection: async () => ({}),
+      getPendingRemoteEvents: () => [],
+      async *stream({method}) {
+        if (method !== 'follow') return;
+        yield {type: 'snapshot'};
+        yield {type: 'event', event: {
+          type: 'assistant/message', seq: 1, time: Date.now(),
+          data: {turn: 2, message: {content: [{type: 'text', text: '全量会话直连已续上'}]}},
+        }};
+        yield {type: 'event', event: {type: 'turn/end', data: {turn: 2, reason: {kind: 'completed'}}}};
+      },
+      invoke: async ({args}) => {
+        bus.emit('agent/inbox/claimed', {agent, message: {source: {kind: 'user', rpcId: args?.request?.requestId}}, turn: 2});
+        return {accepted: true};
+      },
+    },
+    sessionPersistence: {stat: async id => headers.has(id) ? {header: headers.get(id), formatStatus: 'current'} : null},
+    sessionController: {
+      projections: async () => ({kind: 'sequenced', asOfSeq: 1, values: {workingDirectory: '/approved-workspace/sub'}}),
+      page: async () => ({records: []}),
+    },
+  };
+  const grant = {root: '/approved-workspace', label: 'Agent'};
+  const host = createMuseSessionHost({
+    ctx: {get: key => services[key], on(name, listener) { bus.on(name, listener); return () => bus.off(name, listener); }},
+    ledger: {internal: async () => ({sessions: []})},
+    workspaceAccess: {
+      capture: async () => ({contextMode: 'full_local', grants: [grant]}),
+      authorizeSync: s => s.contextMode === 'full_local',
+      assertCurrent: async () => true,
+    },
+    foregroundSession: async () => null,
+    isForeground: async () => false,
+    canRun: async () => true,
+  });
+
+  const okRes = await host.gateway.prompt({sessionId: 'raw-desktop-1', text: '继续查看', operationId: 'op-raw-1', signal: new AbortController().signal});
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.reply, '全量会话直连已续上');
+
+  const outsidePre = await host.gateway.preflight('prompt', {sessionId: 'raw-outside-1', text: '偷读'}, new AbortController().signal);
+  assert.equal(outsidePre.ok, false);
+  assert.equal(outsidePre.status, 404);
+});
+
+test('native gateway ignores dot-butler-* sessions, enriches detached approval/request via session/event, and drops empty shells', async t => {
+  const {createNativeMuseGateway} = await import('../src/muse-native-gateway.js');
+  const lifecycle = new AbortController();
+  t.after(() => lifecycle.abort());
+  const bus = new EventEmitter();
+  const pendingEvents = [
+    {agentId: 'dot-butler-proactive-111', event: 'approval/request'},
+    {agentId: 'ses-detached-empty', event: 'approval/request'},
+    {agentId: 'ses-live-fg', event: 'approval/request'},
+  ];
+  const services = {
+    connection: {createPeer: () => ({dispose() {}})},
+    typertGateway: {
+      invoke: async () => ({accepted: true}),
+      stream: async function* () { yield {type: 'baseline', value: {projections: {}}}; },
+      getPendingRemoteEvents: () => pendingEvents,
+    },
+  };
+  const host = createNativeMuseGateway({
+    ctx: {get: key => services[key], on(name, fn) { bus.on(name, fn); return () => bus.off(name, fn); }},
+    lifecycle: lifecycle.signal,
+    canRun: async () => true,
+    gatewaySession: async id => ({
+      id,
+      live: true,
+      cwd: '/approved-workspace',
+      prepared: {grant: {label: 'Agent'}},
+      allowed: async () => true,
+    }),
+    ledger: {internal: async () => ({sessions: []})},
+    streamChat: async () => ({ok: true}),
+  });
+
+  // Real DSH host sends tool/call + approval/asked on session/event while getPendingRemoteEvents only has {event, agentId}
+  bus.emit('session/event', {id: 'dot-butler-proactive-111', title: 'Hidden'}, {
+    type: 'approval/asked',
+    time: Date.now(),
+    data: {id: 'ap-hidden', callId: 'c-hidden', toolName: 'bash', reason: 'secret'},
+  });
+  bus.emit('session/event', {id: 'ses-live-fg', title: '跑测试任务'}, {
+    type: 'tool/call',
+    time: Date.now(),
+    data: {callId: 'c-fg-1', toolName: 'bash', arguments: {command: 'npm test'}},
+  });
+  bus.emit('session/event', {id: 'ses-live-fg', title: '跑测试任务'}, {
+    type: 'approval/asked',
+    time: Date.now(),
+    data: {id: 'ap-fg-1', callId: 'c-fg-1', toolName: 'bash', reason: '需要运行测试'},
+  });
+
+  const h1 = await host.health();
+  assert.equal(h1.ok, true);
+  assert.equal(h1.pendingInput.length, 1);
+  assert.equal(h1.pendingInput[0].sessionId, 'ses-live-fg');
+  assert.equal(h1.pendingInput[0].approvalId, 'ap-fg-1');
+  assert.equal(h1.pendingInput[0].callId, 'c-fg-1');
+  assert.equal(h1.pendingInput[0].toolName, 'bash');
+  assert.equal(h1.pendingInput[0].workspaceTitle, 'Agent');
+  assert.match(h1.pendingInput[0].summary, /npm test/);
+
+  // Clearing on approval/decided removes tracked approval
+  bus.emit('session/event', {id: 'ses-live-fg'}, {type: 'approval/decided', data: {id: 'ap-fg-1'}});
+  pendingEvents.pop();
+  const h2 = await host.health();
+  assert.equal(h2.pendingInput.length, 0);
+});
+
+test('Stage 19 gateway surfaces readable secret-safe tool details and supports optional agentPreset=cordis', async t => {
+  const {createMuseSessionHost} = await import('../src/muse-session-host.js');
+  const bus = new EventEmitter();
+  const lifecycle = new AbortController();
+  t.after(() => lifecycle.abort());
+  const rawRoot = await mkdtemp(join(tmpdir(), 'dot-preset-ws-'));
+  t.after(() => rm(rawRoot, {recursive: true, force: true}));
+  const root = await realpath(rawRoot);
+  const butlerId = 'dot-butler-detail-1';
+  const createdCalls = [];
+  const agents = new Map();
+  const snapshot = {grants: [{root, label: 'Agent'}], contextMode: 'full_local'};
+
+  const makeAgent = (id) => ({
+    id,
+    session: {id, header: {id, cwd: root, isSeeded: false}},
+    status: 'idle',
+    followup() { assert.fail('native gateway expected'); },
+  });
+  agents.set(butlerId, makeAgent(butlerId));
+
+  const native = {
+    async *stream({method, args}) {
+      if (method !== 'follow') return;
+      const sid = args.request?.address?.sessionId;
+      yield {type: 'snapshot'};
+      if (sid === butlerId) {
+        yield {type: 'event', event: {type: 'tool/call', data: {turn: 1, callId: 'c-desc', toolName: 'bash', arguments: {description: 'Inspect Slack config', command: 'ls ~/.codex'}}}};
+        yield {type: 'event', event: {type: 'tool/call', data: {turn: 1, callId: 'c-cmd', toolName: 'bash', arguments: {command: 'pgrep -fl slack-mcp-server'}}}};
+        yield {type: 'event', event: {type: 'tool/call', data: {turn: 1, callId: 'c-tok', toolName: 'bash', arguments: {description: 'Run xoxp-1234567890-abcdef', command: 'echo sk-1234567890abcdef'}}}};
+        yield {type: 'event', event: {type: 'tool/call', data: {turn: 1, callId: 'c-sec', toolName: 'bash', arguments: {cmd: 'secret'}}}};
+        yield {type: 'event', event: {type: 'tool/call', data: {turn: 1, callId: 'c-ws', toolName: 'web_search', arguments: {query: 'Slack MCP scopes'}}}};
+        yield {type: 'event', event: {type: 'tool/call', data: {turn: 1, callId: 'c-pm', toolName: 'plugin_manager', arguments: {action: 'install_bundle', target: '/Users/demo/Agent/DSH/dsh-slack-mcp'}}}};
+        yield {type: 'event', event: {type: 'tool/call', data: {turn: 1, callId: 'c-mcp', toolName: 'mcp__slack__read_messages', arguments: {channel: 'D0C73D0123D'}}}};
+        yield {type: 'event', event: {type: 'tool/call', data: {turn: 1, callId: 'c-env', toolName: 'read_file', arguments: {path: '/tmp/.env.local'}}}};
+      }
+      yield {type: 'event', event: {type: 'assistant/message', data: {turn: 1, message: {content: [{type: 'text', text: 'ok'}]}}}};
+      yield {type: 'event', event: {type: 'turn/end', data: {turn: 1, reason: {kind: 'completed'}}}};
+    },
+    async invoke({method, args}) {
+      assert.equal(method, 'prompt');
+      const ag = agents.get(args.request.sessionId);
+      bus.emit('agent/inbox/claimed', {agent: ag, message: {source: {kind: 'user', rpcId: args.request.requestId}}, turn: 1});
+      return {accepted: true};
+    },
+  };
+
+  const services = {
+    connection: {createPeer: () => ({})},
+    typertGateway: native,
+    agents,
+    sessionController: {
+      async create({sessionId, cwd, agentPreset}) {
+        createdCalls.push({sessionId, cwd, agentPreset});
+        agents.set(sessionId, makeAgent(sessionId));
+        return {sessionId};
+      },
+    },
+    sessionPersistence: {stat: async id => agents.has(id) ? {header: agents.get(id).session.header} : null},
+  };
+
+  const host = createMuseSessionHost({
+    ctx: {get: key => services[key], on: (event, fn) => { bus.on(event, fn); return () => bus.off(event, fn); }},
+    ledger: {internal: async () => ({sessions: []})},
+    workspaceAccess: {capture: async () => snapshot, authorizeSync: () => true, assertCurrent: async () => {}},
+    foregroundSession: async () => 'desktop-fg',
+    isForeground: async id => id === 'desktop-fg',
+    canRun: async () => true,
+    signal: lifecycle.signal,
+  });
+
+  const {stateDir, request} = await mobileFixture(t, {loopbackGateway: true, gateway: host.gateway});
+  const discovery = JSON.parse(await readFile(join(stateDir, 'desktop-gateway.json'), 'utf8'));
+
+  // 1. Tool detail transparency + secret suppression
+  const res = await request(`http://127.0.0.1:${discovery.port}/gateway/prompt`, {
+    method: 'POST',
+    body: {sessionId: butlerId, cwd: root, butler: true, text: '查工具明细', operationId: 'op-details-1'},
+  });
+  const frames = (await res.text()).trim().split('\n').map(JSON.parse);
+  const byId = new Map(frames.filter(f => f.type === 'tool_start').map(f => [f.callId, f]));
+  assert.equal(byId.get('c-desc').detail, 'Inspect Slack config');
+  assert.equal(byId.get('c-cmd').detail, 'pgrep -fl slack-mcp-server');
+  assert.equal(byId.get('c-tok').detail, undefined);
+  assert.equal(byId.get('c-sec').detail, undefined);
+  assert.equal(byId.get('c-ws').detail, 'Slack MCP scopes');
+  assert.equal(byId.get('c-pm').detail, 'install_bundle dsh-slack-mcp');
+  assert.equal(byId.get('c-mcp').detail, 'D0C73D0123D');
+  assert.equal(byId.get('c-env').detail, undefined);
+  assert.equal(JSON.stringify(frames).includes('xoxp-'), false);
+  assert.equal(JSON.stringify(frames).includes('sk-1234'), false);
+  assert.equal(JSON.stringify(frames).includes('secret'), false);
+
+  // 2. Invalid agentPreset rejected by preflight (400)
+  const badRes = await request(`http://127.0.0.1:${discovery.port}/gateway/prompt`, {
+    method: 'POST',
+    body: {cwd: root, agentPreset: 'evil', text: 'test', operationId: 'op-bad-preset'},
+  });
+  assert.equal(badRes.status, 400);
+
+  // 3. Valid agentPreset='cordis' & default='standard' forwarded to sessionController.create
+  const cordisId = 'dot-mobile-cordis-1';
+  const cordisRes = await request(`http://127.0.0.1:${discovery.port}/gateway/prompt`, {
+    method: 'POST',
+    body: {sessionId: cordisId, cwd: root, agentPreset: 'cordis', text: '建插件', operationId: 'op-cordis-1'},
+  });
+  assert.equal(cordisRes.status, 200);
+  const stdId = 'dot-mobile-std-1';
+  const stdRes = await request(`http://127.0.0.1:${discovery.port}/gateway/prompt`, {
+    method: 'POST',
+    body: {sessionId: stdId, cwd: root, text: '普通任务', operationId: 'op-std-1'},
+  });
+  assert.equal(stdRes.status, 200);
+  assert.deepEqual(createdCalls, [
+    {sessionId: cordisId, cwd: root, agentPreset: 'cordis'},
+    {sessionId: stdId, cwd: root, agentPreset: 'standard'},
+  ]);
+});

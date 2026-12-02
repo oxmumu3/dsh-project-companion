@@ -81,3 +81,16 @@ test('re-scanning can display QR while retaining an old binding without claiming
  const setup=await m.readWechatSetup(host,{fetch});assert.equal(setup.state,'waiting-qr');assert.equal(setup.qrAvailable,true);
  assert.equal(await m.readWechatBinding(host,'source-session',{fetch}),null);
 });
+
+test('setup classifies loopback 401/403 as auth-unavailable while keeping route fail-closed',async()=>{
+ const m=await api(),host=ctx('http://127.0.0.1:12345');
+ for(const code of [401,403]){
+  const fetch=async()=>new Response('unauthorized',{status:code});
+  assert.deepEqual(await m.readWechatSetup(host,{fetch}),{state:'auth-unavailable'});
+  assert.deepEqual(await m.readWechatRoute(host,'native-only',{fetch}),{kind:'unknown'});
+  assert.equal(await m.readWechatBinding(host,'source-session',{fetch}),null);
+ }
+ for(const fetch of [async()=>new Response('',{status:500}),async()=>new Response('',{status:503}),async()=>new Response('{')]){
+  assert.deepEqual(await m.readWechatSetup(host,{fetch}),{state:'unknown'});
+ }
+});

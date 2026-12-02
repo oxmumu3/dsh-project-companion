@@ -6,7 +6,18 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import { createMobileCompanion } from '../src/mobile-companion.js';
+import {
+  buildMobilePairUrl,
+  createMobileCompanion,
+  listTailscaleAddresses,
+} from '../src/mobile-companion.js';
+import {
+  openEndpointPayload,
+  openPinBootstrapPayload,
+  publishPinBootstrapBeacon,
+  publishRendezvousBeacon,
+} from '../src/mobile-rendezvous.js';
+import { resolveCloudflaredDownloadSpec } from '../src/mobile-tunnel.js';
 import { createMuseController } from '../src/muse-route.js';
 import { buildMuseViewModel } from '../client/muse/muse-model.js';
 
@@ -172,20 +183,162 @@ test('Mobile Companion: embedded server, QR SVG extraction, pairing, PIN rotatio
   assert.equal(taskRes.status, 200);
   assert.equal(queuedPending.length, 1);
 
-  // 5. Rotate PIN & verify UI tree contains 连手机 + SVG QR without CLI jargon
+  // 5. Rotate PIN & verify UI tree contains 装进手机 + download QRs + SVG QR without CLI jargon
   const rotated = await controller.act({ action: 'mobile_pair_rotate' });
   assert.equal(rotated.ok, true);
   assert.match(rotated.pair.pin, /^\d{6}$/);
+  assert.equal(rotated.pair.iosDownloadUrl, 'https://apps.apple.com/app/id6835137129');
+  assert.equal(rotated.pair.androidDownloadUrl, 'https://github.com/oxmumu3/dsh-project-companion/releases/latest/download/DSH-Dot-android.apk');
+  assert.ok(rotated.pair.iosDownloadQr?.qrPathD?.length > 10);
+  assert.ok(rotated.pair.androidDownloadQr?.qrPathD?.length > 10);
 
   const views = await loadMuseViews(tmpDir);
   const model = buildMuseViewModel({ muse: snapBefore, now: new Date() });
   const topbarTree = views.MuseTopbar({ tab: 'today', model });
   const pairBtn = collectElements(topbarTree).find((el) => el.props?.['data-muse-open-mobile-pair']);
-  assert.ok(pairBtn, 'MuseTopbar must expose 连手机 trigger');
+  assert.ok(pairBtn, 'MuseTopbar must expose 装进手机 trigger');
 
   const dialogTree = views.MuseMobilePairDialog({ open: true, pair: rotated.pair });
   const dialogEls = collectElements(dialogTree);
   assert.ok(dialogEls.some((el) => el.props?.['data-muse-mobile-pin'] === rotated.pair.pin));
   assert.ok(dialogEls.some((el) => el.type === 'svg' && el.props?.className === 'muse-pair-qr-svg'));
+  assert.ok(dialogEls.some((el) => el.props?.['data-muse-download-platform'] === 'ios'));
+  assert.ok(dialogEls.some((el) => el.props?.['data-muse-download-platform'] === 'android'));
   assert.equal(JSON.stringify(dialogTree).includes('dot-mobile-bridge'), false);
+});
+
+test('Mobile Companion: cross-platform Tailscale discovery, pairing URI ts param, beacon round-trip, and config preservation', async (t) => {
+  const ipv4 = (address) => ({ family: 'IPv4', address, internal: false });
+  const ipv6 = (address) => ({ family: 'IPv6', address, internal: false });
+
+  // Windows & Linux Tailscale single-stack adapters + macOS dual-stack utun
+  assert.deepEqual(
+    listTailscaleAddresses({
+      Tailscale: [ipv4('100.88.12.9')],
+      tailscale0: [ipv4('100.88.12.10'), ipv6('fd7a:115c:a1e0::99')],
+      utun1: [ipv4('100.64.1.3')],
+      utun3: [ipv4('100.64.0.1'), ipv6('FD7A:115C:A1E0::1')],
+    }),
+    ['100.88.12.9', '100.88.12.10', '100.64.0.1', 'fd7a:115c:a1e0::99', 'fd7a:115c:a1e0::1']
+  );
+
+  // buildMobilePairUrl includes ts query param
+  const pairUri = buildMobilePairUrl({
+    pin: '123456',
+    lanUrl: 'http://192.168.1.10:58471',
+    tailscaleUrl: 'http://100.88.12.9:58471',
+    remoteUrl: 'https://demo.trycloudflare.com',
+    deviceName: 'MyPC',
+  });
+  const parsedUri = new URL(pairUri);
+  assert.equal(parsedUri.searchParams.get('ts'), 'http://100.88.12.9:58471');
+  assert.equal(parsedUri.searchParams.get('lan'), 'http://192.168.1.10:58471');
+
+  // Rendezvous & PIN bootstrap beacons preserve tailscaleUrl and tailscaleUrls
+  const published = [];
+  const mockFetch = async (url, init) => {
+    published.push({ url, body: init.body });
+    return new Response('ok', { status: 200 });
+  };
+  const tokenHex = 'ab'.repeat(32);
+  const r1 = await publishRendezvousBeacon({
+    bearerTokenHex: tokenHex,
+    lanUrl: 'http://192.168.1.10:58471',
+    tailscaleUrl: 'http://100.88.12.9:58471',
+    tailscaleUrls: ['http://100.88.12.9:58471'],
+    remoteUrl: null,
+    deviceName: 'WinPC',
+    port: 58471,
+    fetchImpl: mockFetch,
+  });
+  assert.equal(r1.ok, true);
+  assert.match(r1.topic, /^dotmb1-[0-9a-f]{32}$/);
+  const openedEndpoint = openEndpointPayload(published[0].body, tokenHex);
+  assert.equal(openedEndpoint.tailscaleUrl, 'http://100.88.12.9:58471');
+  assert.deepEqual(openedEndpoint.tailscaleUrls, ['http://100.88.12.9:58471']);
+
+  const r2 = await publishPinBootstrapBeacon({
+    pin: '654321',
+    expiresAt: Date.now() + 600_000,
+    lanUrl: 'http://192.168.1.10:58471',
+    tailscaleUrl: 'http://100.88.12.9:58471',
+    tailscaleUrls: ['http://100.88.12.9:58471'],
+    remoteUrl: null,
+    deviceName: 'WinPC',
+    fetchImpl: mockFetch,
+  });
+  assert.equal(r2.ok, true);
+  const openedPin = openPinBootstrapPayload(published[1].body, '654321');
+  assert.equal(openedPin.tailscaleUrl, 'http://100.88.12.9:58471');
+  assert.deepEqual(openedPin.tailscaleUrls, ['http://100.88.12.9:58471']);
+
+  // Config preservation (namedTunnelUrl etc.) & clean separation of lanUrl vs tailscaleUrl
+  const tmpDir = makeTempDir();
+  const stateDir = path.join(tmpDir, 'dot-mobile-bridge');
+  fs.mkdirSync(stateDir, { recursive: true });
+  const configPath = path.join(stateDir, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify({
+    version: 1,
+    port: 0,
+    bearerToken: tokenHex,
+    pairingPin: '246810',
+    pinExpiresAt: Date.now() + 600_000,
+    namedTunnelUrl: 'https://named.example.com',
+    namedTunnelName: 'dot-named',
+    tailscaleUrl: 'http://100.90.1.2:58471',
+  }));
+  t.mock.method(os, 'networkInterfaces', () => ({
+    en0: [ipv4('192.168.50.8')],
+    Tailscale: [ipv4('100.99.88.77')],
+  }));
+
+  const mobile = createMobileCompanion({
+    stateDir,
+    port: 0,
+    host: '127.0.0.1',
+    autoStart: true,
+    embeddedServer: true,
+    allowLoopbackProbe: false,
+    enableBonjour: false,
+    enableNotifications: false,
+    enableTunnel: false,
+    enableRendezvous: true,
+    fetchImpl: mockFetch,
+  });
+  t.after(async () => {
+    await mobile.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  const started = await mobile.ensureStarted();
+  assert.equal(started.active, true);
+  const baseUrl = `http://127.0.0.1:${started.port}`;
+
+  const health = await fetch(`${baseUrl}/api/health`).then((r) => r.json());
+  assert.equal(health.lanUrl, `http://192.168.50.8:${started.port}`);
+  assert.equal(health.tailscaleUrl, 'http://100.90.1.2:58471');
+  assert.equal(health.remoteUrl, 'https://named.example.com');
+  assert.equal(health.tunnelReady, true);
+  assert.equal(health.lanUrls.some((u) => u.includes('100.99.88.77')), false);
+
+  const pairInfoRes = await mobile.pairInfo();
+  assert.equal(pairInfoRes.pair.tailscaleReady, true);
+  assert.equal(pairInfoRes.pair.tailscaleUrl, 'http://100.90.1.2:58471');
+  assert.ok(new URL(pairInfoRes.pair.qrUrl).searchParams.get('ts'));
+
+  const pairResp = await fetch(`${baseUrl}/api/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pin: '246810' }),
+  }).then((r) => r.json());
+  assert.equal(pairResp.ok, true);
+  assert.equal(pairResp.tailscaleUrl, 'http://100.90.1.2:58471');
+  assert.equal(pairResp.lanUrl, `http://192.168.50.8:${started.port}`);
+
+  const persisted = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  assert.equal(persisted.namedTunnelUrl, 'https://named.example.com');
+  assert.equal(persisted.namedTunnelName, 'dot-named');
+
+  assert.equal(resolveCloudflaredDownloadSpec('darwin', 'arm64')?.archive, 'tgz');
+  assert.equal(resolveCloudflaredDownloadSpec('win32', 'x64')?.binName, 'cloudflared.exe');
 });
