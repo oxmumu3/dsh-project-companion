@@ -10,6 +10,7 @@ import { promisify } from 'node:util';
 import packageManifest from '../package.json' with { type: 'json' };
 import { qrSvgFor } from '../vendor/dsh-wechat/dist/qr.js';
 import {createLoopbackGatewayRelay} from './loopback-gateway-relay.js';
+import {createDotMobileServer} from './mobile-bridge/lib/server.mjs';
 import {createOperationLedger, validOperationId} from './operation-idempotency.js';
 import {
   asArray, cleanWireText, projectCarousel, projectConnectorLedger, projectDossier, projectLiveInsight, projectMemoryItem, projectMessages,
@@ -437,6 +438,7 @@ export function createMobileCompanion(options = {}) {
   const enableTunnel = options.enableTunnel ?? (!isTestOrSynthetic && process.env.DOT_MOBILE_DISABLE_TUNNEL !== '1');
   const enableRendezvous = options.enableRendezvous ?? (!isTestOrSynthetic && process.env.DOT_MOBILE_DISABLE_RENDEZVOUS !== '1');
   const fetchImpl = options.fetchImpl || globalThis.fetch;
+  const fullBridge = options.fullBridge === true;
 
   let memoryConfig = null;
   let embeddedState = { reminders: [], memoryItems: [], messages: [] };
@@ -477,6 +479,7 @@ export function createMobileCompanion(options = {}) {
 
   let externalHealth = null;
   let embeddedServer = null;
+  let fullBridgeInstance = null;
   let bonjourHandle = { stop() {} };
   let tunnelHandle = { stop() {}, checkNow: async () => ({ healthy: false, skipped: true }) };
   let heartbeatTimer = null;
@@ -752,6 +755,10 @@ export function createMobileCompanion(options = {}) {
   }
 
   async function broadcastSnapshot(snapshot) {
+    if (fullBridgeInstance) {
+      fullBridgeInstance.broadcastSnapshot();
+      return;
+    }
     if (sseClients.size === 0) return;
     const snap = snapshot ?? await buildSnapshot();
     const frame = `event: snapshot\ndata: ${stringifyWire(snap)}\n\n`;
@@ -1118,6 +1125,28 @@ export function createMobileCompanion(options = {}) {
   }
 
   function readProactiveDeviceContext() {
+    const fullState = fullBridgeInstance?.store?.state;
+    if (fullState) {
+      const { calendar, reminders: remindersAllowed } = fullState.rhythm || {};
+      if (calendar !== true && remindersAllowed !== true) return null;
+      const events = calendar === true ? asArray(fullState.appleCalendarItems).map(row => ({ ...row })) : [];
+      const reminders = remindersAllowed === true
+        ? asArray(fullState.reminders)
+          .filter(row => row?.eventKitIdentifier)
+          .map(row => ({
+            id: row.id,
+            title: row.text,
+            timeLabel: row.timeLabel,
+            dueAt: row.dueAt,
+            done: row.done,
+            overdue: row.overdue,
+            updatedAt: row.updatedAt,
+          }))
+        : [];
+      const rows = [...events, ...reminders].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+      const watermark = crypto.createHash('sha256').update(JSON.stringify(rows)).digest('hex');
+      return { events, reminders, watermark };
+    }
     const {calendar, reminders: remindersAllowed} = mobileState.applePermissions;
     if (calendar !== true && remindersAllowed !== true) return null;
     const events = calendar === true ? mobileState.appleCalendarItems.map(row => ({...row})) : [];
@@ -1334,8 +1363,36 @@ export function createMobileCompanion(options = {}) {
   }
 
   async function startEmbeddedServer() {
-    if (embeddedServer || isClosed() || !embeddedEnabled) {
-      return { active: Boolean(embeddedServer), port: boundPort };
+    if (embeddedServer || fullBridgeInstance || isClosed() || !embeddedEnabled) {
+      return { active: Boolean(embeddedServer || fullBridgeInstance), port: boundPort };
+    }
+    if (fullBridge) {
+      const instance = createDotMobileServer({
+        stateDir: stateDir || undefined,
+        dshHome: resolvedDshHome,
+        port: configuredPort,
+        enableBonjour,
+        enableTunnel,
+        enableRendezvous,
+        enableNotifications,
+        fetchImpl,
+        ...(options.modelStep ? { modelStep: options.modelStep } : {}),
+        ...(options.execOverrides ? { execOverrides: options.execOverrides } : {}),
+        ...(options.dshRunner ? { dshRunner: options.dshRunner } : {}),
+        ...(options.proactive ? { proactive: options.proactive } : {}),
+      });
+      try {
+        const started = await instance.start({ host });
+        fullBridgeInstance = instance;
+        embeddedServer = instance.server;
+        boundPort = started.port;
+        return { active: true, port: boundPort };
+      } catch {
+        fullBridgeInstance = null;
+        embeddedServer = null;
+        await instance.stop().catch(() => {});
+        return { active: false, reason: 'listen_error', port: boundPort };
+      }
     }
     const cfg = loadOrCreateConfig();
     const server = http.createServer(async (req, res) => {
@@ -1789,7 +1846,9 @@ export function createMobileCompanion(options = {}) {
       Number(externalHealth?.pairedCount || 0)
     );
     const paired = Boolean(cfg.lastPairedAt || pairedCount > 0 || externalHealth?.paired);
-    const { calendar, reminders } = mobileState.applePermissions;
+    const fullRhythm = fullBridgeInstance?.store?.state?.rhythm;
+    const calendar = mobileState.applePermissions.calendar ?? fullRhythm?.calendarAuthorized;
+    const reminders = mobileState.applePermissions.reminders ?? fullRhythm?.remindersAuthorized;
     const iphoneSystem = [];
     if (paired && (calendar !== undefined || reminders !== undefined)) {
       const authorized = [calendar === true && '日历', reminders === true && '提醒'].filter(Boolean);
@@ -1829,8 +1888,12 @@ export function createMobileCompanion(options = {}) {
       await startEmbeddedServer();
     }
     const cfg = loadOrCreateConfig({ rotate });
-    if (rotate && embeddedServer) {
-      syncBeacons().catch(() => {});
+    if (rotate) {
+      if (fullBridgeInstance) {
+        fullBridgeInstance.syncBeacons().catch(() => {});
+      } else if (embeddedServer) {
+        syncBeacons().catch(() => {});
+      }
     }
     if (ext?.ok && allowLoopbackProbe && typeof fetchImpl === 'function') {
       const probePort = configuredPort > 0 ? configuredPort : cfg.port;
@@ -1924,7 +1987,12 @@ export function createMobileCompanion(options = {}) {
       }
     }
     sseClients.clear();
-    if (embeddedServer) {
+    if (fullBridgeInstance) {
+      const inst = fullBridgeInstance;
+      fullBridgeInstance = null;
+      embeddedServer = null;
+      await inst.stop().catch(() => {});
+    } else if (embeddedServer) {
       const s = embeddedServer;
       embeddedServer = null;
       const closed = new Promise(resolve => s.close(resolve));

@@ -1,0 +1,243 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { atomicWriteJson } from './config.mjs';
+
+const VALID_KINDS = new Set(['todo', 'question', 'meeting', 'watch']);
+const VALID_STATUSES = new Set(['open', 'done']);
+const VALID_SCOPES = new Set(['local', 'google_isolated']);
+const MAX_ITEMS = 300;
+const MAX_CHECKS = 6;
+const DONE_RETENTION_MS = 7 * 86_400_000;
+const OPEN_RETENTION_MS = 90 * 86_400_000;
+const GOOGLE_DONE_RETENTION_MS = 3 * 86_400_000;
+const GOOGLE_OPEN_RETENTION_MS = 14 * 86_400_000;
+
+function cleanText(value, max = 500) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '').trim().slice(0, max);
+}
+
+function isoOrNull(value) {
+  if (value == null || value === '') return null;
+  const ms = typeof value === 'number' ? value : Date.parse(String(value));
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toISOString();
+}
+
+function normalizeScope(scope) {
+  if (!VALID_SCOPES.has(scope)) {
+    throw new Error(`Invalid tracking item scope: ${String(scope)}`);
+  }
+  return scope;
+}
+
+function normalizeItem(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = cleanText(raw.id, 120);
+  const content = cleanText(raw.content, 240);
+  const scope = VALID_SCOPES.has(raw.scope) ? raw.scope : 'local';
+  const kind = VALID_KINDS.has(raw.kind) ? raw.kind : 'todo';
+  const status = VALID_STATUSES.has(raw.status) ? raw.status : 'open';
+  if (!id || !content) return null;
+  const checkCount = Number.isInteger(raw.checkCount) && raw.checkCount >= 0 ? Math.min(raw.checkCount, MAX_CHECKS + 10) : 0;
+  return {
+    id,
+    idempotencyKey: cleanText(raw.idempotencyKey, 200) || null,
+    kind,
+    status,
+    scope,
+    content,
+    dueAt: isoOrNull(raw.dueAt),
+    dueText: cleanText(raw.dueText, 160) || null,
+    followUpAt: isoOrNull(raw.followUpAt),
+    followUpInstruction: cleanText(raw.followUpInstruction, 800) || null,
+    notifiedSummary: cleanText(raw.notifiedSummary, 600) || null,
+    note: cleanText(raw.note, 500) || null,
+    sourceRef: cleanText(raw.sourceRef, 300) || null,
+    checkCount,
+    createdAt: isoOrNull(raw.createdAt) || new Date().toISOString(),
+    updatedAt: isoOrNull(raw.updatedAt) || new Date().toISOString(),
+  };
+}
+
+export class TrackingItemsStore {
+  constructor(filePath) {
+    this.filePath = filePath;
+    this.items = this.#load();
+  }
+
+  #load() {
+    try {
+      if (!fs.existsSync(this.filePath)) return [];
+      const parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
+      const list = Array.isArray(parsed?.items) ? parsed.items : [];
+      return list.map(normalizeItem).filter(Boolean).slice(0, MAX_ITEMS);
+    } catch {
+      return [];
+    }
+  }
+
+  #save() {
+    atomicWriteJson(this.filePath, {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      items: this.items.slice(0, MAX_ITEMS),
+    });
+  }
+
+  list({ scope = 'local', includeDone = false } = {}) {
+    const targetScope = normalizeScope(scope);
+    return this.items
+      .filter((item) => item.scope === targetScope && (includeDone || item.status === 'open'))
+      .map((item) => ({ ...item }));
+  }
+
+  dueFollowUps(now = new Date(), { scope = 'local' } = {}) {
+    const targetScope = normalizeScope(scope);
+    const nowMs = new Date(now).getTime();
+    if (!Number.isFinite(nowMs)) return [];
+    return this.items
+      .filter((item) => item.scope === targetScope
+        && item.status === 'open'
+        && item.checkCount < MAX_CHECKS
+        && item.followUpAt
+        && Date.parse(item.followUpAt) <= nowMs)
+      .sort((a, b) => Date.parse(a.followUpAt) - Date.parse(b.followUpAt))
+      .map((item) => ({ ...item }));
+  }
+
+  claimDueFollowUp(id, { scope = 'local', now = new Date() } = {}) {
+    const targetScope = normalizeScope(scope);
+    const idx = this.items.findIndex((item) => item.id === id && item.scope === targetScope && item.status === 'open');
+    if (idx < 0) return null;
+    const item = this.items[idx];
+    const nowIso = new Date(now).toISOString();
+    const claimed = {
+      ...item,
+      followUpAt: null,
+      checkCount: item.checkCount + 1,
+      updatedAt: nowIso,
+    };
+    this.items[idx] = claimed;
+    this.#save();
+    return { ...claimed };
+  }
+
+  upsert(input = {}, { scope = 'local', now = new Date() } = {}) {
+    const targetScope = normalizeScope(scope);
+    const nowIso = new Date(now).toISOString();
+    const idParam = cleanText(input.id, 120);
+    const keyParam = cleanText(input.idempotencyKey ?? input.key, 200);
+
+    let existingIdx = -1;
+    if (idParam) {
+      existingIdx = this.items.findIndex((item) => item.id === idParam && item.scope === targetScope);
+    }
+    if (existingIdx < 0 && keyParam) {
+      existingIdx = this.items.findIndex((item) => item.idempotencyKey === keyParam && item.scope === targetScope);
+    }
+    const existing = existingIdx >= 0 ? this.items[existingIdx] : null;
+
+    const content = cleanText(input.content, 240) || existing?.content || '';
+    if (!content) {
+      throw new Error('请提供待跟进事项描述 content');
+    }
+    const kind = input.kind !== undefined
+      ? (VALID_KINDS.has(input.kind) ? input.kind : (() => { throw new Error(`无效事项类型: ${input.kind}`); })())
+      : (existing?.kind || 'todo');
+    const status = input.status !== undefined && VALID_STATUSES.has(input.status)
+      ? input.status
+      : (existing?.status || 'open');
+
+    const next = normalizeItem({
+      id: existing?.id || idParam || `trk-${crypto.randomUUID().slice(0, 12)}`,
+      idempotencyKey: keyParam || existing?.idempotencyKey || null,
+      kind,
+      status,
+      scope: targetScope,
+      content,
+      dueAt: input.dueAt !== undefined ? input.dueAt : existing?.dueAt ?? null,
+      dueText: input.dueText !== undefined ? input.dueText : existing?.dueText ?? null,
+      followUpAt: input.followUpAt !== undefined ? input.followUpAt : existing?.followUpAt ?? null,
+      followUpInstruction: (input.followUpInstruction ?? input.check) !== undefined
+        ? (input.followUpInstruction ?? input.check)
+        : existing?.followUpInstruction ?? null,
+      notifiedSummary: (input.notifiedSummary ?? input.notified) !== undefined
+        ? (input.notifiedSummary ?? input.notified)
+        : existing?.notifiedSummary ?? null,
+      note: input.note !== undefined ? input.note : existing?.note ?? null,
+      sourceRef: input.sourceRef !== undefined ? input.sourceRef : existing?.sourceRef ?? null,
+      checkCount: existing?.checkCount ?? 0,
+      createdAt: existing?.createdAt ?? nowIso,
+      updatedAt: nowIso,
+    });
+
+    if (existingIdx >= 0) {
+      this.items[existingIdx] = next;
+    } else {
+      this.items.unshift(next);
+      this.prune(now);
+      if (this.items.length > MAX_ITEMS) this.items.length = MAX_ITEMS;
+    }
+    this.#save();
+    return { created: existingIdx < 0, item: { ...next } };
+  }
+
+  markDone(id, { scope = 'local', note = null, now = new Date() } = {}) {
+    const targetScope = normalizeScope(scope);
+    const key = cleanText(id, 200);
+    const idx = this.items.findIndex(
+      (item) => item.scope === targetScope && (item.id === key || (item.idempotencyKey && item.idempotencyKey === key)),
+    );
+    if (idx < 0) return { ok: false, error: '未找到该跟进事项' };
+    const nowIso = new Date(now).toISOString();
+    const updated = {
+      ...this.items[idx],
+      status: 'done',
+      followUpAt: null,
+      ...(note ? { note: cleanText(note, 500) } : {}),
+      updatedAt: nowIso,
+    };
+    this.items[idx] = updated;
+    this.#save();
+    return { ok: true, item: { ...updated } };
+  }
+
+  remove(id, { scope = 'local' } = {}) {
+    const targetScope = normalizeScope(scope);
+    const key = cleanText(id, 200);
+    const before = this.items.length;
+    this.items = this.items.filter(
+      (item) => !(item.scope === targetScope && (item.id === key || (item.idempotencyKey && item.idempotencyKey === key))),
+    );
+    if (this.items.length === before) return { ok: false, error: '未找到该跟进事项' };
+    this.#save();
+    return { ok: true, removedId: key };
+  }
+
+  clearScope(scope) {
+    const targetScope = normalizeScope(scope);
+    const before = this.items.length;
+    this.items = this.items.filter((item) => item.scope !== targetScope);
+    const removed = before - this.items.length;
+    if (removed > 0) this.#save();
+    return { ok: true, scope: targetScope, removed };
+  }
+
+  prune(now = new Date()) {
+    const nowMs = new Date(now).getTime();
+    if (!Number.isFinite(nowMs)) return 0;
+    const before = this.items.length;
+    this.items = this.items.filter((item) => {
+      const updatedMs = Date.parse(item.updatedAt || item.createdAt);
+      if (!Number.isFinite(updatedMs)) return true;
+      const doneTtl = item.scope === 'google_isolated' ? GOOGLE_DONE_RETENTION_MS : DONE_RETENTION_MS;
+      const openTtl = item.scope === 'google_isolated' ? GOOGLE_OPEN_RETENTION_MS : OPEN_RETENTION_MS;
+      if (item.status === 'done' && nowMs - updatedMs > doneTtl) return false;
+      if (item.status === 'open' && nowMs - updatedMs > openTtl) return false;
+      return true;
+    });
+    if (this.items.length !== before) this.#save();
+    return before - this.items.length;
+  }
+}

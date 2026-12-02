@@ -1,0 +1,329 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { ensureSecureDir } from './config.mjs';
+import { publishPrivateFile, readOptional, within } from './dsh-storage.mjs';
+
+export const MAX_INBOX_ATTACHMENT_BYTES = 200 * 1024 * 1024;
+export const ATTACHMENT_FILE_RE = /^att-[A-Za-z0-9_-]+\.([a-z0-9]{1,12})$/i;
+
+const EXT_MEDIA_MAP = new Map([
+  // Images
+  ['png', { kind: 'image', mimeType: 'image/png' }],
+  ['jpg', { kind: 'image', mimeType: 'image/jpeg' }],
+  ['jpeg', { kind: 'image', mimeType: 'image/jpeg' }],
+  ['webp', { kind: 'image', mimeType: 'image/webp' }],
+  ['gif', { kind: 'image', mimeType: 'image/gif' }],
+  ['heic', { kind: 'image', mimeType: 'image/heic' }],
+  ['svg', { kind: 'image', mimeType: 'image/svg+xml' }],
+  // Videos
+  ['mp4', { kind: 'video', mimeType: 'video/mp4' }],
+  ['mov', { kind: 'video', mimeType: 'video/quicktime' }],
+  ['m4v', { kind: 'video', mimeType: 'video/x-m4v' }],
+  ['webm', { kind: 'video', mimeType: 'video/webm' }],
+  // Audio
+  ['mp3', { kind: 'audio', mimeType: 'audio/mpeg' }],
+  ['m4a', { kind: 'audio', mimeType: 'audio/mp4' }],
+  ['wav', { kind: 'audio', mimeType: 'audio/wav' }],
+  ['aac', { kind: 'audio', mimeType: 'audio/aac' }],
+  ['ogg', { kind: 'audio', mimeType: 'audio/ogg' }],
+  ['flac', { kind: 'audio', mimeType: 'audio/flac' }],
+  ['opus', { kind: 'audio', mimeType: 'audio/opus' }],
+  // HTML
+  ['html', { kind: 'html', mimeType: 'text/html; charset=utf-8' }],
+  ['htm', { kind: 'html', mimeType: 'text/html; charset=utf-8' }],
+  // PDF & Documents
+  ['pdf', { kind: 'pdf', mimeType: 'application/pdf' }],
+  ['md', { kind: 'file', mimeType: 'text/markdown; charset=utf-8' }],
+  ['txt', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['csv', { kind: 'file', mimeType: 'text/csv; charset=utf-8' }],
+  ['json', { kind: 'file', mimeType: 'application/json; charset=utf-8' }],
+  ['xml', { kind: 'file', mimeType: 'application/xml; charset=utf-8' }],
+  ['yaml', { kind: 'file', mimeType: 'application/yaml; charset=utf-8' }],
+  ['yml', { kind: 'file', mimeType: 'application/yaml; charset=utf-8' }],
+  ['rtf', { kind: 'file', mimeType: 'application/rtf' }],
+  ['docx', { kind: 'file', mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }],
+  ['xlsx', { kind: 'file', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }],
+  ['pptx', { kind: 'file', mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' }],
+  ['pages', { kind: 'file', mimeType: 'application/vnd.apple.pages' }],
+  ['numbers', { kind: 'file', mimeType: 'application/vnd.apple.numbers' }],
+  ['key', { kind: 'file', mimeType: 'application/vnd.apple.keynote' }],
+  // Archives & packages
+  ['zip', { kind: 'file', mimeType: 'application/zip' }],
+  ['tar', { kind: 'file', mimeType: 'application/x-tar' }],
+  ['gz', { kind: 'file', mimeType: 'application/gzip' }],
+  ['7z', { kind: 'file', mimeType: 'application/x-7z-compressed' }],
+  ['dmg', { kind: 'file', mimeType: 'application/x-apple-diskimage' }],
+  ['apk', { kind: 'file', mimeType: 'application/vnd.android.package-archive' }],
+  ['ipa', { kind: 'file', mimeType: 'application/octet-stream' }],
+]);
+
+const VALID_KINDS = new Set(['image', 'video', 'audio', 'html', 'pdf', 'file']);
+
+/**
+ * Classify a file by extension, optional explicit kind, and optional MIME type.
+ */
+export function classifyMediaFile(fileNameOrExt, explicitKind = 'auto', explicitMime = '') {
+  const raw = String(fileNameOrExt || '').trim();
+  const extFromName = raw.includes('.') ? raw.split('.').pop() : raw;
+  const cleanExt = String(extFromName || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12) || 'bin';
+  const mapped = EXT_MEDIA_MAP.get(cleanExt) || { kind: 'file', mimeType: 'application/octet-stream' };
+
+  let kind = mapped.kind;
+  const cleanExplicitKind = String(explicitKind || '').trim().toLowerCase();
+  if (cleanExplicitKind && cleanExplicitKind !== 'auto' && VALID_KINDS.has(cleanExplicitKind)) {
+    kind = cleanExplicitKind;
+  }
+
+  let mimeType = mapped.mimeType;
+  const cleanMime = String(explicitMime || '').trim().split(';')[0].trim().toLowerCase();
+  if (cleanMime && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(cleanMime)) {
+    mimeType = cleanMime.startsWith('text/') || cleanMime === 'application/json'
+      ? `${cleanMime}; charset=utf-8`
+      : cleanMime;
+  }
+
+  return { kind, mimeType, ext: cleanExt };
+}
+
+/**
+ * Sanitize a human display filename without directory components or control chars.
+ */
+export function sanitizeDisplayName(rawName, fallbackExt = 'bin') {
+  const base = path.basename(String(rawName || '').trim())
+    .replace(/[\u0000-\u001F\u007F\\/:*?"<>|]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!base || base === '.' || base === '..') {
+    return `attachment.${fallbackExt}`;
+  }
+  return base.slice(0, 120);
+}
+
+/**
+ * Copy a local host file into <stateDir>/attachments/ with 0600 permissions
+ * and return sanitized attachment metadata containing zero host paths.
+ */
+export function ingestLocalAttachment({
+  stateDir,
+  filePath,
+  displayName = '',
+  kind = 'auto',
+  mimeType = '',
+  durationSec = null,
+  sourceTag = '',
+} = {}) {
+  if (!stateDir) throw new Error('stateDir is required');
+  const rawPath = String(filePath || '').trim();
+  if (!rawPath) throw new Error('附件文件路径不能为空');
+  const resolvedSource = path.resolve(rawPath);
+  if (!fs.existsSync(resolvedSource)) {
+    throw new Error(`附件文件不存在: ${path.basename(resolvedSource)}`);
+  }
+  const stat = fs.statSync(resolvedSource);
+  if (!stat.isFile()) {
+    throw new Error(`仅支持普通文件作为附件: ${path.basename(resolvedSource)}`);
+  }
+  if (stat.size <= 0) {
+    throw new Error(`附件文件为空: ${path.basename(resolvedSource)}`);
+  }
+  if (stat.size > MAX_INBOX_ATTACHMENT_BYTES) {
+    throw new Error(`单个附件需小于 200MB（当前 ${Math.round(stat.size / (1024 * 1024))}MB）`);
+  }
+
+  const classified = classifyMediaFile(displayName || resolvedSource, kind, mimeType);
+  const safeDisplayName = sanitizeDisplayName(displayName || path.basename(resolvedSource), classified.ext);
+  const id = `att-${crypto.randomUUID()}`;
+  const fileName = `${id}.${classified.ext}`;
+  const attachmentsDir = path.join(stateDir, 'attachments');
+  ensureSecureDir(attachmentsDir);
+
+  const absPath = path.join(attachmentsDir, fileName);
+  const tmpPath = path.join(attachmentsDir, `.tmp-${crypto.randomUUID()}.${classified.ext}`);
+  try {
+    fs.copyFileSync(resolvedSource, tmpPath);
+    fs.chmodSync(tmpPath, 0o600);
+    fs.renameSync(tmpPath, absPath);
+  } finally {
+    fs.rmSync(tmpPath, { force: true });
+  }
+
+  const cleanSourceTag = String(sourceTag || '').trim().slice(0, 48);
+  const cleanDuration = Number.isFinite(Number(durationSec)) && Number(durationSec) > 0
+    ? Number(Number(durationSec).toFixed(2))
+    : null;
+  const createdAt = new Date().toISOString();
+
+  const meta = {
+    id,
+    kind: classified.kind,
+    mimeType: classified.mimeType,
+    fileName,
+    displayName: safeDisplayName,
+    sizeBytes: stat.size,
+    ...(cleanDuration ? { durationSec: cleanDuration } : {}),
+    ...(cleanSourceTag ? { sourceTag: cleanSourceTag } : {}),
+    createdAt,
+  };
+  publishPrivateFile(stateDir, `${absPath}.meta.json`, JSON.stringify(meta, null, 2));
+
+  return {
+    id,
+    kind: classified.kind,
+    mimeType: classified.mimeType,
+    fileName,
+    displayName: safeDisplayName,
+    sizeBytes: stat.size,
+    previewUrl: `/api/attachments/${fileName}`,
+    downloadUrl: `/api/attachments/${fileName}?download=1`,
+    ...(cleanDuration ? { durationSec: cleanDuration } : {}),
+    ...(cleanSourceTag ? { sourceTag: cleanSourceTag } : {}),
+  };
+}
+
+/**
+ * Safely resolve an attachment under <stateDir>/attachments/ without symlinks or path traversal.
+ */
+export function resolveAttachmentForStreaming(stateDir, rawFileName) {
+  const fileName = String(rawFileName || '').trim();
+  const match = ATTACHMENT_FILE_RE.exec(fileName);
+  if (!match) return null;
+
+  const attachmentsDir = path.join(stateDir, 'attachments');
+  const realDir = readOptional(() => fs.realpathSync(attachmentsDir));
+  if (!realDir) return null;
+
+  const absPath = path.join(realDir, fileName);
+  const lstat = readOptional(() => fs.lstatSync(absPath));
+  if (!lstat || lstat.isSymbolicLink() || !lstat.isFile() || lstat.nlink !== 1) {
+    return null;
+  }
+  const realFile = readOptional(() => fs.realpathSync(absPath));
+  if (!realFile || !within(realDir, realFile)) {
+    return null;
+  }
+
+  const ext = match[1].toLowerCase();
+  const fallback = classifyMediaFile(`x.${ext}`);
+  const metaPath = `${realFile}.meta.json`;
+  const meta = readOptional(() => {
+    const mlstat = fs.lstatSync(metaPath);
+    if (!mlstat || mlstat.isSymbolicLink() || !mlstat.isFile()) return null;
+    return JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+  });
+
+  return {
+    absPath: realFile,
+    fileName,
+    displayName: sanitizeDisplayName(meta?.displayName || fileName, ext),
+    mimeType: typeof meta?.mimeType === 'string' && meta.mimeType.trim() ? meta.mimeType.trim() : fallback.mimeType,
+    kind: typeof meta?.kind === 'string' && VALID_KINDS.has(meta.kind) ? meta.kind : fallback.kind,
+    sizeBytes: lstat.size,
+  };
+}
+
+/**
+ * Remove an attachment file and its sidecar metadata from <stateDir>/attachments/.
+ */
+export function removeAttachmentFiles(stateDir, fileName) {
+  const match = ATTACHMENT_FILE_RE.exec(String(fileName || '').trim());
+  if (!match) return false;
+  const target = path.join(stateDir, 'attachments', match[0]);
+  try { fs.rmSync(target, { force: true }); } catch {}
+  try { fs.rmSync(`${target}.meta.json`, { force: true }); } catch {}
+  return true;
+}
+
+function parseByteRange(rangeHeader, totalSize) {
+  if (typeof rangeHeader !== 'string' || !rangeHeader.trim()) return null;
+  const trimmed = rangeHeader.trim();
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(trimmed);
+  if (!match) return { unsatisfiable: true };
+  const [, rawStart, rawEnd] = match;
+  if (rawStart === '' && rawEnd === '') return { unsatisfiable: true };
+  if (totalSize <= 0) return { unsatisfiable: true };
+
+  if (rawStart === '') {
+    const suffixLen = Number(rawEnd);
+    if (!Number.isSafeInteger(suffixLen) || suffixLen <= 0) return { unsatisfiable: true };
+    const start = Math.max(0, totalSize - suffixLen);
+    return { start, end: totalSize - 1, unsatisfiable: false };
+  }
+
+  const start = Number(rawStart);
+  const end = rawEnd === '' ? totalSize - 1 : Math.min(totalSize - 1, Number(rawEnd));
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= totalSize || end < start) {
+    return { unsatisfiable: true };
+  }
+  return { start, end, unsatisfiable: false };
+}
+
+function buildContentDisposition(displayName, forceDownload, kind) {
+  const mode = (forceDownload || kind === 'file') ? 'attachment' : 'inline';
+  const asciiFallback = String(displayName || 'attachment')
+    .replace(/[^\x20-\x7E]/g, '_')
+    .replace(/["\\]/g, '_');
+  const encoded = encodeURIComponent(displayName || 'attachment')
+    .replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `${mode}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
+}
+
+/**
+ * Stream an attachment with HEAD, HTTP 206 Range requests, Content-Disposition,
+ * and sandbox CSP for HTML files.
+ */
+export function streamAttachmentResponse(req, res, fileInfo, { forceDownload = false } = {}) {
+  if (!fileInfo) {
+    res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ ok: false, error: '未找到该附件' }));
+    return;
+  }
+
+  const totalSize = Number(fileInfo.sizeBytes);
+  const parsedRange = parseByteRange(req.headers?.range, totalSize);
+  const baseHeaders = {
+    'Content-Type': fileInfo.mimeType,
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'private, max-age=86400',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Disposition': buildContentDisposition(fileInfo.displayName, forceDownload, fileInfo.kind),
+    ...(fileInfo.kind === 'html' ? { 'Content-Security-Policy': 'sandbox allow-scripts allow-forms' } : {}),
+  };
+
+  if (parsedRange?.unsatisfiable) {
+    res.writeHead(416, {
+      ...baseHeaders,
+      'Content-Range': `bytes */${totalSize}`,
+      'Content-Length': '0',
+    });
+    res.end();
+    return;
+  }
+
+  const start = parsedRange ? parsedRange.start : 0;
+  const end = parsedRange ? parsedRange.end : Math.max(0, totalSize - 1);
+  const chunkLen = totalSize === 0 ? 0 : (end - start + 1);
+  const status = parsedRange ? 206 : 200;
+
+  res.writeHead(status, {
+    ...baseHeaders,
+    ...(parsedRange ? { 'Content-Range': `bytes ${start}-${end}/${totalSize}` } : {}),
+    'Content-Length': String(chunkLen),
+  });
+
+  if (String(req.method || 'GET').toUpperCase() === 'HEAD' || chunkLen === 0) {
+    res.end();
+    return;
+  }
+
+  const stream = fs.createReadStream(fileInfo.absPath, { start, end });
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ ok: false, error: '读取附件失败' }));
+    } else {
+      res.destroy();
+    }
+  });
+  stream.pipe(res);
+}

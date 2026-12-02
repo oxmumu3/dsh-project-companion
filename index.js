@@ -1041,6 +1041,7 @@ export async function installCompanion(ctx,options={}){
     proactiveDelta:input=>proactiveDesktop.proactiveDelta(input),
   };
   mobileCompanion=createMobileCompanion({
+    fullBridge:!syntheticCompanionHost,
     ...(options.dshHome?{dshHome:options.dshHome}:{}),
     ...(options.mobile||{}),
     syntheticHost:syntheticCompanionHost,

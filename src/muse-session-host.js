@@ -22,8 +22,6 @@ const BUTLER_CTL_LABELS = {
   wiki: '实体档案',
   track: '待跟进悬念',
   device: '手机端能力',
-  smarthome: '全屋智能',
-  tab5: '桌面终端',
   dossier: '在办事项',
   worker: '后台进度',
   doc: '整理文稿',
@@ -67,9 +65,8 @@ function safeToolDetail(step, rawArgs) {
   if (step === 'bash' || step === 'run_command' || step === 'shell') {
     const cmd = typeof (args.command ?? args.cmd) === 'string' ? (args.command ?? args.cmd).trim() : '';
     if (cmd) {
-      const ctlMatch = cmd.match(/(?:^|\/)dot-butler-ctl(?:\.mjs)?\s+(status|reminder|memory|routine|delegate|confirm|search|wiki|track|device|smarthome|tab5|dossier|worker|doc|microcard|ledger)\b/);
+      const ctlMatch = cmd.match(/(?:^|\/)dot-butler-ctl(?:\.mjs)?\s+(status|reminder|memory|routine|delegate|confirm|search|wiki|track|device|dossier|worker|doc|microcard|ledger)\b/);
       if (ctlMatch) return BUTLER_CTL_LABELS[ctlMatch[1]] || '';
-      if (/(?:^|\/)asc-publish\b/.test(cmd)) return 'App Store Connect';
       if (/^git\s+(status|log|diff|show)\b/.test(cmd)) return '版本记录';
     }
     const desc = sanitizeSafeDetail(args.description, 56);

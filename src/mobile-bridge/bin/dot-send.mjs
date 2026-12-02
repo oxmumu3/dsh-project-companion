@@ -1,0 +1,233 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+function getStateDir() {
+  return process.env.DOT_BRIDGE_STATE_DIR
+    || process.env.DOT_MOBILE_STATE_DIR
+    || path.join(os.homedir(), '.dsh', 'dot-mobile-bridge');
+}
+
+function readJsonOptional(filePath) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function loadBridgeConfig() {
+  const stateDir = getStateDir();
+  const cfgPath = path.join(stateDir, 'config.json');
+  const cfg = readJsonOptional(cfgPath);
+  const token = process.env.DOT_BRIDGE_TOKEN?.trim() || String(cfg?.bearerToken || '').trim();
+  if (!token) throw new Error(`未找到 DSH Dot Bridge 凭证: ${cfgPath}`);
+
+  let port = Number(process.env.DOT_BRIDGE_PORT || 0);
+  if (!port) {
+    const endpoint = readJsonOptional(path.join(stateDir, 'butler-endpoint.json'));
+    if (endpoint && Number.isInteger(endpoint.port) && endpoint.port > 0) {
+      let alive = false;
+      try {
+        if (Number.isInteger(endpoint.pid) && endpoint.pid > 0) {
+          process.kill(endpoint.pid, 0);
+          alive = true;
+        }
+      } catch {
+        alive = false;
+      }
+      if (alive || !cfg?.port) port = endpoint.port;
+    }
+  }
+  if (!port) port = Number(process.env.DOT_MOBILE_PORT || cfg?.port || 58471);
+  return { stateDir, port, token };
+}
+
+function usage(code = 0) {
+  const msg = `dot-send — 推送文字 / 长文 / 图片 / 音视频 / HTML / 任意文件直达 DSH Dot（零微信噪音）
+
+用法:
+  dot-send send [标题] <正文>            推送文字通知（默认不走微信兜底）
+  dot-send image <图片路径> [说明]       推送图片（支持原图查看、缩放、存相册）
+  dot-send video <视频路径> [说明]       推送视频（支持 Range 流式播放、存相册/文件）
+  dot-send audio <音频路径> [说明]       推送音频（支持端内播放、存文件/分享）
+  dot-send file  <文件路径> [说明]       推送 PDF / Office / ZIP 等任意文件
+  dot-send html  <HTML路径> [标题/说明]  推送 HTML 网页预览（端内安全沙箱渲染）
+  dot-send article <MD路径> [标题]       读取 Markdown 全文推送并附带 .md 文件下载
+  dot-send status                        查看 DSH Dot Bridge 在线与推送状态
+
+选项:
+  --title <标题>           指定通知/新报标题
+  --text <正文>            指定正文内容
+  --urgent                 高优即时推送（跳过 30s 合并窗口）
+  --whisper                轻提醒样式（仅在无未读重卡时亮底栏流光）
+  --wechat-fallback        手机长期断联时允许回落微信兜底（默认关闭）
+  --quick-reply <文案>     附加快捷回复胶囊（可重复最多 3 次）
+  --source <来源标记>      记录来源标签（默认 dot-send）
+  --dry-run                仅校验附件与通道，不写入消息也不发推送
+  --json                   输出原始 JSON 响应
+`;
+  process.stdout.write(msg);
+  process.exit(code);
+}
+
+const BOOLEAN_FLAGS = new Set(['urgent', 'whisper', 'wechat-fallback', 'dry-run', 'json', 'help']);
+
+function parseArgs(argv) {
+  const positionals = [];
+  const flags = { quickReplies: [] };
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === '--help' || token === '-h') usage(0);
+    if (token === '--') {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (token.startsWith('--')) {
+      const eq = token.indexOf('=');
+      const key = eq === -1 ? token.slice(2) : token.slice(2, eq);
+      const val = eq === -1 ? undefined : token.slice(eq + 1);
+      if (BOOLEAN_FLAGS.has(key)) {
+        flags[key] = true;
+      } else {
+        const nextVal = val !== undefined ? val : argv[++i];
+        if (nextVal === undefined) throw new Error(`参数 --${key} 缺少值`);
+        if (key === 'quick-reply') {
+          if (flags.quickReplies.length < 3) flags.quickReplies.push(nextVal);
+        } else {
+          flags[key] = nextVal;
+        }
+      }
+    } else {
+      positionals.push(token);
+    }
+  }
+  return { positionals, flags };
+}
+
+async function callBridge(cfg, pathname, method = 'GET', body = null) {
+  const url = `http://127.0.0.1:${cfg.port}${pathname}`;
+  const headers = { Authorization: `Bearer ${cfg.token}` };
+  if (body !== null) headers['Content-Type'] = 'application/json';
+  const res = await fetch(url, {
+    method,
+    headers,
+    ...(body !== null ? { body: JSON.stringify(body) } : {}),
+  });
+  const text = await res.text();
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error(`Bridge 返回非 JSON (HTTP ${res.status}): ${text.slice(0, 200)}`);
+  }
+  if (!res.ok || parsed?.ok === false) {
+    throw new Error(parsed?.error || `HTTP ${res.status}`);
+  }
+  return parsed;
+}
+
+function extractMarkdownTitle(markdown, fallbackName) {
+  const match = String(markdown || '').match(/^#\s+(.+)$/m);
+  if (match && match[1].trim()) return match[1].trim().slice(0, 32);
+  return path.basename(fallbackName, path.extname(fallbackName)).slice(0, 32) || '长文预览';
+}
+
+async function main() {
+  const argv = process.argv.slice(2);
+  if (argv.length === 0) usage(0);
+  const { positionals, flags } = parseArgs(argv);
+  const cmd = (positionals[0] || '').toLowerCase();
+  const rest = positionals.slice(1);
+  if (!cmd) usage(0);
+
+  const cfg = loadBridgeConfig();
+
+  if (cmd === 'status') {
+    const health = await callBridge(cfg, '/api/health', 'GET');
+    if (flags.json) {
+      console.log(JSON.stringify(health, null, 2));
+      return;
+    }
+    console.log(`DSH Dot Bridge v${health.version} (${health.deviceName || 'Mac'}) · port=${cfg.port} · tunnel=${health.tunnelMode || 'none'}(${health.tunnelVerified ? 'ok' : 'pending'})`);
+    return;
+  }
+
+  let title = flags.title ? String(flags.title) : '';
+  let text = flags.text ? String(flags.text) : '';
+  const files = [];
+  const sourceTag = flags.source ? String(flags.source) : 'dot-send';
+
+  if (cmd === 'send') {
+    if (!text) {
+      if (rest.length >= 2 && !title) {
+        title = rest[0];
+        text = rest.slice(1).join(' ');
+      } else {
+        text = rest.join(' ');
+      }
+    }
+    if (!title) title = 'Mac 来信';
+    if (!text) throw new Error('dot-send send 需要提供正文内容');
+  } else if (['image', 'video', 'audio', 'file', 'html'].includes(cmd)) {
+    const fileArg = rest[0];
+    if (!fileArg) throw new Error(`dot-send ${cmd} 需要指定文件路径`);
+    const absFile = path.resolve(fileArg);
+    if (!fs.existsSync(absFile)) throw new Error(`文件不存在: ${absFile}`);
+    files.push({
+      filePath: absFile,
+      displayName: path.basename(absFile),
+      kind: cmd,
+      sourceTag,
+    });
+    const note = rest.slice(1).join(' ').trim();
+    if (!text) text = note || `已发送${cmd === 'html' ? '网页预览' : '附件'}：${path.basename(absFile)}`;
+    if (!title) title = path.basename(absFile).slice(0, 32);
+  } else if (cmd === 'article') {
+    const mdArg = rest[0];
+    if (!mdArg) throw new Error('dot-send article 需要指定 Markdown 文件路径');
+    const absMd = path.resolve(mdArg);
+    if (!fs.existsSync(absMd)) throw new Error(`Markdown 文件不存在: ${absMd}`);
+    const stat = fs.statSync(absMd);
+    if (!stat.isFile() || stat.size > 512 * 1024) {
+      throw new Error('Markdown 文章需为 <= 512KB 的普通文件；更大文件请改用 dot-send file');
+    }
+    const mdBody = fs.readFileSync(absMd, 'utf8');
+    if (!title) title = rest.slice(1).join(' ').trim() || extractMarkdownTitle(mdBody, absMd);
+    if (!text) text = mdBody;
+    files.push({
+      filePath: absMd,
+      displayName: path.basename(absMd),
+      kind: 'file',
+      sourceTag,
+    });
+  } else {
+    throw new Error(`未知子命令: ${cmd}（支持 send / image / video / audio / file / html / article / status）`);
+  }
+
+  const out = await callBridge(cfg, '/api/inbox/push', 'POST', {
+    title,
+    text,
+    surface: flags.whisper ? 'whisper' : 'card',
+    quickReplies: flags.quickReplies,
+    files,
+    urgent: Boolean(flags.urgent),
+    skipWeChatFallback: !flags['wechat-fallback'],
+    source: sourceTag,
+    dryRun: Boolean(flags['dry-run']),
+  });
+
+  if (flags.json) {
+    console.log(JSON.stringify(out, null, 2));
+  } else {
+    const attSummary = out.attachments?.length ? ` · 附件 ${out.attachments.length} 个` : '';
+    const modeTag = out.dryRun ? '[dry-run] ' : '';
+    console.log(`${modeTag}已推送至 DSH Dot (${out.messageId || 'verified'})${attSummary} · wechatFallback=${!out.skipWeChatFallback}`);
+  }
+}
+
+main().catch((err) => {
+  console.error(`dot-send 错误: ${err?.message || err}`);
+  process.exit(1);
+});
