@@ -39,12 +39,13 @@ test('unified fullBridge parity serves full dot-mobile-bridge routes and MCP CLI
   assert.ok(started.port > 0);
 
   const baseUrl = `http://127.0.0.1:${started.port}`;
+  const pkgVersion = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8')).version;
   const healthRes = await fetch(`${baseUrl}/api/health`);
   assert.equal(healthRes.status, 200);
   const health = await healthRes.json();
   assert.equal(health.ok, true);
   assert.equal(health.app, 'dot-mobile-bridge');
-  assert.equal(health.version, '0.44.0');
+  assert.equal(health.version, pkgVersion);
 
   const config = JSON.parse(fs.readFileSync(path.join(stateDir, 'config.json'), 'utf8'));
   assert.ok(config.bearerToken);
@@ -81,5 +82,5 @@ test('unified fullBridge parity serves full dot-mobile-bridge routes and MCP CLI
     [path.resolve('src/mobile-bridge/bin/dot-iphone-mcp.mjs'), '--version'],
     { encoding: 'utf8' },
   ).trim();
-  assert.equal(cliVersion, 'dot-iphone-mcp/0.44.0');
+  assert.equal(cliVersion, `dot-iphone-mcp/${pkgVersion}`);
 });

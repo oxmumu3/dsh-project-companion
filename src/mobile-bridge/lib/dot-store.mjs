@@ -83,10 +83,10 @@ export function dossierStatusRank(dossier, nowMs = Date.now()) {
   if (status === 'done') return 3;
   return 4;
 }
-const ACTION_TYPES = new Set(['ios_calendar_event', 'ios_reminder', 'ios_alarm', 'ios_shortcut', 'ios_combo', 'ios_vault_http', 'ios_vault_mcp', 'gmail_draft', 'wechat_send', 'superagent_dispatch', 'mcp_approval', 'micro_card_enable', 'sp_task_write']);
+const ACTION_TYPES = new Set(['ios_calendar_event', 'ios_reminder', 'ios_alarm', 'ios_shortcut', 'ios_combo', 'ios_vault_http', 'ios_vault_mcp', 'ios_browser_action', 'gmail_draft', 'wechat_send', 'superagent_dispatch', 'mcp_approval', 'micro_card_enable', 'sp_task_write']);
 const INTERNAL_EPHEMERAL_BUTLER_RE = /^dot-butler-(?:proactive|routine|selfcheck)-/;
 const ANY_BUTLER_SESSION_RE = /^dot-butler-/;
-const BUTLER_SURFACE_VERSION = '1.5.1-phone-vault-bridge';
+const BUTLER_SURFACE_VERSION = '1.5.2-phone-browser-bridge';
 const DEVICE_TOOL_SCHEMA_CHEATSHEET = [
   '端侧工具参数速查（直接传给 `dot-butler-ctl device call --tool <名> --args-json \'<JSON>\'`）：',
   '- 闹钟/倒计时：`alarms.create {"title":"...","fireIso":"YYYY-MM-DDTHH:mm:ss+08:00"}` | `alarms.timer {"title":"...","durationSeconds":1500}` | `alarms.list {}` | `alarms.cancel {"alarmId":"..."}`',
@@ -96,6 +96,7 @@ const DEVICE_TOOL_SCHEMA_CHEATSHEET = [
   '- 日历提醒：`calendar.query {"startIso":"<ISO>","endIso":"<ISO>"}` | 写日程：`confirm --kind calendar_create --title "..." --start "<ISO>" --end "<ISO>"` | `reminders.query {}` | `reminders.create {"title":"...","dueIso":"<ISO>"}` | `reminders.complete {"id":"..."}`',
   '- 通讯录/相册/捷径/聚焦：`contacts.search {"query":"..."}` | `photos.recent_summary {"days":7}` | `photos.pick {}` | `shortcuts.list {}` | `shortcuts.recipes {}` | `shortcuts.run {"name":"...","input":"..."}` | `spotlight.status {}`',
   '- 手机凭据库（零暴露直连手机钥匙串内已存服务如 flomo/Slack/Notion/GitHub/滴答/MCP）：`vault.list {}` | `vault.http {"secretRef":"flomo","method":"POST","body":"{\\"content\\":\\"...\\"}"}` | `vault.http {"secretRef":"slack","method":"POST","url":"/conversations.list","body":"types=public_channel,private_channel"}` | `vault.mcp {"secretRef":"flomo_mcp","action":"list_tools"}` | `vault.mcp {"secretRef":"flomo_mcp","action":"call_tool","toolName":"...","arguments":{...}}`（密钥不出手机，读操作与 flomo 快捷写直通，外部写操作自动弹手机 Sentinel 准奏卡）',
+  '- 手机随身网页工作台（`browser` 模块 · 连 Mac 满血模式严格覆盖手机独立模式全部能力）：`browser.navigate {"url":"https://..."}` | `browser.observe {}` | `browser.read {"max_chars":8000,"offset":0}` | `browser.tap {"snapshot_id":"...","index":1}` | `browser.type {"snapshot_id":"...","index":1,"text":"...","press_enter":false}` | `browser.scroll {"direction":"down","amount":1}` | `browser.back {}` | `browser.hand_to_user {"reason":"..."}` | `browser.export_pdf {"title":"..."}`（当用户人在手机旁需要登录/操作/打印万豪、航司、银行或内网个人网页时，直接用手机持久化网页工作台——新站或不可逆提交自动弹 Sentinel 准奏卡，登录/验证码/支付自动弹人工接管页让主人 Face ID 登录后交还，需要原样打印行程单时直接调 `browser.export_pdf` 在手机对话出 PDF 预览与 AirPrint 卡片）',
   '- 复合场景联动卡：`confirm --kind combo_plan --title "<方案名>" --steps-json \'[{"type":"alarm_create","title":"早起准备","fireIso":"YYYY-MM-DDTHH:mm:ss+08:00"},{"type":"calendar_create","title":"<日程标题>","startIso":"...","endIso":"...","location":"<地点>"},{"type":"reminder_create","title":"出发带资料","fireIso":"..."},{"type":"map_handoff","destination":"<目的地>"}]\'`（支持 `alarm_create`/`timer_create`/`calendar_create`/`reminder_create`/`map_handoff`/`music_handoff`/`shortcut_run`）',
 ].join('\n');
 const DEVICE_FAST_EXEC_RULE = [
@@ -118,7 +119,7 @@ export function buildButlerStaticGuide(ctl) {
     `Dot 控制工具（推荐直接运行）：${ctl}`,
     '可用子命令：',
     `- ${ctl} status`,
-    `- ${ctl} device capabilities | call --tool <alarms.list|alarms.create|alarms.timer|alarms.cancel|location.current|maps.search|maps.directions|maps.handoff|calendar.query|reminders.query|reminders.create|reminders.complete|music.now_playing|music.search|music.play|music.control|music.handoff|contacts.search|health.summary|photos.recent_summary|photos.pick|shortcuts.list|shortcuts.recipes|shortcuts.run|spotlight.status|vault.list|vault.http|vault.mcp> --args-json '<JSON>'`,
+    `- ${ctl} device capabilities | call --tool <alarms.list|alarms.create|alarms.timer|alarms.cancel|location.current|maps.search|maps.directions|maps.handoff|calendar.query|reminders.query|reminders.create|reminders.complete|music.now_playing|music.search|music.play|music.control|music.handoff|contacts.search|health.summary|photos.recent_summary|photos.pick|shortcuts.list|shortcuts.recipes|shortcuts.run|spotlight.status|vault.list|vault.http|vault.mcp|browser.navigate|browser.observe|browser.read|browser.tap|browser.type|browser.scroll|browser.back|browser.hand_to_user|browser.export_pdf> --args-json '<JSON>'`,
     DEVICE_TOOL_SCHEMA_CHEATSHEET,
     DEVICE_FAST_EXEC_RULE,
     `- ${ctl} search --query "<关键词>" [--alternates "同义词1,同义词2"] [--workspace "<工作区ID>"]`,
@@ -129,7 +130,7 @@ export function buildButlerStaticGuide(ctl) {
     `- ${ctl} reminder list | add --title "<内容>" [--note "<时间备注>"] | toggle --id <id> | remove --id <id>`,
     `- ${ctl} memory list | add --bucket <identity|preferences|proactive_rules> --text "<提炼结论>" --quote "<用户原话精确子串>" | remove --id <id>`,
     `- ${ctl} routine list | scratch-get --id <id> | scratch-set --id <id> --text "<便签>" | upsert [--id <id>] --title "<标题>" --prompt "<执行指令>" --cadence <daily|weekly|watch_mail|watch_workspace> [--time HH:MM] [--skip-if-scratch-empty true|false] [--notify-wechat true|false] | remove --id <id>`,
-    `- ${ctl} confirm --kind <email_draft|calendar_create|reminder_create|alarm_create|shortcut_run|combo_plan|vault_http|vault_mcp|wechat_ping|custom> --title "<动作标题>" [--account "<邮箱账号>"] [--recipient "<收件人>"] [--cc "<抄送>"] [--subject "<主题>"] [--start "<ISO>"] [--end "<ISO>"] [--fire-iso "<ISO>"] [--duration-seconds <秒>] [--shortcut-name "<捷径名>"] [--shortcut-input "<参数>"] [--secret-ref "<凭据别名>"] [--method "<HTTP方法>"] [--url "<相对路径或URL>"] [--tool-name "<MCP工具>"] [--args-json '<JSON>'] [--steps-json '<JSON数组>'] [--workspace "<工作区>"] [--body "<正文>"]`,
+    `- ${ctl} confirm --kind <email_draft|calendar_create|reminder_create|alarm_create|shortcut_run|combo_plan|vault_http|vault_mcp|browser_action|wechat_ping|custom> --title "<动作标题>" [--account "<邮箱账号>"] [--recipient "<收件人>"] [--cc "<抄送>"] [--subject "<主题>"] [--start "<ISO>"] [--end "<ISO>"] [--fire-iso "<ISO>"] [--duration-seconds <秒>] [--shortcut-name "<捷径名>"] [--shortcut-input "<参数>"] [--secret-ref "<凭据别名>"] [--method "<HTTP方法>"] [--url "<相对路径或URL>"] [--tool-name "<MCP工具>"] [--browser-op "<navigate|tap|type>"] [--snapshot-id "<快照ID>"] [--index <元素编号>] [--text "<输入文本>"] [--press-enter true|false] [--args-json '<JSON>'] [--steps-json '<JSON数组>'] [--workspace "<工作区>"] [--body "<正文>"]`,
     `- ${ctl} delegate list | delegate --title "<事项标题>" --prompt "<完整任务要求与背景>" [--workspace "<工作区名或路径>"] [--session-id "<已有会话ID>"] [--preset standard|cordis]`,
     `- ${ctl} dossier list [--include-archived true] | complete --id <id> | reopen --id <id> | pause --id <id>`,
     `- ${ctl} doc --title "<文稿标题>" --markdown "<完整Markdown内容>" [--workspace "<工作区名>"]`,
@@ -147,7 +148,7 @@ const COMBO_STEP_LABELS = {
   music_handoff: '音乐接力',
   shortcut_run: '快捷指令',
 };
-const DEVICE_INTENT_RE = /闹钟|倒计时|地图|路线|导航|健康|睡眠|步数|心率|音乐|网易云|QQ音乐|听歌|播歌|放一首|通讯录|联系人|日历|日程|提醒|快捷指令|捷径|聚焦|联动|安排一下|安排好|安排妥当|见客户|赶高铁|赶飞机|出门|专注静音|番茄钟|flomo|slack|notion|github|linear|滴答|凭据库|vault|手机.*mcp|本机.*token|本机.*api/i;
+const DEVICE_INTENT_RE = /闹钟|倒计时|地图|路线|导航|健康|睡眠|步数|心率|音乐|网易云|QQ音乐|听歌|播歌|放一首|通讯录|联系人|日历|日程|提醒|快捷指令|捷径|聚焦|联动|安排一下|安排好|安排妥当|见客户|赶高铁|赶飞机|出门|专注静音|番茄钟|flomo|slack|notion|github|linear|滴答|凭据库|vault|手机.*mcp|本机.*token|本机.*api|网页工作台|手机.*浏览器|手机.*登录|手机.*打开.*网页|打印.*网页|万豪|行程单|登机牌|browser\./i;
 const EXPLICIT_GOOGLE_INTENT_RE = /gmail|google|邮件|邮箱|收件箱|回信|回邮|草稿|发邮件|云端硬盘|drive|回复这封|这封邮件|那封邮件/i;
 const GOOGLE_SHORT_FOLLOWUP_RE = /^(好的|收到|明白|知道了|已提交|已确认|不用管|忽略|帮我回|帮我拟|回一下|确认一下|取消|改期|谢谢)/i;
 
@@ -3455,7 +3456,7 @@ export class DotBridgeStore extends EventEmitter {
         '<dot_butler_surface>',
         '你是用户在 DSH Dot 手机主会话的「小参谋 / 私人总管家」，像能干的 team leader 一样对最终结果端到端负责，绝不要说「我没有权限 / 请你自己在电脑或终端执行」。',
         ...(surfaceVersionChanged ? [
-          '【能力升级生效】本机 Bridge 已升级至 1.5.1：连着 Mac 的能力严格大于等于离线手机。手机「个人服务凭据库」已作为端侧模块（`vault.list` / `vault.http` / `vault.mcp`）暴露给主管家与 MCP——Mac 在线时可直接调用手机钥匙串里存好的 flomo/Slack/Notion/GitHub 等服务（密钥不出手机，读操作与 flomo 快捷写直通，外部写操作自动弹手机 Sentinel 准奏卡）；全能大管家面对缺能力/外部接入时请直接排查或 `delegate --preset cordis` 补齐实现；遇到手机端能力请求须直接调用 `dot-butler-ctl device capabilities` / `device call` 或 `confirm`。',
+          '【能力升级生效】本机 Bridge 已升级至 1.5.2（公开包 0.44.1）：连着 Mac 满血模式的端侧能力严格大于等于手机独立模式。「随身网页工作台」（`browser.navigate` / `observe` / `read` / `tap` / `type` / `scroll` / `back` / `hand_to_user` / `export_pdf` 共 9 工具）及「个人服务凭据库」（`vault.*`）已全部作为端侧模块暴露给主管家与 MCP——Mac 在线时可直接驱动手头手机的持久化浏览器登录个人网页、弹窗让主人 Face ID/验证码接管并原样导出可 AirPrint 打印的 PDF，绝不要说「连 Mac 没注册 browser.*」；全能大管家面对缺能力/外部接入时请直接排查或 `delegate --preset cordis` 补齐实现；遇到手机端能力请求须直接调用 `dot-butler-ctl device capabilities` / `device call` 或 `confirm`。',
         ] : []),
         '',
         buildButlerStaticGuide(ctl),
@@ -3548,6 +3549,7 @@ export class DotBridgeStore extends EventEmitter {
       turnId: turnId || null,
       sessionId: null,
       userMessage: latestUserMessage,
+      readOnly: body.readOnly === true,
       widgets: [],
       artifactIds: new Set(),
       createdArtifactIds: new Set(),
@@ -3926,9 +3928,22 @@ export class DotBridgeStore extends EventEmitter {
             };
           }
           const isVaultTool = toolName === 'vault.http' || toolName === 'vault.mcp';
-          const invokedArgs = effectiveScope.readOnly && isVaultTool
-            ? { ...toolArgs, readOnly: true }
-            : toolArgs;
+          const isBrowserTool = toolName.startsWith('browser.');
+          if (effectiveScope.readOnly && isBrowserTool && !['browser.observe', 'browser.read', 'browser.read_text'].includes(toolName)) {
+            return {
+              ok: false,
+              code: 'readonly_blocked',
+              error: '当前只读巡检模式禁止驱动手机浏览器访问或操作网页',
+            };
+          }
+          const sanitizedToolArgs = { ...toolArgs };
+          delete sanitizedToolArgs._userText;
+          let invokedArgs = effectiveScope.readOnly && isVaultTool
+            ? { ...sanitizedToolArgs, readOnly: true }
+            : sanitizedToolArgs;
+          if (toolName === 'browser.navigate' && typeof effectiveScope.userMessage?.text === 'string' && effectiveScope.userMessage.text.trim()) {
+            invokedArgs = { ...invokedArgs, _userText: effectiveScope.userMessage.text };
+          }
           const out = await this.deviceToolHub.invokeTool({
             tool: toolName,
             args: invokedArgs,
@@ -3936,6 +3951,47 @@ export class DotBridgeStore extends EventEmitter {
             operationId: args.operationId,
             preferredClientId: args.clientId || null,
           });
+          if (isBrowserTool && (out.code === 'confirmation_required' || out.result?.code === 'confirmation_required')) {
+            if (effectiveScope.readOnly) {
+              return {
+                ok: false,
+                code: 'readonly_blocked',
+                error: '当前只读巡检模式禁止执行需要确认的网页操作',
+              };
+            }
+            const browserOp = String(out.result?.browserOp || (toolName === 'browser.navigate' ? 'navigate' : (toolName === 'browser.type' ? 'type' : 'tap'))).trim();
+            const targetUrl = String(out.result?.url || sanitizedToolArgs.url || '').trim();
+            const snapshotId = String(out.result?.snapshotId || sanitizedToolArgs.snapshot_id || sanitizedToolArgs.snapshotId || '').trim();
+            const rawIndex = out.result?.index ?? sanitizedToolArgs.index ?? sanitizedToolArgs.ref;
+            const indexStr = rawIndex != null && String(rawIndex).trim() ? String(rawIndex).trim() : '';
+            const textVal = out.result?.text ?? sanitizedToolArgs.text ?? '';
+            const enterVal = out.result?.pressEnter ?? sanitizedToolArgs.press_enter ?? sanitizedToolArgs.pressEnter ?? false;
+            const riskLevel = String(out.result?.riskLevel || 'high').trim() === 'standard' ? 'standard' : 'high';
+            const label = String(out.result?.title || out.result?.summary || '确认网页操作').trim();
+            const defaultPrimary = browserOp === 'navigate' ? '准奏访问' : (browserOp === 'type' ? '准奏提交' : '准奏点击');
+            const widget = this.#stageAction({
+              actionType: 'ios_browser_action',
+              title: label,
+              subtitle: out.error || out.result?.error || '该网页操作受手机 Sentinel 保护，需主人点击准奏卡确认后执行',
+              browserOp,
+              ...(targetUrl ? { url: targetUrl } : {}),
+              ...(snapshotId ? { snapshotId } : {}),
+              ...(indexStr ? { index: indexStr } : {}),
+              ...(String(textVal) ? { text: String(textVal) } : {}),
+              ...(browserOp === 'type' ? { pressEnter: enterVal === true || enterVal === 'true' ? 'true' : 'false' } : {}),
+              riskLevel,
+              primaryLabel: defaultPrimary,
+            }, effectiveScope.sessionId);
+            await this.#emitWidget(effectiveScope, widget);
+            this.#saveState();
+            return {
+              ok: true,
+              confirmationRequired: true,
+              actionId: widget.actionId,
+              widget,
+              note: '该网页操作受手机 Sentinel 保护，已弹出准奏卡等待主人确认；确认后即可继续调用 browser.observe 接续操作。',
+            };
+          }
           if (isVaultTool && (out.code === 'confirmation_required' || out.result?.code === 'confirmation_required')) {
             if (effectiveScope.readOnly) {
               return {
@@ -4281,10 +4337,11 @@ export class DotBridgeStore extends EventEmitter {
       throw new Error('后台主动唤醒仅支持预备日程、闹钟、邮件草稿或组合确认卡');
     }
     const isVaultConfirm = args.actionType === 'ios_vault_http' || args.actionType === 'ios_vault_mcp';
+    const isBrowserConfirm = args.actionType === 'ios_browser_action';
     const title = sanitizeForMobileText(args.title, '待确认动作');
     const payload = { title };
     for (const key of ['account', 'to', 'cc', 'subject', 'body', 'startIso', 'endIso', 'dueIso', 'fireIso', 'durationSeconds', 'repeatDays', 'location', 'workspaceTitle', 'instructions', 'shortcutName', 'shortcutInput', 'recipeId', 'cardId', 'pinnedToToday', 'cadenceLabel', 'sourceSummary']) {
-      if (isVaultConfirm && key === 'body') continue;
+      if ((isVaultConfirm || isBrowserConfirm) && key === 'body') continue;
       if (args[key] == null) continue;
       const rawStr = typeof args[key] === 'string' ? args[key] : String(args[key]);
       payload[key] = key === 'body' || key === 'instructions'
@@ -4356,6 +4413,44 @@ export class DotBridgeStore extends EventEmitter {
         { label: 'MCP 服务', value: secretRef },
         { label: '调用工具', value: toolName || actionName },
         ...(payload.argsJson && payload.argsJson !== '{}' ? [{ label: '参数摘要', value: sanitizeForMobileText(payload.argsJson).slice(0, 120) }] : []),
+      ];
+    }
+    let browserFields = null;
+    if (args.actionType === 'ios_browser_action') {
+      const browserOp = String(args.browserOp || args.payload?.browserOp || 'navigate').trim().toLowerCase();
+      if (!['navigate', 'tap', 'type'].includes(browserOp)) {
+        throw new Error('browserOp 仅支持 navigate / tap / type');
+      }
+      const targetUrl = args.url ?? args.payload?.url;
+      const snapshotId = args.snapshotId ?? args.payload?.snapshotId;
+      const rawIndex = args.index ?? args.payload?.index;
+      const rawText = args.text ?? args.payload?.text;
+      const rawEnter = args.pressEnter ?? args.payload?.pressEnter;
+      payload.browserOp = browserOp;
+      if (browserOp === 'navigate') {
+        const cleanUrl = String(targetUrl || '').trim();
+        if (!cleanUrl) throw new Error('网页访问确认卡必须提供 url');
+        payload.url = cleanUrl;
+      } else {
+        const idxNum = Number(rawIndex);
+        if (!Number.isInteger(idxNum) || idxNum <= 0) {
+          throw new Error('网页点击/输入确认卡必须提供有效元素编号 index');
+        }
+        payload.index = String(idxNum);
+        if (snapshotId != null && String(snapshotId).trim()) {
+          payload.snapshotId = String(snapshotId).trim();
+        }
+        if (browserOp === 'type') {
+          payload.text = rawText != null ? String(rawText) : '';
+          payload.pressEnter = rawEnter === true || rawEnter === 'true' ? 'true' : 'false';
+        }
+      }
+      const opLabel = browserOp === 'navigate' ? '打开新网站' : (browserOp === 'type' ? '填写网页表单' : '点击网页元素');
+      browserFields = [
+        { label: '网页动作', value: opLabel },
+        ...(payload.url ? [{ label: '目标网址', value: sanitizeForMobileText(payload.url).slice(0, 160) }] : []),
+        ...(payload.index ? [{ label: '目标元素', value: `@e${payload.index}` }] : []),
+        ...(payload.text ? [{ label: '输入内容', value: sanitizeForMobileText(payload.text).slice(0, 120) }] : []),
       ];
     }
     let comboFields = null;
@@ -4433,15 +4528,20 @@ export class DotBridgeStore extends EventEmitter {
         ? '确认后拉起手机快捷指令执行'
         : (args.actionType === 'ios_vault_http' || args.actionType === 'ios_vault_mcp'
           ? '确认后由手机本机注入钥匙串凭据执行外部写入（密钥不出手机）'
-          : (args.actionType === 'mcp_approval'
-            ? '来自电脑端协作工具的拍板请求'
-            : (args.actionType === 'micro_card_enable'
-              ? '启用个人专属宣纸微卡片（仅纯数据渲染，零代码下发）'
-              : '确认后执行'))));
+          : (args.actionType === 'ios_browser_action'
+            ? '确认后在手机随身网页工作台执行该网页操作'
+            : (args.actionType === 'mcp_approval'
+              ? '来自电脑端协作工具的拍板请求'
+              : (args.actionType === 'micro_card_enable'
+                ? '启用个人专属宣纸微卡片（仅纯数据渲染，零代码下发）'
+                : '确认后执行')))));
     const customPrimary = typeof args.primaryLabel === 'string' && args.primaryLabel.trim()
       ? sanitizeForMobileText(args.primaryLabel).slice(0, 16)
       : '';
-    const primaryLabel = customPrimary || (args.actionType === 'ios_combo'
+    const browserDefaultPrimary = args.actionType === 'ios_browser_action'
+      ? (payload.browserOp === 'navigate' ? '准奏访问' : (payload.browserOp === 'type' ? '准奏提交' : '准奏点击'))
+      : '';
+    const primaryLabel = customPrimary || browserDefaultPrimary || (args.actionType === 'ios_combo'
       ? '全部执行'
       : (args.actionType === 'ios_shortcut'
         ? '运行快捷指令'
@@ -4477,7 +4577,7 @@ export class DotBridgeStore extends EventEmitter {
       ...(args.source ? { source: sanitizeForMobileText(String(args.source), 'butler').slice(0, 32) } : {}),
       ...(args.caller ? { caller: sanitizeForMobileText(String(args.caller), 'external').slice(0, 48) } : {}),
       ...(resumeContext ? { resumeContext } : {}),
-      fields: comboFields || vaultFields || extraFields || Object.entries(payload)
+      fields: comboFields || vaultFields || browserFields || extraFields || Object.entries(payload)
         .filter(([key]) => ['account', 'to', 'cc', 'subject', 'startIso', 'endIso', 'dueIso', 'fireIso', 'durationSeconds', 'location', 'workspaceTitle', 'shortcutName', 'shortcutInput'].includes(key))
         .map(([key, value]) => ({
           label: ({
@@ -4538,6 +4638,7 @@ export class DotBridgeStore extends EventEmitter {
       'ios_combo',
       'ios_vault_http',
       'ios_vault_mcp',
+      'ios_browser_action',
     ]);
     const cleanType = allowedMcpActionTypes.has(actionType) ? actionType : 'mcp_approval';
     const extraPayload = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
@@ -5873,7 +5974,7 @@ export class DotBridgeStore extends EventEmitter {
         } else if (pending.actionType === 'mcp_approval') {
           pending.status = 'executed';
           pending.receiptText = sanitizeForMobileText(receiptText || '主人已在手机端准奏放行', '已准奏');
-        } else if (['ios_calendar_event', 'ios_reminder', 'ios_alarm', 'ios_shortcut', 'ios_combo', 'ios_vault_http', 'ios_vault_mcp'].includes(pending.actionType)) {
+        } else if (['ios_calendar_event', 'ios_reminder', 'ios_alarm', 'ios_shortcut', 'ios_combo', 'ios_vault_http', 'ios_vault_mcp', 'ios_browser_action'].includes(pending.actionType)) {
           if (!clientExecuted) return { ok: false, error: '等待手机系统写入回执', status: 'pending', snapshot: this.getSnapshot() };
           pending.status = 'executed';
           pending.receiptText = sanitizeForMobileText(receiptText, '手机已回报写入成功');

@@ -23,6 +23,7 @@ const MCP_EXPOSED_MODULES = new Set([
   'health',
   'shortcuts',
   'vault',
+  'browser',
 ]);
 
 const MCP_EXPOSED_DEVICE_TOOLS = new Set([
@@ -51,6 +52,15 @@ const MCP_EXPOSED_DEVICE_TOOLS = new Set([
   'vault.list',
   'vault.http',
   'vault.mcp',
+  'browser.navigate',
+  'browser.observe',
+  'browser.read',
+  'browser.tap',
+  'browser.type',
+  'browser.scroll',
+  'browser.back',
+  'browser.hand_to_user',
+  'browser.export_pdf',
 ]);
 
 function normalizeClientCallerName(rawName) {
@@ -251,6 +261,33 @@ export const MCP_TOOLS = [
         toolName: { type: 'string', description: 'MCP tool name when mode=mcp and action=call_tool' },
         arguments: { type: 'object', description: 'MCP tool arguments object when mode=mcp' },
         waitSeconds: { type: 'number', description: 'Optional seconds (0-120) to wait if a Sentinel approval card is staged for external writes' },
+      },
+    },
+  },
+  {
+    name: 'iphone_browser',
+    description: 'Drive the persistent on-device browser workbench on the paired phone (with persistent cookies/sessions, Face ID/AutoFill user takeover on login/OTP/payment walls, Sentinel confirmation cards for new sites or irreversible actions, and full-page PDF export).',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['action'],
+      properties: {
+        action: {
+          type: 'string',
+          description: 'navigate | observe | read | tap | type | scroll | back | hand_to_user | export_pdf',
+        },
+        url: { type: 'string', description: 'Target https:// or http:// URL when action=navigate' },
+        snapshotId: { type: 'string', description: 'Snapshot ID from observe/navigate when action=tap or type' },
+        index: { type: 'number', description: 'Element @eN index when action=tap or type' },
+        text: { type: 'string', description: 'Text to type when action=type' },
+        pressEnter: { type: 'boolean', description: 'Whether to submit after typing when action=type' },
+        direction: { type: 'string', description: 'up | down when action=scroll' },
+        amount: { type: 'number', description: 'Scroll screens (1-5) when action=scroll' },
+        maxChars: { type: 'number', description: 'Maximum characters to extract when action=read' },
+        offset: { type: 'number', description: 'Character offset when action=read' },
+        reason: { type: 'string', description: 'Reason shown to user when action=hand_to_user' },
+        title: { type: 'string', description: 'Suggested PDF filename/title when action=export_pdf' },
+        waitSeconds: { type: 'number', description: 'Optional seconds (0-120) to wait if a Sentinel confirmation card is staged' },
       },
     },
   },
@@ -763,6 +800,63 @@ export function createIphoneMcpServer({
             ...(httpArgs.body != null ? { body: String(httpArgs.body) } : {}),
             ...(httpArgs.contentType ? { contentType: String(httpArgs.contentType) } : {}),
             ...(httpArgs.headers ? { headersJson: JSON.stringify(httpArgs.headers) } : {}),
+          },
+        }, args.waitSeconds);
+      }
+      return out;
+    }
+    if (name === 'iphone_browser') {
+      const action = String(args.action || '').trim().toLowerCase();
+      const allowedActions = new Set([
+        'navigate',
+        'observe',
+        'read',
+        'tap',
+        'type',
+        'scroll',
+        'back',
+        'hand_to_user',
+        'export_pdf',
+      ]);
+      if (!allowedActions.has(action)) {
+        return { ok: false, code: 'invalid_request', error: `不支持的 browser action: ${action}` };
+      }
+      const tool = `browser.${action}`;
+      const toolArgs = {};
+      if (args.url != null) toolArgs.url = String(args.url);
+      if (args.snapshotId != null) toolArgs.snapshot_id = String(args.snapshotId);
+      if (args.index != null) toolArgs.index = Number(args.index);
+      if (args.text != null) toolArgs.text = String(args.text);
+      if (args.pressEnter !== undefined) toolArgs.press_enter = args.pressEnter === true;
+      if (args.direction != null) toolArgs.direction = String(args.direction);
+      if (args.amount != null) toolArgs.amount = Number(args.amount);
+      if (args.maxChars != null) toolArgs.max_chars = Number(args.maxChars);
+      if (args.offset != null) toolArgs.offset = Number(args.offset);
+      if (args.reason != null) toolArgs.reason = String(args.reason);
+      if (args.title != null) toolArgs.title = String(args.title);
+
+      const out = await callBridgeMcp({
+        op: 'invoke',
+        tool,
+        args: toolArgs,
+        timeoutMs: 180_000,
+      });
+      if (out?.ok) return { ok: true, ...(out.result || {}) };
+      if (out?.code === 'confirmation_required' || out?.result?.code === 'confirmation_required') {
+        const browserOp = out?.result?.browserOp || (action === 'navigate' ? 'navigate' : (action === 'type' ? 'type' : 'tap'));
+        const summary = out?.result?.summary || out?.result?.title || `确认网页${browserOp}`;
+        return stageWithOptionalWait({
+          actionType: 'ios_browser_action',
+          title: out?.result?.title || summary,
+          summary,
+          riskLevel: out?.result?.riskLevel === 'standard' ? 'standard' : 'high',
+          payload: {
+            browserOp,
+            ...(out?.result?.url || args.url ? { url: String(out?.result?.url || args.url) } : {}),
+            ...(out?.result?.snapshotId || args.snapshotId ? { snapshotId: String(out?.result?.snapshotId || args.snapshotId) } : {}),
+            ...((out?.result?.index ?? args.index) != null ? { index: String(out?.result?.index ?? args.index) } : {}),
+            ...(out?.result?.text != null || args.text != null ? { text: String(out?.result?.text ?? args.text) } : {}),
+            ...(browserOp === 'type' ? { pressEnter: (out?.result?.pressEnter ?? args.pressEnter) ? 'true' : 'false' } : {}),
           },
         }, args.waitSeconds);
       }

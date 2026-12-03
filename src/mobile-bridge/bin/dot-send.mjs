@@ -178,7 +178,7 @@ async function main() {
     files.push({
       filePath: absFile,
       displayName: path.basename(absFile),
-      kind: cmd,
+      kind: cmd === 'file' ? 'auto' : cmd,
       sourceTag,
     });
     const note = rest.slice(1).join(' ').trim();

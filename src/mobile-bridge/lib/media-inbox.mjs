@@ -71,7 +71,12 @@ export function classifyMediaFile(fileNameOrExt, explicitKind = 'auto', explicit
 
   let kind = mapped.kind;
   const cleanExplicitKind = String(explicitKind || '').trim().toLowerCase();
-  if (cleanExplicitKind && cleanExplicitKind !== 'auto' && VALID_KINDS.has(cleanExplicitKind)) {
+  if (
+    cleanExplicitKind
+    && cleanExplicitKind !== 'auto'
+    && VALID_KINDS.has(cleanExplicitKind)
+    && !(cleanExplicitKind === 'file' && mapped.kind !== 'file')
+  ) {
     kind = cleanExplicitKind;
   }
 
@@ -81,6 +86,9 @@ export function classifyMediaFile(fileNameOrExt, explicitKind = 'auto', explicit
     mimeType = cleanMime.startsWith('text/') || cleanMime === 'application/json'
       ? `${cleanMime}; charset=utf-8`
       : cleanMime;
+  }
+  if (kind === 'file' && mimeType.includes('pdf')) {
+    kind = 'pdf';
   }
 
   return { kind, mimeType, ext: cleanExt };

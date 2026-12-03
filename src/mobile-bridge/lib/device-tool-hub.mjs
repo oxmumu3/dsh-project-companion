@@ -5,7 +5,8 @@ const DEFAULT_TIMEOUT_MS = 12_000;
 const VAULT_TIMEOUT_MS = 35_000;
 const SHORTCUT_CALLBACK_TIMEOUT_MS = 45_000;
 const PICK_TIMEOUT_MS = 60_000;
-const MAX_TIMEOUT_MS = 90_000;
+const BROWSER_TIMEOUT_MS = 180_000;
+const MAX_TIMEOUT_MS = 180_000;
 
 export const READ_ONLY_BLOCKED_DEVICE_TOOLS = new Set([
   'alarms.create',
@@ -21,6 +22,10 @@ export const READ_ONLY_BLOCKED_DEVICE_TOOLS = new Set([
   'music.control',
   'shortcuts.run',
   'combo.execute',
+  'browser.tap',
+  'browser.click',
+  'browser.type',
+  'browser.hand_to_user',
 ]);
 
 function cleanText(value, fallback = '') {
@@ -43,6 +48,7 @@ const PRESERVED_PAYLOAD_KEYS = new Set([
   'shortcutUrl', 'shortcutName', 'shortcutInput', 'recipeId', 'category',
   'callbackStatus', 'comboStepsJson', 'stepCount', 'completedCount', 'spotlightIndexedCount',
   'secretRef', 'method', 'url', 'body', 'contentType', 'headersJson', 'action', 'toolName', 'argsJson',
+  'browserOp', 'snapshotId', 'index', 'text', 'pressEnter', 'filePath', 'fileName', 'pageCount',
 ]);
 
 export function sanitizeDeviceWidget(raw) {
@@ -127,6 +133,9 @@ export class DeviceToolHub {
     this.clients.delete(clientId);
     for (const [requestId, item] of this.pending.entries()) {
       if (item.clientId === clientId) {
+        // Keep in-flight browser.* RPC alive across brief app switches (e.g. copying 2FA/SMS code)
+        // so the HTTP POST /api/device/tool-result on return can still settle the pending request.
+        if (item.tool.startsWith('browser.')) continue;
         clearTimeout(item.timer);
         this.pending.delete(requestId);
         item.resolve({
@@ -276,11 +285,13 @@ export class DeviceToolHub {
     const opId = typeof operationId === 'string' && operationId.trim()
       ? operationId.trim()
       : (typeof args?.operationId === 'string' && args.operationId.trim() ? args.operationId.trim() : randomUUID());
-    const fallbackTimeout = cleanTool === 'photos.pick'
-      ? PICK_TIMEOUT_MS
-      : (cleanTool === 'shortcuts.run' && args?.waitForCallback === true
-        ? SHORTCUT_CALLBACK_TIMEOUT_MS
-        : ((cleanTool === 'vault.http' || cleanTool === 'vault.mcp') ? VAULT_TIMEOUT_MS : DEFAULT_TIMEOUT_MS));
+    const fallbackTimeout = cleanTool.startsWith('browser.')
+      ? BROWSER_TIMEOUT_MS
+      : (cleanTool === 'photos.pick'
+        ? PICK_TIMEOUT_MS
+        : (cleanTool === 'shortcuts.run' && args?.waitForCallback === true
+          ? SHORTCUT_CALLBACK_TIMEOUT_MS
+          : ((cleanTool === 'vault.http' || cleanTool === 'vault.mcp') ? VAULT_TIMEOUT_MS : DEFAULT_TIMEOUT_MS)));
     const resolvedTimeout = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
       ? Math.min(Math.max(Number(timeoutMs), 1000), MAX_TIMEOUT_MS)
       : fallbackTimeout;

@@ -11,6 +11,7 @@ export const HIGH_RISK_ACTION_TYPES = new Set([
   'ios_combo',
   'ios_vault_http',
   'ios_vault_mcp',
+  'ios_browser_action',
   'mcp_approval',
 ]);
 
@@ -74,7 +75,7 @@ const CARD_CANDIDATE_RE = /(?<![A-Fa-f0-9])(?:\d[ -]?){15,18}\d(?![A-Fa-f0-9])/g
 
 function extractOutboundStrings(payload) {
   if (!payload || typeof payload !== 'object') return [];
-  const fields = ['title', 'subject', 'body', 'instructions', 'shortcutInput', 'notes', 'url', 'headersJson', 'argsJson'];
+  const fields = ['title', 'subject', 'body', 'instructions', 'shortcutInput', 'notes', 'url', 'headersJson', 'argsJson', 'text'];
   const values = [];
   for (const key of fields) {
     if (typeof payload[key] === 'string' && payload[key].trim()) {
