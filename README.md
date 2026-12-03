@@ -1,23 +1,38 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/preview/workbench-dark.png">
-    <img src="docs/assets/preview/workbench.png" alt="DSH Dot 工作台：今日、项目、记忆、连接" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset=".github/images/today-dark.png">
+    <img src=".github/images/today-light.png" alt="DSH Dot 桌面实机工作台：今天首屏、焦点事项与日程随记" width="100%">
   </picture>
 </p>
 
-<h1 align="center">DSH Dot · 长在微信里的项目助理</h1>
+<h1 align="center">DSH Dot · 桌面 + 手机全端私人参谋</h1>
 
-<p align="center"><b>在微信或电脑交代一件事，Dot 把它接进对应项目、记住来龙去脉、按你定的时间跟进，再把执行结果带回原对话。</b></p>
+<p align="center"><b>在电脑、微信或 iOS / Android 手机交代一件事，Dot 把它接进对应项目、记住来龙去脉、按节奏跟进，再把执行结果带回原对话。</b></p>
 
 <p align="center">
+  <a href="https://www.npmjs.com/package/@oxmumu3/dsh-project-companion"><img alt="npm" src="https://img.shields.io/npm/v/@oxmumu3/dsh-project-companion?style=flat-square&color=cb3837"></a>
+  <a href="https://github.com/oxmumu3/dsh-project-companion/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/oxmumu3/dsh-project-companion?style=flat-square&color=eab308"></a>
+  <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square"></a>
   <img alt="DeepSeek Harness 0.2.x" src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.x-111?style=flat-square">
-  <img alt="MIT" src="https://img.shields.io/badge/MIT-%E5%BC%80%E6%BA%90-111?style=flat-square">
-  <img alt="macOS" src="https://img.shields.io/badge/macOS-%E6%A1%8C%E9%9D%A2%E7%89%88%E4%B8%8E%E7%BD%91%E9%A1%B5%E7%89%88-111?style=flat-square">
+  <a href="https://dot.finvo.ai/"><img alt="dot.finvo.ai" src="https://img.shields.io/badge/Web-dot.finvo.ai-111?style=flat-square"></a>
 </p>
 
-<p align="center"><sub>界面预览为设计稿，数据为示例。产品站与实机截图见 <a href="https://dot.finvo.ai/">dot.finvo.ai</a>。</sub></p>
+作者：牛村木木山 · MIT · 社区开源项目，非 DeepSeek 官方产品。官网与全端介绍见 [dot.finvo.ai](https://dot.finvo.ai/)，Android 原生开源端见 [`oxmumu3/dot-android-mobile`](https://github.com/oxmumu3/dot-android-mobile)。
 
-作者：牛村木木山 · MIT · 社区开源项目，非 DeepSeek 官方产品。
+---
+
+## 实机界面预览（浅色 / 深色 · 桌面 + 手机联动）
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src=".github/images/today-light.png" alt="DSH Dot 桌面实机 · 今天首屏（浅色）" width="100%"><br><sub>桌面端 · 「今天」焦点首屏（浅色）</sub></td>
+    <td align="center" width="50%"><img src=".github/images/today-dark.png" alt="DSH Dot 桌面实机 · 今天首屏（深色）" width="100%"><br><sub>桌面端 · 「今天」焦点与拟办草稿（深色）</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src=".github/images/connections.png" alt="DSH Dot 桌面实机 · 连接与节律" width="100%"><br><sub>连接与提醒节律（Google / flomo / 滴答 / 微信）</sub></td>
+    <td align="center" width="50%"><img src=".github/images/mobile-memory.png" alt="DSH Dot 手机端 · 4KB 随身记忆盒" width="100%"><br><sub>手机端 · 4KB 随身记忆盒与同源同步</sub></td>
+  </tr>
+</table>
 
 ---
 
@@ -33,16 +48,19 @@
 
 ## 三步上手
 
-1. **装。** 打开 Harness 的「插件 → 添加插件」，在包名或地址里填 `@oxmumu3/dsh-project-companion`，安装后点「立即启用」。
-2. **开。** 左侧出现「DSH Dot」。第一次打开不需要登录任何账号，先看一眼今日页。
-3. **说。** 首页直接说一件正在推进的事，或先连微信，在手机上交办。
+1. 在 DeepSeek Harness 新建会话，点顶部「标准模式」下拉，切到「创造模式」。
+2. 复制下面这句话发给 Agent，弹出授权时点「允许」：
 
-```bash
-# 网页版也可以用命令行
-dsh plugin --profile web add @oxmumu3/dsh-project-companion
+```text
+请通过插件管理器，从 npm 官方源安装并启用 @oxmumu3/dsh-project-companion@latest。完成后请核对版本和启用状态，再带我打开左侧「DSH Dot」。
 ```
 
-桌面版只走插件页面安装；装完若宿主提示，再完整退出并重开。要求官方 Harness `0.2.x`、Node.js 22.13+。0.24 起不再随版本附带离线安装包，桌面版和网页版都走上面这条插件安装路径。
+（也可以在「插件 -> 添加插件」直接填入 `@oxmumu3/dsh-project-companion@latest` 安装并启用。）
+
+开源仓库与图文说明（觉得有帮助欢迎点个 Star）：  
+<https://github.com/oxmumu3/dsh-project-companion>
+
+要求官方 DeepSeek Harness `0.2.x`、Node.js `22.13+`。桌面版和网页版都走上面这条标准安装路径；若宿主提示需要重启生效，完整退出并重开即可。
 
 <p align="center">
   <img src="docs/assets/preview/first-use-mobile.png" alt="第一次打开：先说一件事" width="300">
@@ -131,10 +149,26 @@ npm run verify    # 发布前自检
 
 [《DeepSeek Harness 要走向极客玩具还是大众普惠？》](https://mp.weixin.qq.com/s/RIAYNqo8OsUVx2JpR8MPyA)
 
+## 更新日志、问题反馈与支持
+
+- **更新日志与安装包**：查看 [GitHub Releases](https://github.com/oxmumu3/dsh-project-companion/releases)
+- **问题排查与功能建议**：欢迎附环境版本与最小复现到 [GitHub Issues](https://github.com/oxmumu3/dsh-project-companion/issues) 留言
+- **收藏关注**：如果 Dot 帮到了你，欢迎点右上角 **Star** 收藏并追踪后续更新
+
+## oxmumu3 · DSH 生态开源矩阵
+
+| 项目 | 定位 | 核心能力 |
+| :--- | :--- | :--- |
+| **DSH Dot（桌面 + 手机桥）**（当前项目） | [`oxmumu3/dsh-project-companion`](https://github.com/oxmumu3/dsh-project-companion) | 私人参谋与项目助手：今天首屏、原生会话推进、微信/iOS/Android 全端同步 |
+| **发现好插件** | [`oxmumu3/dsh-plugin-finder`](https://github.com/oxmumu3/dsh-plugin-finder) | 按任务目标拼装 14,000+ 社区插件，缺口自动带避坑经验进创造模式补齐 |
+| **Dot 记忆总线** | [`oxmumu3/dot-memory`](https://github.com/oxmumu3/dot-memory) | 跨 6 端本机 Agent（Claude/Codex/Antigravity/DSH 等）共享 4KB 活体记忆与实体 Wiki |
+| **乐乐家庭助手** | [`oxmumu3/dsh-family-assistant`](https://github.com/oxmumu3/dsh-family-assistant) | 让爸妈在微信里各自拥有专属助手，统一工作台看顾提醒与每日简报 |
+| **AI 分身工作台** | [`oxmumu3/ai-twin-starter`](https://github.com/oxmumu3/ai-twin-starter) | 把本机项目与经验提炼成可控数字分身，支持网页扫码体验与敏感越权拦截 |
+| **顺带私教** | [`oxmumu3/dsh-incidental-learn`](https://github.com/oxmumu3/dsh-incidental-learn) | 平时干活不打断，只在关键决策点顺手沉淀可复盘的经验手账 |
+| **iPhone 系统能力 MCP** | [`oxmumu3/dot-iphone-mcp`](https://github.com/oxmumu3/dot-iphone-mcp) | 零中心服务器让电脑 AI Agent 直连 iPhone 日历/提醒/健康/捷径与灵动岛审批 |
+| **DSH 插件避坑经验库** | [`oxmumu3/dsh-plugin-lessons`](https://github.com/oxmumu3/dsh-plugin-lessons) | 公开可核对的 DeepSeek Harness 插件踩坑记录与最佳实践速查库 |
+| **DSH 生态精选与客观雷达** | [`oxmumu3/dsh-ecosystem-feed`](https://github.com/oxmumu3/dsh-ecosystem-feed) | 每日自动刷新的 DeepSeek Harness 生态快照与社区精选公共信源 |
+
 ## 许可
 
 MIT。内置微信组件保留上游 MIT 许可与版权声明，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [bridge-maintenance](bridge-maintenance/)。
-
----
-
-<p align="center"><sub>如果 Dot 帮你少翻了一次聊天记录，欢迎点个 Star；用得不对劲，开 Issue 告诉我。</sub></p>

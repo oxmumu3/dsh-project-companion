@@ -1995,6 +1995,36 @@
   border-bottom: 1px solid var(--dot-line);
 }
 
+.muse-colophon {
+  margin-top: 28px;
+  padding: 14px 0 8px;
+  border-top: 1px solid var(--dot-line);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  font-size: 12px;
+  color: var(--dot-muted);
+}
+
+.muse-colophon-links {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pc_dot_muse .muse-colophon-link {
+  color: var(--dot-muted);
+  text-decoration: none;
+}
+
+.pc_dot_muse .muse-colophon-link:hover {
+  color: var(--dot-ink);
+  text-decoration: underline;
+}
+
 /* Responsive container breakpoints for 680px split & 390px narrow */
 @container muse (max-width: 740px) {
   .muse-topbar-inner {

@@ -7,6 +7,18 @@ import {MEMORY_BUCKETS, TRAIT_PRESETS} from './muse-model.js';
 export function createMuseViews(React) {
   const h = React.createElement;
 
+  function MuseColophonFooter({tab}) {
+    const stageClass = tab === 'today' ? 'muse-stage' : 'muse-stage-narrow';
+    return h('footer', {className: `${stageClass} muse-colophon`, 'data-muse-colophon': true},
+      h('span', {className: 'muse-colophon-meta'}, 'DSH Dot v0.44.2 · MIT 开源'),
+      h('nav', {className: 'muse-colophon-links', 'aria-label': '项目公开链接'},
+        h('a', {className: 'muse-colophon-link', href: 'https://github.com/oxmumu3/dsh-project-companion', target: '_blank', rel: 'noopener noreferrer'}, 'GitHub 开源页'),
+        h('span', {'aria-hidden': true}, '·'),
+        h('a', {className: 'muse-colophon-link', href: 'https://github.com/oxmumu3/dsh-project-companion/releases', target: '_blank', rel: 'noopener noreferrer'}, '更新日志'),
+        h('span', {'aria-hidden': true}, '·'),
+        h('a', {className: 'muse-colophon-link', href: 'https://github.com/oxmumu3/dsh-project-companion/issues', target: '_blank', rel: 'noopener noreferrer'}, '问题反馈')));
+  }
+
   function MuseTopbar({tab, onTab, model, onOpenSettings, onOpenBrief, onOpenMobilePair}) {
     const tabs = [
       {id: 'today', label: '今天'},
@@ -1812,7 +1824,8 @@ export function createMuseViews(React) {
                 onOpenMobilePair,
                 onOpenWorkspacePicker,
                 renderConnectionsHost,
-              })),
+              }),
+        h(MuseColophonFooter, {tab})),
       h(MuseCapsule, {
         draft: capsuleDraft,
         onDraft: onCapsuleDraft,

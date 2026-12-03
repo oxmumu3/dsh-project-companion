@@ -898,3 +898,49 @@ test('MuseConnectionsView renders multi-account Google Workspace MCP card with d
   disconnectBtn.props.onClick();
   assert.deepEqual(disconnectCalls, ['gws_2']);
 });
+
+test('MuseWorkbench renders quiet colophon footer with GitHub, Releases, and Issues links', async t => {
+  const {createMuseViews} = await loadMuseViews(t);
+  const React = {
+    createElement: (type, props, ...children) => ({
+      type,
+      props: props ?? {},
+      children: children.flat(Infinity).filter(c => c !== null && c !== undefined && c !== false && c !== true),
+    }),
+    useState: initial => [typeof initial === 'function' ? initial() : initial, () => {}],
+    useRef: initial => ({current: initial}),
+    useEffect: () => {},
+    useMemo: fn => fn(),
+  };
+  const expand = node => {
+    if (node === null || node === undefined || typeof node === 'boolean') return null;
+    if (typeof node === 'string' || typeof node === 'number') return node;
+    if (Array.isArray(node)) return node.map(expand).flat(Infinity).filter(x => x !== null);
+    if (typeof node.type === 'function') return expand(node.type(node.props));
+    return {...node, children: (node.children ?? []).map(expand).flat(Infinity).filter(x => x !== null)};
+  };
+  const findAll = (tree, pred, acc = []) => {
+    if (!tree || typeof tree !== 'object') return acc;
+    if (Array.isArray(tree)) { for (const x of tree) findAll(x, pred, acc); return acc; }
+    if (pred(tree)) acc.push(tree);
+    for (const c of tree.children ?? []) findAll(c, pred, acc);
+    return acc;
+  };
+  const model = buildMuseViewModel({
+    activity: {access: {count: 0, workspaces: []}, promises: [], sessions: [], events: []},
+    muse: {superagent: {mode: 'standalone', milestones: []}, profile: {traits: [], notes: []}},
+  });
+  const {MuseWorkbench} = createMuseViews(React);
+  const tree = expand(React.createElement(MuseWorkbench, {model, tab: 'today'}));
+  const footers = findAll(tree, n => n.type === 'footer' && n.props?.['data-muse-colophon']);
+  assert.equal(footers.length, 1);
+  const links = findAll(footers[0], n => n.type === 'a');
+  assert.deepEqual(
+    links.map(a => [a.props.href, a.props.target, a.props.rel]),
+    [
+      ['https://github.com/oxmumu3/dsh-project-companion', '_blank', 'noopener noreferrer'],
+      ['https://github.com/oxmumu3/dsh-project-companion/releases', '_blank', 'noopener noreferrer'],
+      ['https://github.com/oxmumu3/dsh-project-companion/issues', '_blank', 'noopener noreferrer'],
+    ],
+  );
+});
