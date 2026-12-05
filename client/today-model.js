@@ -110,7 +110,13 @@ export function buildToday(activity, {now = new Date(), sample = false, loading 
   const sourceProblems = sourceRows
     .filter(row => row && row.state && row.state !== 'ok')
     .slice(0, 3)
-    .map(row => ({id: String(row.id), state: row.state, name: zh.sources[row.id] ?? String(row.id)}));
+    .map(row => ({
+      id: String(row.id),
+      state: row.state,
+      name: zh.sources[row.id] ?? String(row.id),
+      ...(typeof row.code === 'string' && row.code ? {code: row.code} : {}),
+      ...(typeof row.lastReadAt === 'string' && row.lastReadAt ? {lastReadAt: row.lastReadAt} : {}),
+    }));
   // No sessions and a source still reading is also a waiting page: the
   // promise list may still add the only thing that matters today.
   const waiting = sourcesPhase === 'reading' && counts.total === 0 && promises.length === 0;

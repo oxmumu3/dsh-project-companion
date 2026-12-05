@@ -66,6 +66,7 @@ export function createMuseController({
   changeDossier = null,
   undoDossier = null,
   changeConnector = null,
+  refreshSources = null,
   onChange = null,
   isClosed = () => false,
 } = {}) {
@@ -171,6 +172,28 @@ export function createMuseController({
       } else if (action === 'connector_toggle') {
         result = await changeConnector?.({id: input.id, enabled: input.enabled, contextMode: input.contextMode}) ??
           {ok: false, code: 'UNAVAILABLE', error: '连接设置暂不可用。'};
+      } else if (action === 'sources_refresh') {
+        if (typeof refreshSources !== 'function') {
+          result = {ok: false, code: 'UNAVAILABLE', error: '外部来源刷新服务暂不可用。'};
+        } else {
+          try {
+            const snap = await refreshSources();
+            const list = Array.isArray(snap?.sources) ? snap.sources : [];
+            const hasAuthIssue = list.some(row => row?.state === 'needs_authorization');
+            const hasUnavailable = list.some(row => row?.state === 'unavailable');
+            result = {
+              ok: true,
+              sources: list,
+              text: hasAuthIssue
+                ? '已完成检查：检测到授权已失效，请点击「重新授权」重新登录。'
+                : hasUnavailable
+                  ? '已重试读取，部分来源仍暂时不可用，请检查网络或代理后再试。'
+                  : '已重新读取最新数据，连接状态已恢复正常。',
+            };
+          } catch {
+            result = {ok: false, code: 'REFRESH_FAILED', error: '重新读取暂未成功，请检查网络或代理后再试。'};
+          }
+        }
       } else if (action === 'rhythm_configure' || action === 'routine_toggle') {
         if (typeof dailyDigest?.configureRhythm !== 'function') {
           result = { ok: false, code: 'UNAVAILABLE', error: '当前早报节律服务暂不可用。' };

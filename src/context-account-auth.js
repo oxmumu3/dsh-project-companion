@@ -39,7 +39,7 @@ export function createContextAccountAuth({ source, readConfig, saveCredentials, 
   if (typeof serverFactory !== 'function' || !Number.isSafeInteger(flowTtlMs) || flowTtlMs < 1 || flowTtlMs > FLOW_TTL || !Number.isSafeInteger(expiredGraceMs) || expiredGraceMs < 1 || expiredGraceMs > FLOW_TTL) throw new Error('连接时限无效。');
   const provider = PROVIDERS[source], field = source + 'OAuthCredentials', legacyField = source + 'Token';
   const error = (message = `${provider.label} 连接失败，请返回设置重新连接。`) => new Error(message);
-  let closed = false, pending = null, retired = null, starting = null, refreshing = null;
+  let closed = false, pending = null, retired = null, starting = null, refreshing = null, lastAttempt = null;
   const controllers = new Set(), flights = new Set(), closingServers = new Set();
   const now = () => Number(clock());
   const open = () => { if (closed) throw error(`${provider.label} 连接已关闭。`); };
@@ -135,6 +135,7 @@ export function createContextAccountAuth({ source, readConfig, saveCredentials, 
   function expireFlow(flow) {
     if (flow.expired || flow.stopped) return;
     flow.expired = true; flow.used = true; flow.abort.abort(); clearTimeout(flow.timer);
+    lastAttempt = { status: 'failed', at: new Date(now()).toISOString() };
     if (pending === flow) pending = null;
     if (retired && retired !== flow) void stopServer(retired);
     retired = flow;
@@ -182,7 +183,7 @@ export function createContextAccountAuth({ source, readConfig, saveCredentials, 
     // Only a verified, unambiguous denial may end the flow and unlock a fresh login.
     if (errors.length) {
       if (errors.length !== 1 || code.length || !text(errors[0], 256)) { respond(response, 400); return; }
-      flow.used = true; respond(response, 400); void stopServer(flow); return;
+      flow.used = true; lastAttempt = { status: 'failed', at: new Date(now()).toISOString() }; respond(response, 400); void stopServer(flow); return;
     }
     if (code.length !== 1 || !text(code[0])) { respond(response, 400); return; }
     flow.used = true;
@@ -192,8 +193,12 @@ export function createContextAccountAuth({ source, readConfig, saveCredentials, 
       const result = await exchange({ client_id: flow.clientId, code: code[0], code_verifier: flow.verifier, redirect_uri: flow.redirectUri, grant_type: 'authorization_code' }, flow.abort.signal);
       if (pending !== flow || now() >= flow.expiresAt) throw error();
       await persist({ connectionId: randomBytes(32).toString('base64url'), clientId: flow.clientId, ...result }, flow.expectedConfig, flow.abort.signal, flow.authorizeMutation);
+      lastAttempt = { status: 'succeeded', at: new Date(now()).toISOString() };
       respond(response, 200, true);
-    } catch { respond(response, 400); }
+    } catch {
+      lastAttempt = { status: 'failed', at: new Date(now()).toISOString() };
+      respond(response, 400);
+    }
     finally { void stopServer(flow); }
   }
   async function startInner(options = {}) {
@@ -212,6 +217,7 @@ export function createContextAccountAuth({ source, readConfig, saveCredentials, 
     if (pending && now() >= pending.expiresAt) expireFlow(pending);
     if (pending) await dropFlow(pending);
     open();
+    lastAttempt = null;
     const flow = { state: randomBytes(32).toString('base64url'), verifier: randomBytes(48).toString('base64url'), configKey, expectedConfig, authorizeMutation: options.authorizeMutation, expiresAt: now() + flowTtlMs, used: false, abort: new AbortController() };
     const server = serverFactory({ maxHeaderSize: 16384 }, (request, response) => { track(callback(flow, request, response).catch(() => { if (!response.headersSent) respond(response, 400); else response.end(); })); });
     flow.server = server;
@@ -264,7 +270,13 @@ export function createContextAccountAuth({ source, readConfig, saveCredentials, 
       try { current = credentials(read()); } catch {}
       // Consuming the code is not completion: keep polling through exchange and save.
       const active = !closed && pending && pending.server.listening && now() < pending.expiresAt;
-      return { clientConfigured: true, refreshConfigured: Boolean(current && (current.expiresAt - 30000 > now() || (provider.refresh && current.refreshToken))), authInProgress: Boolean(active), ...(active ? { expiresAt: new Date(pending.expiresAt).toISOString() } : {}) };
+      return {
+        clientConfigured: true,
+        refreshConfigured: Boolean(current && (current.expiresAt - 30000 > now() || (provider.refresh && current.refreshToken))),
+        authInProgress: Boolean(active),
+        ...(active ? { expiresAt: new Date(pending.expiresAt).toISOString() } : {}),
+        ...(lastAttempt ? { lastAttempt: { ...lastAttempt } } : {}),
+      };
     },
     start(options) {
       if (!starting) {

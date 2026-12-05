@@ -751,10 +751,23 @@ export function createMuseViews(React) {
           h('span', null, '今天已设为「先别敲我」，主动提醒保持安静。'),
           h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onOpenTab?.('connections')}, '调整节律'))
         : null,
-      model.sourceProblems.length > 0
-        ? h('div', {className: 'muse-notice-line', role: 'status'},
-          h('span', null, `部分连接需要重新确认：${model.sourceProblems.map(row => row.name).join('、')}。`),
-          h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onOpenTab?.('connections')}, '去处理授权'))
+      model.authProblems?.length > 0
+        ? h('div', {className: 'muse-notice-line', role: 'status', 'data-muse-source-auth-banner': true},
+          h('span', null, `部分连接授权已失效，需要重新授权：${model.authProblems.map(row => row.name).join('、')}。`),
+          h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onOpenTab?.('connections')}, '去重新授权'))
+        : null,
+      model.unavailableProblems?.length > 0
+        ? h('div', {className: 'muse-notice-line info', role: 'status', 'data-muse-source-unavailable-banner': true},
+          h('span', null, `上次读取${model.unavailableProblems.map(row => row.name).join('、')}暂时失败（已保留上次读到的记录，授权仍有效）。`),
+          h('div', {className: 'muse-hairline-actions'},
+            h('button', {
+              type: 'button',
+              className: 'muse-btn-link',
+              'data-muse-sources-refresh': true,
+              disabled: busy,
+              onClick: () => onMuseAct?.({action: 'sources_refresh'}),
+            }, '立即重试'),
+            h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onOpenTab?.('connections')}, '去连接页查看')))
         : null,
       h('div', {className: 'muse-grid'},
         h('div', {className: 'muse-col-main'},
@@ -1429,13 +1442,34 @@ export function createMuseViews(React) {
     const renderRow = row => {
       const rowAuth = connectorAuth?.id === row.id ? connectorAuth : null;
       const authLabel = rowAuth?.phase === 'starting' ? '打开中…' : rowAuth?.phase === 'waiting' ? '等待授权…' : '连接';
+      const reauthLabel = rowAuth?.phase === 'starting' ? '打开中…' : rowAuth?.phase === 'waiting' ? '等待授权…' : '重新授权';
+      const isNeedsReauth = row.needsReauth === true || row.readState === 'needs_authorization';
+      const isTempUnavailable = !isNeedsReauth && (row.temporarilyUnavailable === true || row.readState === 'unavailable');
+      const supportsOAuth = row.group === 'external_apps' && row.id !== 'wechat' && typeof onStartConnectorAuth === 'function';
+      const showInlineProblem = !rowAuth && (isNeedsReauth || isTempUnavailable);
+
       return h('div', {key: row.id, className: 'muse-source-row', 'data-muse-connector': row.id},
         h('div', {className: 'muse-hairline-main'},
-          h('div', {className: 'muse-hairline-title'}, row.title),
+          h('div', {className: 'muse-conn-title-row'},
+            h('span', {className: 'muse-hairline-title'}, row.title),
+            isNeedsReauth
+              ? h('span', {className: 'muse-conn-badge is-warn', 'data-muse-connector-badge': row.id}, '待重新授权')
+              : isTempUnavailable
+                ? h('span', {className: 'muse-conn-badge is-soft', 'data-muse-connector-badge': row.id}, '上次读取失败')
+                : null),
           row.id === 'workspace_grants' && model.mountedWorkspaces.length > 0
             ? h('p', {className: 'muse-hairline-sub'}, `已授权 ${model.mountedWorkspaces.join(' · ')}`)
             : row.subtitle ? h('p', {className: 'muse-hairline-sub'}, row.subtitle) : null,
           row.boundaryNote ? h('p', {className: 'muse-hairline-sub'}, row.boundaryNote) : null,
+          showInlineProblem
+            ? h('p', {
+              className: `muse-notice-line muse-conn-inline-note${isTempUnavailable ? ' info' : ''}`,
+              role: 'status',
+              'data-muse-connector-problem': row.id,
+            }, isNeedsReauth
+              ? '当前授权已失效或被撤销，暂时无法读取。点右侧「重新授权」重新登录即可恢复。'
+              : '授权仍有效，上次读取因网络或接口波动未成功。可点右侧「重试读取」立即刷新，若持续失败可点「重新授权」。')
+            : null,
           renderAuthFeedback(row),
           row.id === 'workspace_grants' ? h('div', {className: 'muse-hairline-actions muse-context-modes'},
             ...modeOptions.map(option => h('button', {
@@ -1447,26 +1481,68 @@ export function createMuseViews(React) {
               disabled: busy || row.canToggle !== true || model.contextMode === option.id,
               onClick: () => onMuseAct?.({action: 'connector_toggle', id: row.id, contextMode: option.id}),
             }, option.label))) : null),
-        row.group === 'external_apps' && row.connected !== true && typeof onStartConnectorAuth === 'function'
-          ? h('button', {
-            type: 'button',
-            className: 'muse-btn-outline muse-compact-button',
-            'data-muse-connector-auth': row.id,
-            'aria-label': `连接 ${row.title}`,
-            disabled: busy || rowAuth?.phase === 'starting',
-            onClick: () => onStartConnectorAuth(row.id),
-          }, authLabel)
-          : row.canToggle === true && row.group !== 'iphone_system' && row.id !== 'workspace_grants'
+        isNeedsReauth && supportsOAuth
+          ? h('div', {className: 'muse-hairline-actions'},
+            h('button', {
+              type: 'button',
+              className: 'muse-btn-primary muse-compact-button',
+              'data-muse-connector-reauth': row.id,
+              'aria-label': `重新授权 ${row.title}`,
+              disabled: busy || rowAuth?.phase === 'starting',
+              onClick: () => onStartConnectorAuth(row.id, {force: true}),
+            }, reauthLabel),
+            row.canToggle === true
+              ? h('button', {
+                type: 'button',
+                className: 'muse-btn-outline muse-compact-button',
+                'data-muse-connector-toggle': row.id,
+                'aria-label': `暂停 ${row.title}`,
+                'aria-pressed': false,
+                disabled: busy,
+                onClick: () => onMuseAct?.({action: 'connector_toggle', id: row.id, enabled: false}),
+              }, '暂停')
+              : null)
+          : row.group === 'external_apps' && row.connected !== true && supportsOAuth
             ? h('button', {
               type: 'button',
               className: 'muse-btn-outline muse-compact-button',
-              'data-muse-connector-toggle': row.id,
-              'aria-label': `${row.enabled ? '暂停' : '开启'} ${row.title}`,
-              'aria-pressed': row.enabled === true,
-              disabled: busy,
-              onClick: () => onMuseAct?.({action: 'connector_toggle', id: row.id, enabled: !row.enabled}),
-            }, row.enabled ? '已开启' : '已暂停')
-            : h('span', {className: 'muse-section-note'}, row.statusText || (row.enabled ? '已开启' : row.known ? '已暂停' : '在手机查看')));
+              'data-muse-connector-auth': row.id,
+              'aria-label': `连接 ${row.title}`,
+              disabled: busy || rowAuth?.phase === 'starting',
+              onClick: () => onStartConnectorAuth(row.id),
+            }, authLabel)
+            : row.canToggle === true && row.group !== 'iphone_system' && row.id !== 'workspace_grants'
+              ? h('div', {className: 'muse-hairline-actions'},
+                isTempUnavailable
+                  ? h('button', {
+                    type: 'button',
+                    className: 'muse-btn-outline muse-compact-button',
+                    'data-muse-connector-refresh': row.id,
+                    'aria-label': `重试读取 ${row.title}`,
+                    disabled: busy,
+                    onClick: () => onMuseAct?.({action: 'sources_refresh'}),
+                  }, '重试读取')
+                  : null,
+                supportsOAuth
+                  ? h('button', {
+                    type: 'button',
+                    className: 'muse-btn-link',
+                    'data-muse-connector-reauth': row.id,
+                    'aria-label': `重新授权 ${row.title}`,
+                    disabled: busy || rowAuth?.phase === 'starting',
+                    onClick: () => onStartConnectorAuth(row.id, {force: true}),
+                  }, reauthLabel)
+                  : null,
+                h('button', {
+                  type: 'button',
+                  className: 'muse-btn-outline muse-compact-button',
+                  'data-muse-connector-toggle': row.id,
+                  'aria-label': `${row.enabled ? '暂停' : '开启'} ${row.title}`,
+                  'aria-pressed': row.enabled === true,
+                  disabled: busy,
+                  onClick: () => onMuseAct?.({action: 'connector_toggle', id: row.id, enabled: !row.enabled}),
+                }, row.enabled ? '已开启' : '已暂停'))
+              : h('span', {className: 'muse-section-note'}, row.statusText || (row.enabled ? '已开启' : row.known ? '已暂停' : '在手机查看')));
     };
 
     return h('div', {className: 'muse-stage-narrow'},

@@ -151,3 +151,51 @@ test('whenText uses the host timezone and never guesses an invalid timestamp', (
   assert.match(text, /^明天 /);
   assert.equal(whenText('not-a-date', NOW, 'Asia/Shanghai'), '');
 });
+
+test('refreshIfStale retries transient unavailable sources after 2 minutes unless rate-limited', async () => {
+  let current = NOW.getTime();
+  let mode = 'unavailable';
+  let reads = 0;
+  const sources = await seededSources();
+  const reader = createDotSourceReader({
+    sources,
+    clock: () => new Date(current),
+    intervalMs: 900000,
+    read: async (source) => {
+      reads += 1;
+      if (source === 'dida' && mode === 'unavailable') {
+        throw Object.assign(new Error('network blip'), {code: 'CONTEXT_HTTP_ERROR', status: 502});
+      }
+      if (source === 'dida' && mode === 'rate_limited') {
+        throw Object.assign(new Error('too many'), {code: 'CONTEXT_HTTP_ERROR', status: 429, rateLimited: true});
+      }
+      return {items: [], truncated: false};
+    },
+  });
+
+  await reader.refreshNow();
+  assert.equal(reader.snapshot().sources.find(r => r.id === 'dida')?.state, 'unavailable');
+  const afterFirst = reads;
+
+  current += 60_000;
+  await reader.refreshIfStale();
+  assert.equal(reads, afterFirst, 'must wait at least 2 minutes before retrying unavailable');
+
+  current += 61_000;
+  mode = 'ok';
+  await reader.refreshIfStale();
+  assert.ok(reads > afterFirst, 'transient unavailable auto-recovers after 2 minutes');
+  assert.equal(reader.snapshot().sources.find(r => r.id === 'dida')?.state, 'ok');
+
+  const afterRecovery = reads;
+  current += 180_000;
+  await reader.refreshIfStale();
+  assert.equal(reads, afterRecovery, 'healthy sources keep full 15-minute interval');
+
+  mode = 'rate_limited';
+  await reader.refreshNow();
+  const after429 = reads;
+  current += 180_000;
+  await reader.refreshIfStale();
+  assert.equal(reads, after429, '429 rate-limited sources keep full 15-minute backoff');
+});

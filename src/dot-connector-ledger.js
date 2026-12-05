@@ -13,7 +13,7 @@ const SOURCE_SHORT_LABEL = {
   gmail: 'Gmail', calendar: '日历', drive: 'Drive', docs: 'Docs', sheets: 'Sheets', slides: 'Slides', flomo: 'flomo', dida: '滴答清单',
 };
 
-export function createDotConnectorLedger({dotSources, context, workspaceAccess, readMobile, readWechat, readGoogleMcp, canEnable, onChange}) {
+export function createDotConnectorLedger({dotSources, context, workspaceAccess, readMobile, readWechat, readGoogleMcp, readLiveSources = null, canEnable, onChange}) {
   const credential = source => {
     try { return context.credentialFingerprint(source); }
     catch { return {configured: false, key: null}; }
@@ -23,12 +23,14 @@ export function createDotConnectorLedger({dotSources, context, workspaceAccess, 
     return current.configured && row?.credentialKey === current.key ? current.key : null;
   };
   async function snapshot() {
-    const [sources, mobile, wechat, workspace, googleMcp] = await Promise.all([
+    const [sources, mobile, wechat, workspace, googleMcp, liveRows] = await Promise.all([
       dotSources.snapshot(), readMobile(), readWechat(),
       workspaceAccess.capture().catch(() => null),
       Promise.resolve(readGoogleMcp?.()).catch(() => null),
+      Promise.resolve(readLiveSources?.()).catch(() => null),
     ]);
     const rows = new Map(sources.sources.map(row => [row.source, row]));
+    const liveMap = new Map((Array.isArray(liveRows) ? liveRows : []).filter(row => row?.id).map(row => [row.id, row]));
     const contextMode = workspace?.contextMode ?? 'full_local';
     const mountedWorkspaces = (workspace?.grants ?? []).map(grant => grant.label || basename(grant.root));
     const macConnected = mobile?.bridgeActive === true && mobile?.paired === true;
@@ -57,22 +59,57 @@ export function createDotConnectorLedger({dotSources, context, workspaceAccess, 
             statusText: active ? '已开启' : '已暂停',
           };
         }
-        const connected = ids
-          ? ids.some(id => Boolean(grantKey(id, rows.get(id))))
-          : wechat === true;
-        const enabled = ids
-          ? ids.some(id => {
-            const current = credential(id);
-            return dotSourceState(rows.get(id), {configured: current.configured, credentialKey: current.key}) === 'connected';
-          })
-          : connected && sources.wechatNotificationsEnabled !== false;
-        const configured = ids?.some(id => credential(id).configured);
-        const reconnectNames = ids ? ids.filter(id => rows.get(id)?.enabled === true && rows.get(id)?.lastReadState === 'needs_authorization')
-          .map(id => SOURCE_SHORT_LABEL[id] || id) : [];
-        const subtitle = enabled && reconnectNames.length ? `${item.subtitle} · ${reconnectNames.join('、')}待重连` : item.subtitle;
-        return {...item, subtitle, group: 'external_apps', connected, enabled,
-          canToggle: connected || Boolean(ids?.some(id => rows.get(id)?.enabled === true)),
-          statusText: enabled ? '已开启' : connected ? '已暂停' : configured ? '请在桌面连接' : '待连接'};
+        if (!ids) {
+          const connected = wechat === true;
+          const enabled = connected && sources.wechatNotificationsEnabled !== false;
+          return {
+            ...item, group: 'external_apps', connected, enabled,
+            canToggle: connected,
+            statusText: enabled ? '已开启' : connected ? '已暂停' : '待连接',
+          };
+        }
+        const effectiveReadState = id => {
+          const live = liveMap.get(id)?.state;
+          if (['ok', 'needs_authorization', 'unavailable'].includes(live)) return live;
+          return rows.get(id)?.lastReadState ?? null;
+        };
+        const hasLiveGrant = id => Boolean(grantKey(id, rows.get(id))) && effectiveReadState(id) !== 'needs_authorization';
+        const authLostIds = ids.filter(id => {
+          const row = rows.get(id);
+          if (row?.enabled !== true) return false;
+          const cur = credential(id);
+          return dotSourceState(row, {configured: cur.configured, credentialKey: cur.key}) === 'needs_authorization'
+            || effectiveReadState(id) === 'needs_authorization';
+        });
+        const unavailableIds = ids.filter(id =>
+          rows.get(id)?.enabled === true && !authLostIds.includes(id) && effectiveReadState(id) === 'unavailable');
+        const connected = ids.some(hasLiveGrant);
+        const enabled = ids.some(id => {
+          const current = credential(id);
+          return dotSourceState(rows.get(id), {configured: current.configured, credentialKey: current.key}) === 'connected'
+            && effectiveReadState(id) !== 'needs_authorization';
+        });
+        const configured = ids.some(id => credential(id).configured);
+        const needsReauth = authLostIds.length > 0;
+        const temporarilyUnavailable = !needsReauth && unavailableIds.length > 0;
+        const readState = needsReauth ? 'needs_authorization' : unavailableIds.length ? 'unavailable' : (enabled ? 'ok' : null);
+        const readErrorCode = ids.map(id => liveMap.get(id)?.code).find(code => typeof code === 'string' && code) ?? null;
+        const lastReadAt = ids.map(id => liveMap.get(id)?.lastReadAt ?? rows.get(id)?.lastReadAt).find(t => typeof t === 'string' && t) ?? null;
+        const canRetryRead = Boolean(ids.some(id => ['dida', 'calendar'].includes(id)) && enabled && !needsReauth);
+        const reconnectNames = authLostIds.map(id => SOURCE_SHORT_LABEL[id] || id);
+        const subtitle = enabled && reconnectNames.length
+          ? `${item.subtitle} · ${reconnectNames.join('、')}待重连`
+          : !enabled && needsReauth
+            ? `${item.subtitle} · 授权已失效，需要重新授权`
+            : enabled && unavailableIds.length
+              ? `${item.subtitle} · 上次读取暂不可用（授权仍有效）`
+              : item.subtitle;
+        return {
+          ...item, subtitle, group: 'external_apps', connected, enabled,
+          needsReauth, temporarilyUnavailable, readState, readErrorCode, lastReadAt, canRetryRead,
+          canToggle: connected || Boolean(ids.some(id => rows.get(id)?.enabled === true)),
+          statusText: enabled ? '已开启' : needsReauth ? '待重新授权' : connected ? '已暂停' : configured ? '请在桌面连接' : '待连接',
+        };
       }),
     ];
     return {connectors, enabledCount: connectors.filter(item => item.enabled).length,
@@ -90,8 +127,12 @@ export function createDotConnectorLedger({dotSources, context, workspaceAccess, 
       if (enabled && !await canEnable()) return fail('Dot 已暂停，请恢复后再启用。');
       if (item.sources) {
         const state = await dotSources.snapshot();
-        if (enabled && !state.sources.some(row => item.sources.includes(row.source) && grantKey(row.source, row))) {
+        const matchingRows = state.sources.filter(row => item.sources.includes(row.source) && Boolean(grantKey(row.source, row)));
+        if (enabled && matchingRows.length === 0) {
           return fail('请先在桌面连接当前账号。');
+        }
+        if (enabled && matchingRows.every(row => row.lastReadState === 'needs_authorization')) {
+          return fail('授权已失效，请先点击「重新授权」完成登录。');
         }
         if (!enabled) context.suspend();
         await dotSources.setConnectorSwitches(item.sources, enabled, grantKey);

@@ -1189,12 +1189,47 @@
   align-items: center;
   justify-content: space-between;
   gap: 16px;
+  flex-wrap: wrap;
   padding: 14px 2px;
   border-bottom: 1px solid var(--dot-line);
 }
 
 .muse-source-row:last-child {
   border-bottom: 0;
+}
+
+.muse-conn-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.muse-conn-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  border-radius: 999px;
+  border: 1px solid var(--dot-line-strong);
+}
+
+.muse-conn-badge.is-warn {
+  color: var(--dot-warn);
+  background: var(--dot-warn-bg);
+  border-color: color-mix(in srgb, var(--dot-warn) 35%, transparent);
+}
+
+.muse-conn-badge.is-soft {
+  color: var(--dot-blue);
+  background: var(--dot-tint);
+}
+
+.muse-conn-inline-note {
+  margin: 8px 0 2px;
+  padding: 8px 12px;
+  font-size: 12.5px;
 }
 
 .muse-gws-card {

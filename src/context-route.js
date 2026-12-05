@@ -43,9 +43,17 @@ export function createContextRoute({context,googleAuth,googleCalendarAuth,google
     await check(expected);
     return owner;
   }
+  function safeAccountAuthAttempt(value){
+    if(!value||typeof value!=='object')return null;
+    if(value.status!=='succeeded'&&value.status!=='failed')return null;
+    return{status:value.status,...(typeof value.at==='string'&&value.at.length<=40?{at:value.at}:{})};
+  }
   function authStatus(controller=googleAuth){
     const status=controller?.status?.()??{};
-    return{clientConfigured:status.clientConfigured===true,refreshConfigured:status.refreshConfigured===true,authInProgress:status.authInProgress===true,...(controller===googleSuiteAuth&&safeGoogleAuthAttempt(status.lastAttempt)?{lastAttempt:safeGoogleAuthAttempt(status.lastAttempt)}:{}),...(typeof status.expiresAt==='string'&&status.expiresAt.length<=40?{expiresAt:status.expiresAt}:{})};
+    const attempt=controller===googleSuiteAuth
+      ?safeGoogleAuthAttempt(status.lastAttempt)
+      :(controller===flomoAuth||controller===didaAuth)?safeAccountAuthAttempt(status.lastAttempt):null;
+    return{clientConfigured:status.clientConfigured===true,refreshConfigured:status.refreshConfigured===true,authInProgress:status.authInProgress===true,...(attempt?{lastAttempt:attempt}:{}),...(typeof status.expiresAt==='string'&&status.expiresAt.length<=40?{expiresAt:status.expiresAt}:{})};
   }
   async function snapshot(){
     const current=await connection();

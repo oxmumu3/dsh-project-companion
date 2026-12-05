@@ -411,7 +411,12 @@ export function createDotSourceReader({
     },
     async refreshNow() { return refresh(); },
     refreshIfStale() {
-      if (clock().getTime() - lastAttempt < intervalMs) return Promise.resolve(cache);
+      const hasTransientUnavailable = cache.phase === 'ready'
+        && Array.isArray(cache.sources)
+        && cache.sources.some(row => row?.state === 'unavailable')
+        && !Object.values(metrics).some(stat => stat?.rateLimited === true);
+      const effectiveInterval = hasTransientUnavailable ? Math.min(intervalMs, 2 * 60 * 1000) : intervalMs;
+      if (clock().getTime() - lastAttempt < effectiveInterval) return Promise.resolve(cache);
       return refresh();
     },
     metrics() { return structuredClone(metrics); },

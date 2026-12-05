@@ -112,13 +112,23 @@ function externalApp(id, title, subtitle, boundaryNote, sources) {
   const connected = sources.some(hasGrant);
   const enabled = sources.some(source => source.enabled && hasGrant(source));
   const needsReconnect = sources.some(source => source.enabled && !hasGrant(source));
+  const needsReauth = !enabled && needsReconnect;
+  const temporarilyUnavailable = enabled && !needsReconnect && sources.some(source => source.enabled && hasGrant(source) && source.lastReadState === 'unavailable');
+  const readState = needsReconnect ? 'needs_authorization' : temporarilyUnavailable ? 'unavailable' : (enabled ? 'ok' : null);
   const reconnectNames = id === 'google_suite' && enabled
     ? sources.filter(source => source.enabled && source.lastReadState === 'needs_authorization')
       .map(source => GOOGLE_SUB_LABELS[source.source] || source.source)
     : [];
-  const effectiveSubtitle = reconnectNames.length ? `${subtitle} · ${reconnectNames.join('、')}待重连` : subtitle;
+  const effectiveSubtitle = reconnectNames.length
+    ? `${subtitle} · ${reconnectNames.join('、')}待重连`
+    : needsReauth
+      ? `${subtitle} · 授权已失效，请在电脑端重新授权`
+      : temporarilyUnavailable
+        ? `${subtitle} · 上次读取暂不可用（授权仍有效）`
+        : subtitle;
   return {
     id, group: 'external_apps', title, subtitle: effectiveSubtitle, boundaryNote, connected, enabled,
+    needsReauth, temporarilyUnavailable, readState,
     statusText: enabled ? '已授权' : needsReconnect ? '待重新授权' : connected ? '已暂停' : '待授权',
     canToggle: connected || needsReconnect,
   };

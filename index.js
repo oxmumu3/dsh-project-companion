@@ -1018,6 +1018,7 @@ export async function installCompanion(ctx,options={}){
   const connectorLedger=createDotConnectorLedger({
     dotSources,context,workspaceAccess,readMobile:()=>mobileCompanion?.summary().catch(()=>null),
     readGoogleMcp:()=>googleMcpAccounts.status(),
+    readLiveSources:()=>dotSourceReader?.snapshot?.()?.sources??[],
     readWechat:async()=>Boolean(await resolveDigestOwner().catch(()=>null))||(!syntheticCompanionHost&&hasLocalWechatChannel()),
     canEnable:canRunMuse,onChange:notifyMobileSoon,
   });
@@ -1076,6 +1077,7 @@ export async function installCompanion(ctx,options={}){
   const museController=createMuseController({
     personalProfile,dailyDigest,superAgent:superAgentBridge,museIntelligence,mobileCompanion,proactive,
     readConnections:connectorLedger.snapshot,changeConnector:connectorLedger.toggle,
+    refreshSources:async()=>{await dotSourceReader.refreshNow();return dotSourceReader.snapshot();},
     readSessionRows:museSessionHost.snapshot,changeDossier:museSessionHost.desktopAct,undoDossier:museSessionHost.desktopUndo,
     archiveProjectMemory:async({projectRoot,memoryId}={})=>{
       if(disposed||await service.isPaused())throw new Error('项目助理已暂停或关闭，未修改记忆。');

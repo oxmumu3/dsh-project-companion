@@ -371,3 +371,23 @@ test('closing auth stops the bounded expired listener and a fresh instance never
 test('starting a new flow after the clock expired keeps the old page explicitly expired',async()=>{
  const f=fixture();try{const old=await f.auth.start();f.now(1_800_000_300_001);const fresh=await f.auth.start();const response=await fetch(callback(old));assert.equal(response.status,410);assert.equal(f.requests.length,2);assert.equal(f.saved.length,0);assert.equal((await fetch(callback(fresh))).status,200);}finally{await f.auth.close();}
 });
+
+test('status records lastAttempt outcome on denial and success and clears on fresh start', async () => {
+  const f = fixture('dida');
+  try {
+    assert.equal(Object.hasOwn(f.auth.status(), 'lastAttempt'), false);
+    const first = await f.auth.start();
+    const denyUrl = new URL(new URL(first.url).searchParams.get('redirect_uri'));
+    denyUrl.searchParams.set('state', new URL(first.url).searchParams.get('state'));
+    denyUrl.searchParams.set('error', 'access_denied');
+    assert.equal((await fetch(denyUrl)).status, 400);
+    assert.equal(f.auth.status().lastAttempt?.status, 'failed');
+
+    const second = await f.auth.start();
+    assert.equal(Object.hasOwn(f.auth.status(), 'lastAttempt'), false, 'new flow clears stale lastAttempt');
+    assert.equal((await fetch(callback(second))).status, 200);
+    assert.equal(f.auth.status().lastAttempt?.status, 'succeeded');
+  } finally {
+    await f.auth.close();
+  }
+});

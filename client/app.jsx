@@ -1824,7 +1824,7 @@ function createDotGoalBoardViews(React) {
               }
               if(value.text)setNotice(value.text);
             }
-            if(['superagent_pending','rhythm_configure','routine_toggle','workspace_brief_refresh','promise_draft_save','promise_draft_reset','dossier_act','dossier_undo','connector_toggle'].includes(payload.action)){
+            if(['superagent_pending','rhythm_configure','routine_toggle','workspace_brief_refresh','promise_draft_save','promise_draft_reset','dossier_act','dossier_undo','connector_toggle','sources_refresh'].includes(payload.action)){
               await todayStoreRef.current.refreshNow();
             }
             return value;
@@ -1838,7 +1838,7 @@ function createDotGoalBoardViews(React) {
         const stopConnectorAuthTimer=()=>{
           if(connectorAuthTimer.current){clearInterval(connectorAuthTimer.current);connectorAuthTimer.current=null;}
         };
-        const startConnectorAuth=async connectorId=>{
+        const startConnectorAuth=async(connectorId,{force=false}={})=>{
           if(!active.current)return;
           if(connectorId==='wechat'){setSetup(true);return;}
           const meta={
@@ -1863,11 +1863,11 @@ function createDotGoalBoardViews(React) {
             if(!res.ok)throw Object.assign(new Error(value?.error||'暂时无法打开授权页，请稍后重试。'),{code:value?.code});
             return value;
           };
-          const autoEnableSources=async(snap,sources)=>{
+          const autoEnableSources=async(snap,sources,{force:forceEnable=false}={})=>{
             const revision=typeof snap?.bindingRevision==='string'?snap.bindingRevision:null;
             for(const src of sources){
               const row=snap?.sources?.find(item=>item.id===src);
-              if(row?.configured===true&&row.enabled!==true){
+              if(row?.configured===true&&(forceEnable||row.enabled!==true||row.lastReadState==='needs_authorization'||row.lastReadState==='unavailable')){
                 await ctxRequest({action:'connect',source:src,...(revision?{expectedBindingRevision:revision}:{})});
               }
             }
@@ -1878,8 +1878,10 @@ function createDotGoalBoardViews(React) {
             const alreadySaved=connectorId==='google_suite'
               ?(snap.googleSuiteAuth?.refreshConfigured===true&&(snap.googleSuiteAuth.grantedSources||[]).length>0)
               :Boolean(snap.sources?.some(r=>meta.sources.includes(r.id)&&r.configured===true));
-            if(alreadySaved){
+            if(!force&&alreadySaved){
               await autoEnableSources(snap,connectorId==='google_suite'?snap.googleSuiteAuth.grantedSources:meta.sources);
+              if(!active.current)return;
+              await todayPost('/api/project_companion/muse',{action:'sources_refresh'}).catch(()=>null);
               if(!active.current)return;
               await refreshMuseExtras({includeContext:true});
               await todayStoreRef.current.refreshNow();
@@ -1911,14 +1913,20 @@ function createDotGoalBoardViews(React) {
                 const status=nextSnap?.[meta.authKey];
                 if(!status?.authInProgress){
                   stopConnectorAuthTimer();
-                  if(status?.lastAttempt?.status==='failed'){
+                  const attemptFailed=status?.lastAttempt?.status==='failed'||(force&&status?.lastAttempt&&status.lastAttempt.status!=='succeeded');
+                  if(attemptFailed){
                     setConnectorAuth({id:connectorId,phase:'error',message:'本次授权未完成，请重试。'});
                   }else if(status?.refreshConfigured===true||nextSnap?.sources?.some(r=>meta.sources.includes(r.id)&&r.configured===true)){
-                    await autoEnableSources(nextSnap,connectorId==='google_suite'?(status?.grantedSources||meta.sources):meta.sources);
+                    await autoEnableSources(nextSnap,connectorId==='google_suite'?(status?.grantedSources||meta.sources):meta.sources,{force});
+                    if(!active.current)return;
+                    await todayPost('/api/project_companion/muse',{action:'sources_refresh'}).catch(()=>null);
                     if(!active.current)return;
                     await refreshMuseExtras({includeContext:true});
                     await todayStoreRef.current.refreshNow();
-                    if(active.current)setConnectorAuth(null);
+                    if(active.current){
+                      setConnectorAuth(null);
+                      setNotice(`${meta.label} 已重新授权并刷新。`);
+                    }
                   }else{
                     setConnectorAuth({id:connectorId,phase:'error',message:'尚未确认保存授权，请重试。'});
                   }

@@ -6,6 +6,7 @@ import {join} from 'node:path';
 import test from 'node:test';
 import {createDotConnectorLedger} from '../src/dot-connector-ledger.js';
 import {createDotSources} from '../src/dot-sources.js';
+import {createMuseController} from '../src/muse-route.js';
 import {createMuseSessionHost} from '../src/muse-session-host.js';
 import {createSessionLedger, sessionLedgerRowSchema} from '../src/session-ledger.js';
 import {createWorkspaceAccess, workspaceAccessRowSchema} from '../src/workspace-access.js';
@@ -406,4 +407,69 @@ test('streamChat ignores internal tool-jobs and agent-instructions inbox claims 
   injectCompetingUser = true;
   const conflictRes = await host.streamChat({sessionId: one.id, text: '再次生成'});
   assert.deepEqual(conflictRes, {ok: false, error: '会话状态已变化，请刷新后再试。'});
+});
+
+test('connector ledger distinguishes transient unavailable vs needs_authorization and museController supports sources_refresh', async () => {
+  const sources = createDotSources({store: memoryStore()});
+  const key = 'd'.repeat(64);
+  await sources.enable('dida', key);
+  await sources.recordRead('dida', 'unavailable');
+  const workspace = createWorkspaceAccess({store: memoryStore(), catalog: {targets: () => []}});
+  let liveSources = [{id: 'dida', state: 'unavailable', code: 'CONTEXT_HTTP_ERROR'}];
+
+  const ledger = createDotConnectorLedger({
+    dotSources: sources,
+    workspaceAccess: workspace,
+    context: {credentialFingerprint: src => ({configured: src === 'dida', key: src === 'dida' ? key : null}), suspend: () => {}},
+    readLiveSources: () => liveSources,
+    canEnable: async () => true,
+    readMobile: async () => ({bridgeActive: true, paired: true}),
+    readWechat: async () => true,
+    onChange: () => {},
+  });
+
+  const snapUnavail = await ledger.snapshot();
+  const didaUnavail = snapUnavail.connectors.find(c => c.id === 'dida');
+  assert.equal(didaUnavail.connected, true);
+  assert.equal(didaUnavail.enabled, true);
+  assert.equal(didaUnavail.temporarilyUnavailable, true);
+  assert.equal(didaUnavail.needsReauth, false);
+  assert.equal(didaUnavail.readState, 'unavailable');
+  assert.equal(didaUnavail.canRetryRead, true);
+  assert.match(didaUnavail.subtitle, /授权仍有效/);
+
+  await sources.recordRead('dida', 'needs_authorization');
+  liveSources = [{id: 'dida', state: 'needs_authorization', code: 'CONTEXT_AUTH_REQUIRED'}];
+  const snapAuth = await ledger.snapshot();
+  const didaAuth = snapAuth.connectors.find(c => c.id === 'dida');
+  assert.equal(didaAuth.connected, false);
+  assert.equal(didaAuth.enabled, false);
+  assert.equal(didaAuth.needsReauth, true);
+  assert.equal(didaAuth.temporarilyUnavailable, false);
+  assert.equal(didaAuth.readState, 'needs_authorization');
+  assert.equal(didaAuth.statusText, '待重新授权');
+  assert.equal(didaAuth.canToggle, true);
+
+  const blockedEnable = await ledger.toggle({id: 'dida', enabled: true});
+  assert.equal(blockedEnable.ok, false);
+  assert.match(blockedEnable.error, /重新授权/);
+
+  const paused = await ledger.toggle({id: 'dida', enabled: false});
+  assert.equal(paused.ok, true);
+  assert.equal(sources.stateOf('dida').enabled, false);
+
+  const profileStore = memoryStore();
+  const muse = createMuseController({
+    personalProfile: {
+      snapshot: async () => ({traits: [], notes: []}),
+      memoryItems: () => [],
+      ...profileStore,
+    },
+    readConnections: ledger.snapshot,
+    changeConnector: ledger.toggle,
+    refreshSources: async () => ({sources: [{id: 'dida', state: 'ok'}]}),
+  });
+  const refreshOk = await muse.act({action: 'sources_refresh'});
+  assert.equal(refreshOk.ok, true);
+  assert.match(refreshOk.text, /恢复正常/);
 });

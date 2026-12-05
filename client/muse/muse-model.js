@@ -629,6 +629,21 @@ export function buildMuseViewModel({
     dida: {enabled: connectionSources.some(row => row.id === 'dida' && row.enabled)},
     wechat: {enabled: wechatConnected, connected: wechatConnected},
   };
+  const authProblems = today.sourceProblems.filter(row => row.state === 'needs_authorization');
+  const unavailableProblems = today.sourceProblems.filter(row => row.state !== 'needs_authorization');
+  const problemByConnector = new Map();
+  for (const row of today.sourceProblems) {
+    const connId = row.id === 'dida'
+      ? 'dida'
+      : row.id === 'flomo'
+        ? 'flomo'
+        : ['gmail', 'calendar', 'drive', 'docs', 'sheets', 'slides'].includes(row.id)
+          ? 'google_suite'
+          : null;
+    if (!connId) continue;
+    const prev = problemByConnector.get(connId);
+    if (!prev || row.state === 'needs_authorization') problemByConnector.set(connId, row);
+  }
   const connectorGroups = CONNECTOR_GROUPS.map(group => ({
     ...group,
     items: group.items.map(base => {
@@ -637,7 +652,20 @@ export function buildMuseViewModel({
         : null;
       const wire = reported ?? wireConnectors?.find(row => row?.id === base.id);
       const defaults = wireConnectors ? null : legacyConnectorStates[base.id];
-      return {...base, ...defaults, ...wire, group: group.id, known: Boolean(wire || defaults)};
+      const merged = {...base, ...defaults, ...wire, group: group.id, known: Boolean(wire || defaults)};
+      if (group.id === 'external_apps' && !merged.readState) {
+        const prob = problemByConnector.get(base.id);
+        if (prob) {
+          const isAuth = prob.state === 'needs_authorization';
+          merged.readState = prob.state;
+          merged.needsReauth = merged.needsReauth === true || isAuth;
+          merged.temporarilyUnavailable = merged.temporarilyUnavailable === true || (!isAuth && merged.enabled !== false);
+          if (!merged.readErrorCode && prob.code) merged.readErrorCode = prob.code;
+          if (!merged.lastReadAt && prob.lastReadAt) merged.lastReadAt = prob.lastReadAt;
+          if (!isAuth && ['dida', 'google_suite'].includes(base.id) && merged.canRetryRead === undefined) merged.canRetryRead = true;
+        }
+      }
+      return merged;
     }),
   }));
   const connectorItems = connectorGroups.flatMap(group => group.items).filter(row => row.known);
@@ -708,6 +736,8 @@ export function buildMuseViewModel({
     heroSubline,
     wechatConnected,
     sourceProblems: today.sourceProblems,
+    authProblems,
+    unavailableProblems,
     sourcePartials: today.sourcePartials,
     sample: today.sample,
     paused: activity?.access?.paused === true,

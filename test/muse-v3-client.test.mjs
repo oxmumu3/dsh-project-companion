@@ -944,3 +944,92 @@ test('MuseWorkbench renders quiet colophon footer with GitHub, Releases, and Iss
     ],
   );
 });
+
+test('MuseTodayView and MuseConnectionsView separate transient unavailable from needs_authorization and expose retry + forced reauth', async t => {
+  const {createMuseViews} = await loadMuseViews(t);
+  const {React, expand} = runtime();
+  const {MuseTodayView, MuseConnectionsView} = createMuseViews(React);
+
+  const unavailModel = buildMuseViewModel({
+    activity: {
+      access: {count: 1, workspaces: [{id: 'w1', label: 'Agent'}]},
+      promises: [],
+      sessions: [],
+      events: [],
+      sources: [{id: 'dida', state: 'unavailable', code: 'CONTEXT_HTTP_ERROR'}],
+    },
+    muse: {
+      ...v10Snapshot,
+      connectors: [
+        {id: 'mac_bridge', group: 'mac_base', connected: true, enabled: true, statusText: '已连接'},
+        {id: 'workspace_grants', group: 'mac_base', enabled: true, canToggle: true},
+        {
+          id: 'dida', group: 'external_apps', title: '滴答清单', subtitle: '任务与到期时间 · 上次读取暂不可用（授权仍有效）',
+          connected: true, enabled: true, canToggle: true, statusText: '已开启',
+          temporarilyUnavailable: true, needsReauth: false, readState: 'unavailable', canRetryRead: true,
+        },
+      ],
+    },
+  });
+
+  const actions = [];
+  const authCalls = [];
+  const todayUnavail = expand(React.createElement(MuseTodayView, {
+    model: unavailModel,
+    onMuseAct: payload => actions.push(payload),
+  }));
+  assert.equal(findAll(todayUnavail, n => n.props['data-muse-source-unavailable-banner']).length, 1);
+  assert.equal(findAll(todayUnavail, n => n.props['data-muse-source-auth-banner']).length, 0);
+  assert.doesNotMatch(allText(todayUnavail), /授权已失效/);
+  findAll(todayUnavail, n => n.props['data-muse-sources-refresh'])[0].props.onClick();
+  assert.deepEqual(actions, [{action: 'sources_refresh'}]);
+
+  const connUnavail = expand(React.createElement(MuseConnectionsView, {
+    model: unavailModel,
+    onMuseAct: payload => actions.push(payload),
+    onStartConnectorAuth: (...args) => authCalls.push(args),
+  }));
+  const didaBadge = findAll(connUnavail, n => n.props['data-muse-connector-badge'] === 'dida')[0];
+  assert.match(allText(didaBadge), /上次读取失败/);
+  assert.equal(findAll(connUnavail, n => n.props['data-muse-connector-problem'] === 'dida').length, 1);
+  findAll(connUnavail, n => n.props['data-muse-connector-refresh'] === 'dida')[0].props.onClick();
+  findAll(connUnavail, n => n.props['data-muse-connector-reauth'] === 'dida')[0].props.onClick();
+  assert.deepEqual(actions[1], {action: 'sources_refresh'});
+  assert.deepEqual(authCalls[0], ['dida', {force: true}]);
+
+  const authLostModel = buildMuseViewModel({
+    activity: {
+      access: {count: 1, workspaces: [{id: 'w1', label: 'Agent'}]},
+      promises: [],
+      sessions: [],
+      events: [],
+      sources: [{id: 'dida', state: 'needs_authorization', code: 'CONTEXT_AUTH_REQUIRED'}],
+    },
+    muse: {
+      ...v10Snapshot,
+      connectors: [
+        {id: 'mac_bridge', group: 'mac_base', connected: true, enabled: true, statusText: '已连接'},
+        {id: 'workspace_grants', group: 'mac_base', enabled: true, canToggle: true},
+        {
+          id: 'dida', group: 'external_apps', title: '滴答清单', subtitle: '任务与到期时间 · 授权已失效，需要重新授权',
+          connected: false, enabled: false, canToggle: true, statusText: '待重新授权',
+          temporarilyUnavailable: false, needsReauth: true, readState: 'needs_authorization',
+        },
+      ],
+    },
+  });
+  const todayAuth = expand(React.createElement(MuseTodayView, {model: authLostModel}));
+  assert.equal(findAll(todayAuth, n => n.props['data-muse-source-auth-banner']).length, 1);
+  assert.equal(findAll(todayAuth, n => n.props['data-muse-source-unavailable-banner']).length, 0);
+
+  const connAuth = expand(React.createElement(MuseConnectionsView, {
+    model: authLostModel,
+    onMuseAct: payload => actions.push(payload),
+    onStartConnectorAuth: (...args) => authCalls.push(args),
+  }));
+  assert.match(allText(findAll(connAuth, n => n.props['data-muse-connector-badge'] === 'dida')[0]), /待重新授权/);
+  findAll(connAuth, n => n.props['data-muse-connector-reauth'] === 'dida')[0].props.onClick();
+  findAll(connAuth, n => n.props['data-muse-connector-toggle'] === 'dida')[0].props.onClick();
+  assert.deepEqual(authCalls[1], ['dida', {force: true}]);
+  assert.deepEqual(actions[2], {action: 'connector_toggle', id: 'dida', enabled: false});
+});
