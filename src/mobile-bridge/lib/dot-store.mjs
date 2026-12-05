@@ -41,6 +41,11 @@ import { createDecisionGate } from './decision-gate.mjs';
 import { verifyAndRenderBrief } from './evidence-verifier.mjs';
 import { reduceToolOutput } from './tool-output-reducer.mjs';
 import {
+  buildCrossAgentActivity,
+  mergeDirectCodexSessions,
+  readCodexDirectSessions,
+} from './cross-agent-activity.mjs';
+import {
   hasRetrospectiveRecallIntent,
   renderTriggeredWikiBlock,
   selectTriggeredWikiPages,
@@ -523,6 +528,8 @@ function loadState(statePath) {
     liveInsight: stored.liveInsight || null,
     memoryObservations: list(stored.memoryObservations),
     dismissedPrebakeIds: list(stored.dismissedPrebakeIds),
+    crossAgentDismissedIds: list(stored.crossAgentDismissedIds),
+    crossAgentHandedOffMap: object(stored.crossAgentHandedOffMap),
     lastChatActivityAt: stored.lastChatActivityAt || null,
     latestProactivePing: stored.latestProactivePing || null,
     butlerSessionId: typeof stored.butlerSessionId === 'string' && stored.butlerSessionId.startsWith('dot-butler-')
@@ -584,6 +591,7 @@ export class DotBridgeStore extends EventEmitter {
     hasActiveMobileClients = () => true,
     wechatAuthRoot = null,
     dotMemoryHome = undefined,
+    codexHome = undefined,
     deviceToolHub = null,
   } = {}) {
     super();
@@ -600,6 +608,10 @@ export class DotBridgeStore extends EventEmitter {
     this.dotMemoryHome = dotMemoryHome !== undefined
       ? dotMemoryHome
       : (isRealHostPath ? (process.env.DOT_MEMORY_HOME || path.join(os.homedir(), '.local', 'share', 'dot-memory')) : null);
+    this.codexHome = codexHome !== undefined
+      ? codexHome
+      : (isRealHostPath ? (process.env.CODEX_HOME || path.join(os.homedir(), '.codex')) : null);
+    this.#codexRolloutCache = new Map();
     this.#lastWikiSyncMs = 0;
     ensureSecureDir(stateDir);
     this.statePath = path.join(stateDir, 'state.json');
@@ -770,6 +782,89 @@ export class DotBridgeStore extends EventEmitter {
     return out.sort((a, b) => Date.parse(b.ts || 0) - Date.parse(a.ts || 0)).slice(0, limit);
   }
 
+  listCrossAgentSessions({ includeDismissed = false, sinceDays = 7 } = {}) {
+    const rawHandoffs = this.#readLocalHandoffs({ limit: 300, sinceDays });
+    const directCodex = readCodexDirectSessions({
+      codexHome: this.codexHome,
+      sinceDays,
+      cache: this.#codexRolloutCache,
+    });
+    const mergedHandoffs = mergeDirectCodexSessions(rawHandoffs, directCodex);
+    const built = buildCrossAgentActivity({
+      handoffs: mergedHandoffs,
+      dismissedIds: this.state.crossAgentDismissedIds,
+      handedOffMap: this.state.crossAgentHandedOffMap,
+      nowMs: Date.now(),
+    });
+    return cleanPublicValue({
+      ok: true,
+      activeTasks: built.activeTasks,
+      sessions: includeDismissed ? [...built.sessions, ...built.dismissedSessions] : built.sessions,
+      dismissedSessions: built.dismissedSessions,
+      dismissedCount: built.dismissedCount,
+      totalCount: built.totalCount,
+      totalRawTurns: built.totalRawTurns,
+    });
+  }
+
+  setCrossAgentDismissed(threadId, dismissed = true) {
+    const id = String(threadId || '').trim();
+    if (!id) return { ok: false, error: '缺少跨端会话编号' };
+    const next = new Set(list(this.state.crossAgentDismissedIds));
+    if (dismissed) next.add(id);
+    else next.delete(id);
+    this.state.crossAgentDismissedIds = [...next].slice(-300);
+    this.#saveState();
+    this.#emitChange();
+    return {
+      ok: true,
+      id,
+      dismissed: Boolean(dismissed),
+      snapshot: this.getSnapshot(),
+      crossAgent: this.listCrossAgentSessions({ includeDismissed: false }),
+    };
+  }
+
+  async handoffCrossAgentSession(threadId, { prompt = null, workspaceTitle = null } = {}) {
+    const id = String(threadId || '').trim();
+    if (!id) return { ok: false, error: '缺少跨端会话编号' };
+    const all = this.listCrossAgentSessions({ includeDismissed: true });
+    const target = [...all.sessions, ...(all.dismissedSessions || [])].find((item) => item.id === id);
+    if (!target) {
+      return { ok: false, error: '未找到对应的跨端会话记录' };
+    }
+    const targetWorkspace = sanitizeForMobileText(workspaceTitle || target.workspace || '', '') || null;
+    const defaultPrompt = [
+      `请接手刚才 ${target.agentLabel} 在「${target.workspace}」工作区的进展（${target.title}）：`,
+      target.summary,
+      ...(Array.isArray(target.turns) && target.turns.length > 0
+        ? ['', '最近停靠记录：', ...target.turns.slice(-3).map((t) => `- ${t.relativeTime} ${t.prompt}：${t.summary}`)]
+        : []),
+      '',
+      '请先核对工作区当前改动并继续完成下一步。',
+    ].join('\n');
+    const finalPrompt = normalizeUserInput(prompt, '') || defaultPrompt;
+    const created = await this.createDirectSession({
+      workspaceTitle: targetWorkspace,
+      prompt: finalPrompt,
+      title: `接力：${target.title}`.slice(0, 48),
+    });
+    if (!created.ok) return created;
+    this.state.crossAgentHandedOffMap = {
+      ...object(this.state.crossAgentHandedOffMap),
+      [id]: created.sessionId || created.dossierId || 'handed_off',
+    };
+    this.state.crossAgentDismissedIds = list(this.state.crossAgentDismissedIds).filter((x) => x !== id);
+    this.#saveState();
+    this.#emitChange();
+    return {
+      ...created,
+      crossAgentId: id,
+      snapshot: this.getSnapshot(),
+      crossAgent: this.listCrossAgentSessions({ includeDismissed: false }),
+    };
+  }
+
   #collectWorkspaceProgress() {
     const workspaces = this.connectorLedger.authorizedWorkspaces().slice(0, 12);
     const out = [];
@@ -926,6 +1021,7 @@ export class DotBridgeStore extends EventEmitter {
   #routineRuns = new Map();
   #pulseTickInFlight = null;
   #lastWikiSyncMs = 0;
+  #codexRolloutCache = new Map();
   #operations = new OperationIdLedger();
   #stage4Undos = {};
   #backgroundWorkers = new Map();
@@ -2370,6 +2466,7 @@ export class DotBridgeStore extends EventEmitter {
     const authorizedWorkspaces = this.connectorLedger.authorizedWorkspaces()
       .filter((ws) => ws && typeof ws.root === 'string' && !/\/output\/[^/]*fixtures\//i.test(ws.root));
     const allSessionsRes = this.listAllSessions();
+    const crossAgent = this.listCrossAgentSessions({ includeDismissed: false });
     const wikiPages = this.entityWiki.listPages();
     const recentOutputs = buildOutputArchive({
       dossiers: allSessionsRes.sessions,
@@ -2438,6 +2535,8 @@ export class DotBridgeStore extends EventEmitter {
       proactiveSettings: { ...proactiveSettings, ...this.#bridgePrefs() },
       pendingInputs: this.desktopPendingInputs,
       allSessionsCount: allSessionsRes.totalCount,
+      crossAgentTasks: crossAgent.activeTasks,
+      crossAgentSessionCount: crossAgent.totalCount,
       butlerSessionId: this.state.butlerSessionId || null,
       workstreams,
       recentOutputs,

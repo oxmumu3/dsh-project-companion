@@ -165,6 +165,8 @@ export function createDotMobileServer({
   dshRunner,
   proactive,
   wechatAuthRoot = null,
+  dotMemoryHome = undefined,
+  codexHome = undefined,
   streamKeepaliveMs = 15_000,
 } = {}) {
   const loaded = loadOrCreateBridgeConfig(stateDir);
@@ -208,6 +210,8 @@ export function createDotMobileServer({
     getBearerToken: () => config.bearerToken,
     hasActiveMobileClients: () => sseClients.size > 0,
     wechatAuthRoot,
+    dotMemoryHome,
+    codexHome,
     deviceToolHub,
   });
   store.startWatchingDsh();
@@ -668,6 +672,32 @@ export function createDotMobileServer({
         await store.warmReadCacheAsync?.({ shouldStop: () => serverStopped });
         if (serverStopped || res.writableEnded || req.destroyed) return;
         sendJson(res, 200, store.listAllSessions());
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/cross-agent/sessions') {
+        const includeDismissed = urlObj.searchParams.get('includeDismissed') === '1';
+        const sinceDays = Number(urlObj.searchParams.get('sinceDays') || 7);
+        sendJson(res, 200, store.listCrossAgentSessions({ includeDismissed, sinceDays }));
+        return;
+      }
+
+      const crossAgentActionMatch = pathname.match(/^\/api\/cross-agent\/sessions\/([^/]+)\/(dismiss|handoff)$/);
+      if (req.method === 'POST' && crossAgentActionMatch) {
+        try {
+          const threadId = decodeURIComponent(crossAgentActionMatch[1]);
+          const act = crossAgentActionMatch[2];
+          const body = await readJsonBody(req);
+          const out = act === 'dismiss'
+            ? store.setCrossAgentDismissed(threadId, body?.dismissed !== false)
+            : await store.handoffCrossAgentSession(threadId, {
+              prompt: body?.prompt ?? null,
+              workspaceTitle: body?.workspaceTitle ?? body?.workspace ?? null,
+            });
+          sendJson(res, out.ok ? 200 : 400, out);
+        } catch (err) {
+          sendJson(res, 400, { ok: false, error: sanitizeForMobileText(err?.message, '跨端会话操作失败') });
+        }
         return;
       }
 
