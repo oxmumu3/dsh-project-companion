@@ -1041,6 +1041,8 @@ export class DotBridgeStore extends EventEmitter {
 
   #watchStops = [];
   #turns = new Map();
+  #pendingAsyncCommandKeys = new Set();
+  #asyncCommandPromises = new Set();
   #confirmations = new Map();
   #routineRuns = new Map();
   #pulseTickInFlight = null;
@@ -3183,6 +3185,12 @@ export class DotBridgeStore extends EventEmitter {
     }
   }
 
+  async waitForAsyncCommands() {
+    while (this.#asyncCommandPromises.size > 0) {
+      await Promise.allSettled([...this.#asyncCommandPromises]);
+    }
+  }
+
   async #onBackgroundWorkerSettled(workerId, result) {
     const updated = this.getSession(workerId)?.dossier ?? null;
     const briefCard = this.#briefCardForDossier(updated);
@@ -5303,15 +5311,13 @@ export class DotBridgeStore extends EventEmitter {
     await scope.onEvent?.({ type: 'widgets', widgets: [...scope.widgets] });
   }
 
-  streamCommand(input = {}) {
-    const { text, attachments, webClip = null, sessionId: suppliedSessionId, scheduleItemId, operationId = null, onEvent } = input;
-    const sessionId = suppliedSessionId || null;
+  #resolveCommandCleanText({ text, attachments, webClip = null, confirmTierC = null } = {}) {
     const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
     const hasWebClip = Boolean(webClip && typeof webClip === 'object' && !Array.isArray(webClip)
       && (String(webClip.markdown || '').trim() || String(webClip.selection || '').trim() || String(webClip.url || '').trim()));
     const clipFallbackText = hasWebClip
       ? (String(webClip.note || '').trim()
-        || (String(webClip.mode || '').trim().toLowerCase() === 'memo' || input.confirmTierC === 'memo'
+        || (String(webClip.mode || '').trim().toLowerCase() === 'memo' || confirmTierC === 'memo'
           ? `收藏网页：${sanitizeForMobileText(webClip.title || webClip.url, '网页摘录')}`
           : `请帮我阅读并梳理这篇网页：${sanitizeForMobileText(webClip.title || webClip.url, '网页正文')}`))
       : '';
@@ -5341,6 +5347,13 @@ export class DotBridgeStore extends EventEmitter {
     }
     const cleanText = normalizeUserInput(text) || clipFallbackText || attachmentFallbackText;
     if (!cleanText) throw new Error('请输入要交代的内容');
+    return { cleanText, hasAttachments, hasWebClip };
+  }
+
+  streamCommand(input = {}) {
+    const { text, attachments, webClip = null, sessionId: suppliedSessionId, scheduleItemId, operationId = null, onEvent } = input;
+    const sessionId = suppliedSessionId || null;
+    const { cleanText, hasAttachments, hasWebClip } = this.#resolveCommandCleanText(input);
     return this.#operations.run(operationId, () => this.#runCommand({ ...input, text: cleanText, sessionId }), {
       fingerprint: crypto.createHash('sha256').update(JSON.stringify([
         'prompt', sessionId, text || cleanText, scheduleItemId ?? null, hasAttachments ? attachments.length : 0,
@@ -5954,6 +5967,100 @@ export class DotBridgeStore extends EventEmitter {
 
   async handleCommand(input) {
     return this.streamCommand(input);
+  }
+
+  async acceptCommandAsync(input = {}) {
+    const sessionId = input.sessionId === '' ? null : (input.sessionId ?? null);
+    const clientRequestId = input.clientRequestId ?? null;
+    const operationId = input.operationId ?? null;
+    const confirmTierC = input.confirmTierC ?? null;
+    if (sessionId) {
+      const session = this.getSession(sessionId);
+      if (!session) throw new Error('未找到该会话');
+      if (!this.canUseSessionInModel(sessionId)) throw new Error(PROTECTED_SESSION_MESSAGE);
+    }
+    const { cleanText } = this.#resolveCommandCleanText(input);
+    const isMemoOnly = confirmTierC === 'memo'
+      || String(input.webClip?.mode || '').trim().toLowerCase() === 'memo';
+    if (isMemoOnly) {
+      const res = await this.handleCommand(input);
+      return { ...res, accepted: true, queued: false };
+    }
+
+    const key = clientRequestId ? JSON.stringify([sessionId, clientRequestId]) : null;
+    const cached = key && (owned(this.state.offlineReceipts, key) || (!sessionId && owned(this.state.offlineReceipts, clientRequestId)));
+    if (cached) {
+      return {
+        ...cached,
+        accepted: true,
+        queued: false,
+        deduplicated: true,
+        sessionId,
+        ...(operationId ? { operationId } : {}),
+        dossier: this.getSession(cached.dossierId || sessionId)?.dossier ?? null,
+        snapshot: this.getSnapshot(),
+      };
+    }
+
+    const inflightKey = key || (operationId ? `op:${operationId}` : null);
+    if (inflightKey && this.#pendingAsyncCommandKeys.has(inflightKey)) {
+      return {
+        ok: true,
+        accepted: true,
+        queued: true,
+        deduplicated: true,
+        tier: 'chat',
+        reply: '正在电脑后台处理。',
+        sessionId,
+        ...(operationId ? { operationId } : {}),
+        ...(clientRequestId ? { clientRequestId } : {}),
+        snapshot: this.getSnapshot(),
+      };
+    }
+
+    const storedAttachments = this.#storeIncomingAttachments(input.attachments);
+    const preStoredAttachments = storedAttachments.map((att) => ({
+      id: att.id,
+      kind: att.kind,
+      mimeType: att.mimeType,
+      fileName: att.fileName,
+      displayName: att.displayName,
+      sizeBytes: att.sizeBytes,
+      width: att.width,
+      height: att.height,
+      ocrText: att.ocrText,
+      sourceTag: att.sourceTag,
+    }));
+
+    if (inflightKey) this.#pendingAsyncCommandKeys.add(inflightKey);
+    const bgPromise = Promise.resolve()
+      .then(() => this.streamCommand({
+        ...input,
+        text: cleanText,
+        sessionId,
+        attachments: preStoredAttachments.length ? preStoredAttachments : undefined,
+      }))
+      .catch(() => null)
+      .finally(() => {
+        if (inflightKey) this.#pendingAsyncCommandKeys.delete(inflightKey);
+        this.#asyncCommandPromises.delete(bgPromise);
+      });
+    this.#asyncCommandPromises.add(bgPromise);
+
+    return {
+      ok: true,
+      accepted: true,
+      queued: true,
+      tier: 'chat',
+      reply: storedAttachments.length
+        ? `已收下 ${storedAttachments.length} 个附件，正在电脑后台处理。`
+        : '已收下，正在电脑后台处理。',
+      sessionId,
+      ...(operationId ? { operationId } : {}),
+      ...(clientRequestId ? { clientRequestId } : {}),
+      ...(storedAttachments.length ? { attachments: storedAttachments.map(publicAttachment) } : {}),
+      snapshot: this.getSnapshot(),
+    };
   }
 
   async flushOfflineQueue(items = []) {

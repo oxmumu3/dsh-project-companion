@@ -115,6 +115,51 @@ test('unified fullBridge parity serves full dot-mobile-bridge routes and MCP CLI
   assert.equal(memoCmdJson.ok, true);
   assert.match(memoCmdJson.reply, /parity-doc\.md/);
 
+  // Stage 25.1 unified parity: async=true fast-ack (202) & synchronous validation (400)
+  const badAsyncRes = await fetch(`${baseUrl}/api/command`, {
+    method: 'POST',
+    headers: {
+      ...authHeaders,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      text: 'bad async attachment',
+      source: 'share_extension',
+      async: true,
+      attachments: [{ kind: 'file', fileName: '../../etc/passwd' }],
+    }),
+  });
+  assert.equal(badAsyncRes.status, 400);
+
+  const beforeBoot = await (await fetch(`${baseUrl}/api/bootstrap`, { headers: authHeaders })).json();
+  const beforeCount = (beforeBoot.snapshot.messages || []).length;
+  const asyncCmdRes = await fetch(`${baseUrl}/api/command`, {
+    method: 'POST',
+    headers: {
+      ...authHeaders,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      text: '公开包异步快返测试',
+      source: 'share_extension',
+      clientRequestId: 'parity-async-202',
+      async: true,
+      attachments: [uploadJson.attachment],
+    }),
+  });
+  assert.equal(asyncCmdRes.status, 202);
+  const asyncCmdJson = await asyncCmdRes.json();
+  assert.equal(asyncCmdJson.ok, true);
+  assert.equal(asyncCmdJson.accepted, true);
+  assert.equal(asyncCmdJson.queued, true);
+
+  // Wait for background turn to settle before t.after cleans temp stateDir
+  for (let i = 0; i < 40; i += 1) {
+    const snapBoot = await (await fetch(`${baseUrl}/api/bootstrap`, { headers: authHeaders })).json();
+    if ((snapBoot.snapshot.messages || []).length >= beforeCount + 2) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+
   const cliVersion = execFileSync(
     process.execPath,
     [path.resolve('src/mobile-bridge/bin/dot-iphone-mcp.mjs'), '--version'],

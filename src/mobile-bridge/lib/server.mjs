@@ -978,7 +978,7 @@ export function createDotMobileServer({
 
       if (req.method === 'POST' && pathname === '/api/command') {
         const body = await readJsonBody(req, 10 * 1024 * 1024);
-        const out = await store.handleCommand({
+        const commandInput = {
           text: body.text,
           attachments: Array.isArray(body.attachments) ? body.attachments : undefined,
           webClip: body.webClip && typeof body.webClip === 'object' && !Array.isArray(body.webClip) ? body.webClip : null,
@@ -990,7 +990,15 @@ export function createDotMobileServer({
           runner: body.runner || null,
           operationId: readOperationId(body.operationId),
           sessionId: readSessionId(body.sessionId),
-        });
+        };
+        const isMemoOnly = body.confirmTierC === 'memo'
+          || String(body.webClip?.mode || '').trim().toLowerCase() === 'memo';
+        if (body.async === true && !isMemoOnly) {
+          const out = await store.acceptCommandAsync(commandInput);
+          sendJson(res, out.queued ? 202 : 200, out);
+          return;
+        }
+        const out = await store.handleCommand(commandInput);
         sendJson(res, 200, out);
         return;
       }
