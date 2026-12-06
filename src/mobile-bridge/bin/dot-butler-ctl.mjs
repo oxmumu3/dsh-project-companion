@@ -130,15 +130,21 @@ function buildPayload(positionals, flags) {
   }
 
   if (domain === 'reminder') {
-    const action = sub || flags.action || 'list';
+    const rawSub = sub || flags.action || 'list';
+    const action = rawSub === 'edit' ? 'update' : rawSub;
+    const dueTs = flags['due-timestamp'] !== undefined ? Number(flags['due-timestamp']) : undefined;
     return {
       tool: 'reminder',
       args: {
         action,
         ...(flags.id ? { id: String(flags.id) } : {}),
         ...((flags.title || flags.text) ? { text: String(flags.title || flags.text) } : {}),
-        ...(flags.note ? { timeLabel: String(flags.note) } : {}),
-        ...(flags.time ? { timeLabel: String(flags.time) } : {}),
+        ...(flags.note !== undefined ? { timeLabel: String(flags.note) } : {}),
+        ...(flags.time !== undefined ? { timeLabel: String(flags.time) } : {}),
+        ...(Number.isFinite(dueTs) ? { dueTimestamp: dueTs } : {}),
+        ...(flags['clear-due'] !== undefined ? { clearDueDate: toBool(flags['clear-due']) } : {}),
+        ...(flags.reason ? { reason: String(flags.reason) } : {}),
+        ...(flags['include-history'] !== undefined ? { includeHistory: toBool(flags['include-history']) } : {}),
         ...(flags.done !== undefined ? { done: toBool(flags.done) } : {}),
       },
     };

@@ -237,6 +237,7 @@ export async function runLocalChiefWake({
     .filter(item => !item.done)
     .slice(0, 20)
     .map(item => ({ id: item.id, text: item.text, timeLabel: item.timeLabel || '' }));
+  const recentReminderDispositions = store.getRecentReminderDispositions?.({ limit: 10 }) || { completed: [], dropped: [] };
   const calendarItems = (store.state?.appleCalendarItems || []).slice(0, 20).map(item => ({
     title: item.title,
     timeLabel: item.timeLabel,
@@ -309,7 +310,12 @@ export async function runLocalChiefWake({
     recentDoneItems.length ? `<recently_closed_local_tracking_items>${xml(JSON.stringify(recentDoneItems))}</recently_closed_local_tracking_items>` : '',
     recentOutreach.length ? `<recently_notified_local_outreach>${xml(JSON.stringify(recentOutreach))}</recently_notified_local_outreach>` : '',
     dueFollowUps.length ? `<due_follow_ups>${xml(JSON.stringify(dueFollowUps))}</due_follow_ups>` : '',
-    `<today_schedule_and_reminders>${xml(JSON.stringify({ calendarItems, activeReminders }))}</today_schedule_and_reminders>`,
+    `<today_schedule_and_reminders>${xml(JSON.stringify({
+      calendarItems,
+      activeReminders,
+      ...(recentReminderDispositions.completed.length ? { recentlyCompletedReminders: recentReminderDispositions.completed } : {}),
+      ...(recentReminderDispositions.dropped.length ? { recentlyDroppedReminders: recentReminderDispositions.dropped } : {}),
+    }))}</today_schedule_and_reminders>`,
     ...fencedEvents,
     '</dot_proactive_chief_wake>',
   ].filter(Boolean).join('\n');
@@ -595,7 +601,13 @@ async function executeGoogleTool(name, args = {}, { store, now = new Date(), pai
       .filter(r => !r.done)
       .slice(0, 30)
       .map(r => ({ id: r.id, text: r.text, timeLabel: r.timeLabel || '' }));
-    return { ok: true, reminders };
+    const recent = store.getRecentReminderDispositions?.({ limit: 10 }) || { completed: [], dropped: [] };
+    return {
+      ok: true,
+      reminders,
+      recentlyCompleted: recent.completed,
+      recentlyDropped: recent.dropped,
+    };
   }
   if (name === 'web_fetch_public') {
     return fetchPublicPageSummary(args.url, store.fetchImpl || globalThis.fetch);

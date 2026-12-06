@@ -160,6 +160,28 @@ test('unified fullBridge parity serves full dot-mobile-bridge routes and MCP CLI
     await new Promise((r) => setTimeout(r, 50));
   }
 
+  // Stage 25.2 unified parity: /api/reminders add -> update -> remove -> undo -> toggle -> undo
+  const postRem = async (route, body) => {
+    const res = await fetch(`${baseUrl}${route}`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  const remAdded = await postRem('/api/reminders', { action: 'add', text: '公开包编辑测试', timeLabel: '随时', sourceLabel: '随记' });
+  const remId = remAdded.reminder.id;
+  const remUpdated = await postRem('/api/reminders', { action: 'update', id: remId, text: '公开包改后测试', timeLabel: '今天' });
+  assert.equal(remUpdated.reminder.text, '公开包改后测试');
+  const remRemoved = await postRem('/api/reminders', { action: 'remove', id: remId, reason: 'user_dropped' });
+  assert.equal(remRemoved.snapshot.reminders.some((r) => r.id === remId), false);
+  const remUndoneDrop = await postRem('/api/undo', { undoToken: remRemoved.undoToken });
+  assert.equal(remUndoneDrop.snapshot.reminders.some((r) => r.id === remId && r.text === '公开包改后测试'), true);
+  const remToggled = await postRem('/api/reminders', { action: 'toggle', id: remId });
+  assert.equal(remToggled.reminder.done, true);
+  await postRem('/api/undo', { undoToken: remToggled.undoToken });
+
   const cliVersion = execFileSync(
     process.execPath,
     [path.resolve('src/mobile-bridge/bin/dot-iphone-mcp.mjs'), '--version'],

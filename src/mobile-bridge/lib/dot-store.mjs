@@ -139,7 +139,7 @@ export function buildButlerStaticGuide(ctl) {
     `- ${ctl} verify-brief --json-stdin（高严谨账单/税率/政策调研结论机械校验引文、数学复算、分歧对照与未核实项）`,
     `- ${ctl} worker status [--session-id <id>] | steer --session-id <id> --instruction "<改向指令>"（不打断查看后台进度或一键改向）`,
     `- ${ctl} track list [--include-done true] | upsert --kind <todo|question|meeting|watch> --content "<内容>" [--key <去重键>] [--due-at <ISO>] [--follow-up-at <ISO>] [--check "<复查指令>"] | done --id <id>`,
-    `- ${ctl} reminder list | add --title "<内容>" [--note "<时间备注>"] | toggle --id <id> | remove --id <id>`,
+    `- ${ctl} reminder list [--include-history true] | add --title "<内容>" [--note "<时间备注>"] | update --id <id> [--title "<新内容>"] [--note "<时间备注>"] | toggle --id <id> | remove --id <id>（toggle=已完成勾销；remove=用户放弃删除且未完成，对话与跟进时严禁把已放弃事项当成已完成）`,
     `- ${ctl} memory list | add --bucket <identity|preferences|proactive_rules> --text "<提炼结论>" --quote "<用户原话精确子串>" | remove --id <id>`,
     `- ${ctl} routine list | scratch-get --id <id> | scratch-set --id <id> --text "<便签>" | upsert [--id <id>] --title "<标题>" --prompt "<执行指令>" --cadence <daily|weekly|watch_mail|watch_workspace> [--time HH:MM] [--skip-if-scratch-empty true|false] [--notify-wechat true|false] | remove --id <id>`,
     `- ${ctl} confirm --kind <email_draft|calendar_create|reminder_create|alarm_create|shortcut_run|combo_plan|vault_http|vault_mcp|browser_action|wechat_ping|custom> --title "<动作标题>" [--account "<邮箱账号>"] [--recipient "<收件人>"] [--cc "<抄送>"] [--subject "<主题>"] [--start "<ISO>"] [--end "<ISO>"] [--fire-iso "<ISO>"] [--duration-seconds <秒>] [--shortcut-name "<捷径名>"] [--shortcut-input "<参数>"] [--secret-ref "<凭据别名>"] [--method "<HTTP方法>"] [--url "<相对路径或URL>"] [--tool-name "<MCP工具>"] [--browser-op "<navigate|tap|type>"] [--snapshot-id "<快照ID>"] [--index <元素编号>] [--text "<输入文本>"] [--press-enter true|false] [--args-json '<JSON>'] [--steps-json '<JSON数组>'] [--workspace "<工作区>"] [--body "<正文>"]`,
@@ -219,6 +219,9 @@ function isGoogleLiveInsight(insight, removedMsgIds) {
   return false;
 }
 const BUTLER_DELEGATE_RACE_MS = 1500;
+const REMINDER_LEDGER_MAX = 60;
+const REMINDER_DROP_SUPPRESS_MS = 10 * 60_000;
+const REMINDER_LEDGER_CONTEXT_WINDOW_MS = 72 * 3600_000;
 const ATTACHMENT_NAME_RE = /^att-[A-Za-z0-9_-]+\.(jpg|png|webp)$/;
 const isFixtureRoot = (root) => /\/output\/.*fixtures\//.test(String(root ?? ''));
 const INITIAL_RHYTHM = {
@@ -475,7 +478,28 @@ function formatEntityDelta(label, diff) {
   return parts.length ? `- ${label}变化：${parts.join('；')}` : null;
 }
 
-export function buildButlerSurfaceDelta(prevSnapshot, currSnapshot) {
+function formatReminderDelta(diff, reminderDispositions = {}) {
+  const parts = [];
+  if (diff.added.length) parts.push(`新增 ${JSON.stringify(diff.added)}`);
+  if (diff.updated.length) parts.push(`编辑更新 ${JSON.stringify(diff.updated)}`);
+  if (diff.removed.length) {
+    const completed = [];
+    const dropped = [];
+    const other = [];
+    for (const item of diff.removed) {
+      const disposition = reminderDispositions[item.id];
+      if (disposition === 'completed') completed.push(item);
+      else if (disposition === 'dropped') dropped.push(item);
+      else other.push(item);
+    }
+    if (completed.length) parts.push(`已完成勾销 ${JSON.stringify(completed)}`);
+    if (dropped.length) parts.push(`已放弃删除（未完成） ${JSON.stringify(dropped)}`);
+    if (other.length) parts.push(`已移除（来源同步，未确认完成） ${JSON.stringify(other)}`);
+  }
+  return parts.length ? `- 提醒变化：${parts.join('；')}` : null;
+}
+
+export function buildButlerSurfaceDelta(prevSnapshot, currSnapshot, { reminderDispositions = {} } = {}) {
   if (!prevSnapshot || !currSnapshot) return '';
   const wsDiff = diffStringList(prevSnapshot.workspaces, currSnapshot.workspaces);
   const wsParts = [];
@@ -488,7 +512,7 @@ export function buildButlerSurfaceDelta(prevSnapshot, currSnapshot) {
   const lines = [
     wsParts.length ? `- 授权工作区变化：${wsParts.join('；')}` : null,
     toolParts.length ? `- 手机端在线工具变化：${toolParts.join('；')}` : null,
-    formatEntityDelta('提醒', diffById(prevSnapshot.reminders, currSnapshot.reminders, 'text')),
+    formatReminderDelta(diffById(prevSnapshot.reminders, currSnapshot.reminders, 'text'), reminderDispositions),
     formatEntityDelta('在办工作会话', diffById(prevSnapshot.dossiers, currSnapshot.dossiers, 'title')),
     formatEntityDelta('周期例行', diffById(prevSnapshot.routines, currSnapshot.routines, 'title')),
   ].filter(Boolean);
@@ -512,6 +536,9 @@ function loadState(statePath) {
     dossiers: list(stored.dossiers).filter((item) => item?.id && !demoIds.has(item.id) && !owned(object(stored.droppedDossierIds), item.id))
       .map((item) => ({ ...item, checklist: [], status: item.status === 'run' ? 'wait' : item.status })),
     reminders: list(stored.reminders),
+    reminderLedger: list(stored.reminderLedger)
+      .filter((v) => v && typeof v === 'object' && typeof v.reminderId === 'string' && (v.disposition === 'completed' || v.disposition === 'dropped'))
+      .slice(0, REMINDER_LEDGER_MAX),
     memoryItems: Array.isArray(stored.memoryItems) ? stored.memoryItems : [
       ...list(stored.traits).filter((item) => item?.id && !demoMemoryIds.has(item.id)).map((item) => asMemory(item, 'trait')),
       ...list(stored.notes).filter((item) => item?.id && !demoMemoryIds.has(item.id)).map((item) => asMemory(item, 'note')),
@@ -2877,31 +2904,160 @@ export class DotBridgeStore extends EventEmitter {
     return token;
   }
 
-  manageReminder({ action, id, text, timeLabel, sourceLabel, eventKitIdentifier } = {}) {
+  #recordReminderDisposition(item, disposition, reason = null) {
+    if (!item || !item.id || (disposition !== 'completed' && disposition !== 'dropped')) return null;
+    const entry = {
+      id: idFor('rmlog'),
+      reminderId: item.id,
+      text: item.text || '',
+      timeLabel: item.timeLabel || '',
+      sourceLabel: item.sourceLabel || '提醒',
+      eventKitIdentifier: item.eventKitIdentifier || null,
+      disposition,
+      reason: sanitizeForMobileText(reason) || (disposition === 'dropped' ? 'user_dropped' : 'user_completed'),
+      at: new Date().toISOString(),
+    };
+    const prior = Array.isArray(this.state.reminderLedger) ? this.state.reminderLedger : [];
+    this.state.reminderLedger = [entry, ...prior].slice(0, REMINDER_LEDGER_MAX);
+    return entry.id;
+  }
+
+  getRecentReminderDispositions({ maxAgeMs = REMINDER_LEDGER_CONTEXT_WINDOW_MS, limit = 12, now = Date.now() } = {}) {
+    const activeIds = new Set(this.state.reminders.filter((r) => !r.done).map((r) => r.id));
+    const entries = Array.isArray(this.state.reminderLedger) ? this.state.reminderLedger : [];
+    const seen = new Set();
+    const completed = [];
+    const dropped = [];
+    for (const entry of entries) {
+      if (!entry?.reminderId || activeIds.has(entry.reminderId) || seen.has(entry.reminderId)) continue;
+      const atMs = Date.parse(entry.at);
+      if (!Number.isFinite(atMs) || now - atMs > maxAgeMs) continue;
+      seen.add(entry.reminderId);
+      const summary = {
+        id: entry.reminderId,
+        text: entry.text || '',
+        timeLabel: entry.timeLabel || '',
+        at: entry.at,
+      };
+      if (entry.disposition === 'completed' && completed.length < limit) {
+        completed.push(summary);
+      } else if (entry.disposition === 'dropped' && dropped.length < limit) {
+        dropped.push(summary);
+      }
+      if (completed.length >= limit && dropped.length >= limit) break;
+    }
+    return { completed, dropped };
+  }
+
+  #reminderDispositionMap() {
+    const map = {};
+    const entries = Array.isArray(this.state.reminderLedger) ? this.state.reminderLedger : [];
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i];
+      if (entry?.reminderId && (entry.disposition === 'completed' || entry.disposition === 'dropped')) {
+        map[entry.reminderId] = entry.disposition;
+      }
+    }
+    for (const item of this.state.reminders) {
+      if (item?.id && item.done) map[item.id] = 'completed';
+    }
+    return map;
+  }
+
+  manageReminder({ action, id, text, timeLabel, sourceLabel, eventKitIdentifier, dueTimestamp, clearDueDate, reason } = {}) {
     const reminders = this.state.reminders;
-    const index = reminders.findIndex((item) => item.id === id);
+    const op = action === 'edit' ? 'update' : action;
+    let index = reminders.findIndex((item) => item.id === id);
+    if (index < 0 && (op === 'update' || op === 'toggle' || op === 'remove')) {
+      const ekLookup = sanitizeForMobileText(eventKitIdentifier)
+        || (typeof id === 'string' && id.startsWith('eventkit-') ? id.slice('eventkit-'.length) : '');
+      if (ekLookup) index = reminders.findIndex((item) => item.eventKitIdentifier === ekLookup);
+    }
     let reminder;
     let undoToken = null;
-    if (action === 'add') {
+    if (op === 'add') {
       const clean = sanitizeForMobileText(text);
       if (!clean) throw new Error('请输入提醒内容');
       const identifier = sanitizeForMobileText(eventKitIdentifier) || null;
       reminder = identifier && reminders.find((item) => item.eventKitIdentifier === identifier);
       if (!reminder) {
+        const ts = timestampMs(dueTimestamp);
         reminder = {
           id: idFor('rem'), timeLabel: sanitizeForMobileText(timeLabel), text: clean,
           sourceLabel: sourceLabel === '随记' ? '随记' : '提醒', done: false, eventKitIdentifier: identifier,
+          ...(ts ? { dueTimestamp: ts } : {}),
         };
         reminders.push(reminder);
         undoToken = this.#undo({ kind: 'reminder', id: reminder.id, prior: null, next: reminder });
       }
-    } else if (action === 'toggle' || action === 'remove') {
+    } else if (op === 'update') {
       if (index < 0) throw new Error('未找到该提醒');
       const prior = reminders[index];
-      reminder = action === 'toggle' ? { ...prior, done: !prior.done } : null;
-      if (reminder) reminders[index] = reminder;
-      else reminders.splice(index, 1);
-      undoToken = this.#undo({ kind: 'reminder', id, prior, next: reminder, index });
+      const updated = { ...prior };
+      if (text !== undefined) {
+        const clean = sanitizeForMobileText(text);
+        if (!clean) throw new Error('请输入提醒内容');
+        updated.text = clean;
+      }
+      if (timeLabel !== undefined) {
+        updated.timeLabel = sanitizeForMobileText(timeLabel);
+      }
+      if (clearDueDate === true) {
+        delete updated.dueTimestamp;
+      } else if (dueTimestamp !== undefined) {
+        const ts = timestampMs(dueTimestamp);
+        if (ts) updated.dueTimestamp = ts;
+        else delete updated.dueTimestamp;
+      }
+      if (eventKitIdentifier !== undefined) {
+        updated.eventKitIdentifier = sanitizeForMobileText(eventKitIdentifier) || null;
+      }
+      reminders[index] = updated;
+      reminder = updated;
+      undoToken = this.#undo({ kind: 'reminder', id: prior.id, prior, next: updated, index });
+    } else if (op === 'toggle') {
+      if (index < 0) throw new Error('未找到该提醒');
+      const prior = reminders[index];
+      const nextDone = !prior.done;
+      reminder = { ...prior, done: nextDone };
+      reminders[index] = reminder;
+      let ledgerEntryId = null;
+      let removedLedgerEntries = null;
+      if (nextDone) {
+        ledgerEntryId = this.#recordReminderDisposition(prior, 'completed', reason || 'user_completed');
+      } else if (Array.isArray(this.state.reminderLedger)) {
+        removedLedgerEntries = this.state.reminderLedger.filter(
+          (entry) => entry.reminderId === prior.id && entry.disposition === 'completed',
+        );
+        if (removedLedgerEntries.length) {
+          this.state.reminderLedger = this.state.reminderLedger.filter(
+            (entry) => !(entry.reminderId === prior.id && entry.disposition === 'completed'),
+          );
+        }
+      }
+      undoToken = this.#undo({
+        kind: 'reminder',
+        id: prior.id,
+        prior,
+        next: reminder,
+        index,
+        ...(ledgerEntryId ? { ledgerEntryId } : {}),
+        ...(removedLedgerEntries?.length ? { removedLedgerEntries } : {}),
+      });
+    } else if (op === 'remove') {
+      if (index < 0) throw new Error('未找到该提醒');
+      const prior = reminders[index];
+      reminder = null;
+      reminders.splice(index, 1);
+      const ledgerEntryId = this.#recordReminderDisposition(prior, 'dropped', reason || 'user_dropped');
+      undoToken = this.#undo({
+        kind: 'reminder',
+        id: prior.id,
+        prior,
+        next: null,
+        index,
+        ...(ledgerEntryId ? { ledgerEntryId } : {}),
+      });
     } else {
       throw new Error('未知提醒操作');
     }
@@ -3005,12 +3161,23 @@ export class DotBridgeStore extends EventEmitter {
       if (index >= 0) array.splice(index, 1);
       if (entry.prior) array.splice(entry.index ?? 0, 0, entry.prior);
       if (entry.kind === 'memory') this.state.hiddenMemoryIds = this.state.hiddenMemoryIds.filter((id) => id !== entry.id);
+      if (entry.kind === 'reminder') {
+        if (entry.ledgerEntryId && Array.isArray(this.state.reminderLedger)) {
+          this.state.reminderLedger = this.state.reminderLedger.filter((item) => item.id !== entry.ledgerEntryId);
+        }
+        if (Array.isArray(entry.removedLedgerEntries) && entry.removedLedgerEntries.length) {
+          const merged = [...entry.removedLedgerEntries, ...(this.state.reminderLedger || [])];
+          merged.sort((a, b) => (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0));
+          this.state.reminderLedger = merged.slice(0, REMINDER_LEDGER_MAX);
+        }
+      }
     } else {
       return fail();
     }
     delete this.state.undoEntries[undoToken];
     delete this.#stage4Undos[undoToken];
     this.#saveState();
+    if (entry.kind === 'reminder') void this.#pushWidgetKitIfConfigured();
     return { ok: true, snapshot: this.getSnapshot() };
   }
 
@@ -3646,6 +3813,7 @@ export class DotBridgeStore extends EventEmitter {
     let surfaceBlock = '';
     if (needsFullSurface) {
       const ctl = `node "${BUTLER_CTL_PATH}"`;
+      const recentDispositions = this.getRecentReminderDispositions({ limit: 8 });
       surfaceBlock = [
         '<dot_butler_surface>',
         '你是用户在 DSH Dot 手机主会话的「小参谋 / 私人总管家」，像能干的 team leader 一样对最终结果端到端负责，绝不要说「我没有权限 / 请你自己在电脑或终端执行」。',
@@ -3658,6 +3826,12 @@ export class DotBridgeStore extends EventEmitter {
         deviceCapLine,
         `当前已授权工作区：${workspaceList.length ? workspaceList.join('；') : '暂无（若用户需要读本地文件再提示）'}`,
         `当前未完成提醒（${activeReminders.length}）：${JSON.stringify(activeReminders)}`,
+        ...(recentDispositions.completed.length
+          ? [`近期已完成勾销提醒（${recentDispositions.completed.length}）：${JSON.stringify(recentDispositions.completed)}`]
+          : []),
+        ...(recentDispositions.dropped.length
+          ? [`近期已放弃删除提醒（未完成，${recentDispositions.dropped.length}）：${JSON.stringify(recentDispositions.dropped)}`]
+          : []),
         `当前在办工作会话（${activeDossiers.length}）：${JSON.stringify(activeDossiers)}`,
         `当前周期例行（${routines.length}）：${JSON.stringify(routines)}`,
         ...(isFirstTurn ? ['本轮是该管家会话的首轮连接，请先理解长期记忆与上下文后再回应。'] : []),
@@ -3667,7 +3841,9 @@ export class DotBridgeStore extends EventEmitter {
         '</dot_butler_surface>',
       ].join('\n');
     } else {
-      surfaceBlock = buildButlerSurfaceDelta(prevSnapshot, surfaceSnapshot);
+      surfaceBlock = buildButlerSurfaceDelta(prevSnapshot, surfaceSnapshot, {
+        reminderDispositions: this.#reminderDispositionMap(),
+      });
     }
 
     let deviceLiveBlock = '';
@@ -3775,9 +3951,12 @@ export class DotBridgeStore extends EventEmitter {
       if (tool === 'reminder') {
         const action = String(args.action || 'list');
         if (action === 'list') {
+          const recent = this.getRecentReminderDispositions({ limit: args.includeHistory ? 30 : 12 });
           return {
             ok: true,
             reminders: this.state.reminders.filter((item) => !item.done).map((item) => publicReminder(item, new Date())),
+            recentlyCompleted: recent.completed,
+            recentlyDropped: recent.dropped,
           };
         }
         if (action === 'toggle' && typeof args.done === 'boolean') {
@@ -5116,7 +5295,12 @@ export class DotBridgeStore extends EventEmitter {
   async #runTurnTool(name, args, scope) {
     if (name === 'workspace_context') return this.#workspaceContext(args);
     if (name === 'manage_reminder' && args.action === 'list') {
-      return { reminders: this.state.reminders.filter((item) => !item.done) };
+      const recent = this.getRecentReminderDispositions({ limit: 12 });
+      return {
+        reminders: this.state.reminders.filter((item) => !item.done),
+        recentlyCompleted: recent.completed,
+        recentlyDropped: recent.dropped,
+      };
     }
     if (name === 'delegate_dsh_session' && args.action === 'list') {
       return { dossiers: this.getSnapshot().dossiers.filter(({ id, archived }) => !archived && this.canUseSessionInModel(id))
@@ -6538,15 +6722,24 @@ export class DotBridgeStore extends EventEmitter {
       if (shouldSyncReminders && (reminders !== undefined || !isAndroid || permissions?.reminders === false)) {
         const currentByIdentifier = new Map(this.state.reminders.filter((item) => item.eventKitIdentifier)
           .map((item) => [item.eventKitIdentifier, item]));
+        const dropCutoff = Date.now() - REMINDER_DROP_SUPPRESS_MS;
+        const recentlyDroppedEkIds = new Set(
+          (Array.isArray(this.state.reminderLedger) ? this.state.reminderLedger : [])
+            .filter((entry) => entry?.disposition === 'dropped' && entry.eventKitIdentifier && Date.parse(entry.at) >= dropCutoff)
+            .map((entry) => entry.eventKitIdentifier),
+        );
         const incoming = new Map();
         for (const pending of list(reminders)) {
           const identifier = sanitizeForMobileText(pending?.id || pending?.eventKitIdentifier);
           const text = sanitizeForMobileText(pending?.title || pending?.text);
-          if (!identifier || !text) continue;
+          if (!identifier || !text || recentlyDroppedEkIds.has(identifier)) continue;
           const prior = currentByIdentifier.get(identifier);
           const completed = pending.done === true || pending.done === 'true' ? true
             : pending.done === false || pending.done === 'false' ? false
             : Boolean(prior?.done);
+          if (completed && prior && !prior.done) {
+            this.#recordReminderDisposition(prior, 'completed', 'apple_reminders_completed');
+          }
           incoming.set(identifier, {
             id: prior?.id || appleItemId('ek-rm', identifier),
             timeLabel: sanitizeForMobileText(pending.dueLabel, prior?.timeLabel),
@@ -6800,11 +6993,15 @@ export class DotBridgeStore extends EventEmitter {
         }
       }
       const extraPath = `${BUTLER_BIN_DIR}:${path.join(os.homedir(), '.local/bin')}:/opt/homebrew/bin:${process.env.PATH || '/usr/bin:/bin'}`;
+      const recentReminderDispositions = context?.recentReminderDispositions || { completed: [], dropped: [] };
       const contextJson = JSON.stringify({
         mode: context?.mode || 'routine_read_only',
         triggerContext: context?.triggerContext || '',
         scheduleItems: list(context?.scheduleItems).slice(0, 40),
         reminders: list(context?.reminders).slice(0, 40),
+        ...(recentReminderDispositions.completed?.length || recentReminderDispositions.dropped?.length
+          ? { recentReminderDispositions }
+          : {}),
         dossiers: list(context?.dossiers).slice(0, 12),
         memoryItems: list(context?.memoryItems).slice(0, 20),
         openTrackingItems: list(context?.openTrackingItems).slice(0, 30),
@@ -6962,6 +7159,7 @@ export class DotBridgeStore extends EventEmitter {
             .map(({ id: dossierId, title, workspaceTitle, status }) => ({ id: dossierId, title, workspaceTitle, status })),
           reminders: this.state.reminders.filter((item) => !item.done).slice(0, 40)
             .map(({ id: reminderId, text, timeLabel }) => ({ id: reminderId, text, timeLabel })),
+          recentReminderDispositions: this.getRecentReminderDispositions({ limit: 10 }),
         }),
       );
       const current = this.state.routines.find((item) => item.id === id);
