@@ -77,6 +77,44 @@ test('unified fullBridge parity serves full dot-mobile-bridge routes and MCP CLI
   const mergeJson = await mergeRes.json();
   assert.equal(mergeJson.ok, true);
 
+  // Stage 25 unified parity: streaming file upload + GET roundtrip + memo archival
+  const sampleFileBytes = Buffer.from('# Stage 25 Parity\nPublic package upload test\n', 'utf8');
+  const uploadRes = await fetch(`${baseUrl}/api/attachments/upload`, {
+    method: 'POST',
+    headers: {
+      ...authHeaders,
+      'X-File-Name': encodeURIComponent('parity-doc.md'),
+      'Content-Type': 'text/markdown',
+    },
+    body: sampleFileBytes,
+  });
+  assert.equal(uploadRes.status, 200);
+  const uploadJson = await uploadRes.json();
+  assert.equal(uploadJson.ok, true);
+  assert.equal(uploadJson.attachment.displayName, 'parity-doc.md');
+
+  const getUploaded = await fetch(`${baseUrl}${uploadJson.attachment.previewUrl}`, { headers: authHeaders });
+  assert.equal(getUploaded.status, 200);
+  assert.deepEqual(Buffer.from(await getUploaded.arrayBuffer()), sampleFileBytes);
+
+  const memoCmdRes = await fetch(`${baseUrl}/api/command`, {
+    method: 'POST',
+    headers: {
+      ...authHeaders,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      text: '公开包文件归档测试',
+      source: 'share_extension',
+      confirmTierC: 'memo',
+      attachments: [uploadJson.attachment],
+    }),
+  });
+  assert.equal(memoCmdRes.status, 200);
+  const memoCmdJson = await memoCmdRes.json();
+  assert.equal(memoCmdJson.ok, true);
+  assert.match(memoCmdJson.reply, /parity-doc\.md/);
+
   const cliVersion = execFileSync(
     process.execPath,
     [path.resolve('src/mobile-bridge/bin/dot-iphone-mcp.mjs'), '--version'],

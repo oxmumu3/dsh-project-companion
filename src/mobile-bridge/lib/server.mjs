@@ -22,7 +22,7 @@ import { deriveRendezvousMaterial, publishPinBootstrapBeacon, publishRendezvousB
 import { ensureCloudflaredBinary, findCloudflaredBinary, startQuickTunnel } from './tunnel.mjs';
 import { DeviceToolHub, READ_ONLY_BLOCKED_DEVICE_TOOLS } from './device-tool-hub.mjs';
 import { DotBridgeStore, sanitizeForMobileText } from './dot-store.mjs';
-import { streamAttachmentResponse } from './media-inbox.mjs';
+import { MAX_UPLOAD_ATTACHMENT_BYTES, streamAttachmentResponse } from './media-inbox.mjs';
 
 const { version } = createRequire(import.meta.url)('../../../package.json');
 
@@ -33,7 +33,7 @@ function sendJson(res, status, payload, req = null) {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-File-Name, X-Attachment-Kind, X-Source-Tag',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   };
   if (raw.length >= 1024 && /\bgzip\b/.test(acceptEncoding)) {
@@ -337,7 +337,7 @@ export function createDotMobileServer({
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+        'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-File-Name, X-Attachment-Kind, X-Source-Tag',
         'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
       });
       res.end();
@@ -638,6 +638,45 @@ export function createDotMobileServer({
           sseClients.delete(res);
           deviceToolHub.unregisterClient(clientId, res);
         });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/attachments/upload') {
+        const rawHeaderName = String(req.headers['x-file-name'] || '').trim();
+        let decodedHeaderName = rawHeaderName;
+        if (rawHeaderName) {
+          try {
+            decodedHeaderName = decodeURIComponent(rawHeaderName);
+          } catch {
+            decodedHeaderName = rawHeaderName;
+          }
+        }
+        const rawFileName = decodedHeaderName || urlObj.searchParams.get('fileName') || 'attachment.bin';
+        const kind = String(req.headers['x-attachment-kind'] || urlObj.searchParams.get('kind') || 'auto').trim();
+        const rawMime = String(req.headers['content-type'] || urlObj.searchParams.get('mimeType') || '').split(';')[0].trim();
+        const mimeType = rawMime === 'application/octet-stream' && urlObj.searchParams.get('mimeType')
+          ? String(urlObj.searchParams.get('mimeType')).split(';')[0].trim()
+          : rawMime;
+        const sourceTag = String(req.headers['x-source-tag'] || urlObj.searchParams.get('sourceTag') || 'mobile_upload').trim();
+        const contentLen = Number(req.headers['content-length']);
+        if (Number.isFinite(contentLen) && contentLen > MAX_UPLOAD_ATTACHMENT_BYTES) {
+          req.resume();
+          sendJson(res, 413, { ok: false, error: '单个文件需小于 50MB' });
+          return;
+        }
+        try {
+          const attachment = await store.ingestUploadedAttachmentStream({
+            stream: req,
+            fileName: rawFileName,
+            kind,
+            mimeType,
+            sourceTag,
+          });
+          sendJson(res, 200, { ok: true, attachment }, req);
+        } catch (err) {
+          const status = Number.isInteger(err?.statusCode) ? err.statusCode : 400;
+          sendJson(res, status, { ok: false, error: sanitizeForMobileText(err?.message, '附件上传失败') });
+        }
         return;
       }
 

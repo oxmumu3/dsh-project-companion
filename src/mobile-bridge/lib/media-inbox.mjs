@@ -5,6 +5,7 @@ import { ensureSecureDir } from './config.mjs';
 import { publishPrivateFile, readOptional, within } from './dsh-storage.mjs';
 
 export const MAX_INBOX_ATTACHMENT_BYTES = 200 * 1024 * 1024;
+export const MAX_UPLOAD_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 export const ATTACHMENT_FILE_RE = /^att-[A-Za-z0-9_-]+\.([a-z0-9]{1,12})$/i;
 
 const EXT_MEDIA_MAP = new Map([
@@ -48,6 +49,32 @@ const EXT_MEDIA_MAP = new Map([
   ['pages', { kind: 'file', mimeType: 'application/vnd.apple.pages' }],
   ['numbers', { kind: 'file', mimeType: 'application/vnd.apple.numbers' }],
   ['key', { kind: 'file', mimeType: 'application/vnd.apple.keynote' }],
+  ['doc', { kind: 'file', mimeType: 'application/msword' }],
+  ['xls', { kind: 'file', mimeType: 'application/vnd.ms-excel' }],
+  ['ppt', { kind: 'file', mimeType: 'application/vnd.ms-powerpoint' }],
+  ['epub', { kind: 'file', mimeType: 'application/epub+zip' }],
+  ['ics', { kind: 'file', mimeType: 'text/calendar; charset=utf-8' }],
+  ['vcf', { kind: 'file', mimeType: 'text/vcard; charset=utf-8' }],
+  ['log', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['py', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['js', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['mjs', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['cjs', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['ts', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['tsx', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['jsx', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['swift', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['kt', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['go', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['rs', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['java', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['c', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['cpp', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['h', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['sh', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['sql', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['toml', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
+  ['ini', { kind: 'file', mimeType: 'text/plain; charset=utf-8' }],
   // Archives & packages
   ['zip', { kind: 'file', mimeType: 'application/zip' }],
   ['tar', { kind: 'file', mimeType: 'application/x-tar' }],
@@ -187,6 +214,220 @@ export function ingestLocalAttachment({
     ...(cleanDuration ? { durationSec: cleanDuration } : {}),
     ...(cleanSourceTag ? { sourceTag: cleanSourceTag } : {}),
   };
+}
+
+function finalizeUploadedAttachment({
+  stateDir,
+  classified,
+  safeDisplayName,
+  id,
+  fileName,
+  sizeBytes,
+  sourceTag,
+}) {
+  const cleanSourceTag = String(sourceTag || '').trim().slice(0, 48);
+  const absPath = path.join(stateDir, 'attachments', fileName);
+  const meta = {
+    id,
+    kind: classified.kind,
+    mimeType: classified.mimeType,
+    fileName,
+    displayName: safeDisplayName,
+    sizeBytes,
+    ...(cleanSourceTag ? { sourceTag: cleanSourceTag } : {}),
+    createdAt: new Date().toISOString(),
+  };
+  publishPrivateFile(stateDir, `${absPath}.meta.json`, JSON.stringify(meta, null, 2));
+
+  return {
+    id,
+    kind: classified.kind,
+    mimeType: classified.mimeType,
+    fileName,
+    displayName: safeDisplayName,
+    sizeBytes,
+    previewUrl: `/api/attachments/${fileName}`,
+    downloadUrl: `/api/attachments/${fileName}?download=1`,
+    ...(cleanSourceTag ? { sourceTag: cleanSourceTag } : {}),
+  };
+}
+
+/**
+ * Persist an uploaded Buffer into <stateDir>/attachments/ with 0600 permissions
+ * and return sanitized attachment metadata containing zero host paths.
+ */
+export function ingestUploadedAttachmentBuffer({
+  stateDir,
+  bytes,
+  fileName = 'attachment.bin',
+  kind = 'auto',
+  mimeType = '',
+  sourceTag = 'mobile_upload',
+  maxBytes = MAX_UPLOAD_ATTACHMENT_BYTES,
+} = {}) {
+  if (!stateDir) throw new Error('stateDir is required');
+  if (!Buffer.isBuffer(bytes) || bytes.length === 0) {
+    const err = new Error('上传文件内容为空');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (bytes.length > maxBytes) {
+    const err = new Error(`单个文件需小于 ${Math.round(maxBytes / (1024 * 1024))}MB`);
+    err.statusCode = 413;
+    throw err;
+  }
+
+  const classified = classifyMediaFile(fileName, kind, mimeType);
+  const safeDisplayName = sanitizeDisplayName(fileName, classified.ext);
+  const id = `att-${crypto.randomUUID()}`;
+  const storedFileName = `${id}.${classified.ext}`;
+  const attachmentsDir = path.join(stateDir, 'attachments');
+  ensureSecureDir(attachmentsDir);
+
+  const absPath = path.join(attachmentsDir, storedFileName);
+  const tmpPath = path.join(attachmentsDir, `.tmp-${crypto.randomUUID()}.${classified.ext}`);
+  try {
+    fs.writeFileSync(tmpPath, bytes, { mode: 0o600 });
+    fs.chmodSync(tmpPath, 0o600);
+    fs.renameSync(tmpPath, absPath);
+  } finally {
+    fs.rmSync(tmpPath, { force: true });
+  }
+
+  return finalizeUploadedAttachment({
+    stateDir,
+    classified,
+    safeDisplayName,
+    id,
+    fileName: storedFileName,
+    sizeBytes: bytes.length,
+    sourceTag,
+  });
+}
+
+/**
+ * Stream an HTTP/Readable upload directly to <stateDir>/attachments/ with 0600 permissions
+ * and zero full-file memory buffering, enforcing maxBytes and returning sanitized metadata.
+ */
+export async function ingestUploadedAttachmentStream({
+  stateDir,
+  stream,
+  fileName = 'attachment.bin',
+  kind = 'auto',
+  mimeType = '',
+  sourceTag = 'mobile_upload',
+  maxBytes = MAX_UPLOAD_ATTACHMENT_BYTES,
+} = {}) {
+  if (!stateDir) throw new Error('stateDir is required');
+  if (!stream || typeof stream.on !== 'function') {
+    const err = new Error('上传流无效');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const classified = classifyMediaFile(fileName, kind, mimeType);
+  const safeDisplayName = sanitizeDisplayName(fileName, classified.ext);
+  const id = `att-${crypto.randomUUID()}`;
+  const storedFileName = `${id}.${classified.ext}`;
+  const attachmentsDir = path.join(stateDir, 'attachments');
+  ensureSecureDir(attachmentsDir);
+
+  const absPath = path.join(attachmentsDir, storedFileName);
+  const tmpPath = path.join(attachmentsDir, `.tmp-${crypto.randomUUID()}.${classified.ext}`);
+  const writeStream = fs.createWriteStream(tmpPath, { flags: 'wx', mode: 0o600 });
+
+  let sizeBytes = 0;
+  let settled = false;
+  let streamEnded = false;
+
+  try {
+    await new Promise((resolve, reject) => {
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        try { stream.unpipe?.(writeStream); } catch {}
+        try { stream.destroy?.(); } catch {}
+        try { writeStream.destroy(); } catch {}
+        reject(err);
+      };
+
+      stream.on('data', (chunk) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        sizeBytes += buf.length;
+        if (sizeBytes > maxBytes) {
+          const err = new Error(`单个文件需小于 ${Math.round(maxBytes / (1024 * 1024))}MB`);
+          err.statusCode = 413;
+          fail(err);
+          return;
+        }
+        if (!writeStream.write(buf)) {
+          stream.pause?.();
+        }
+      });
+
+      writeStream.on('drain', () => {
+        if (!settled) stream.resume?.();
+      });
+
+      stream.on('end', () => {
+        streamEnded = true;
+        if (!settled) writeStream.end();
+      });
+
+      stream.on('aborted', () => {
+        if (!settled && !streamEnded) {
+          const err = new Error('上传连接意外中断');
+          err.statusCode = 400;
+          fail(err);
+        }
+      });
+
+      stream.on('close', () => {
+        if (!settled && !streamEnded) {
+          const err = new Error('上传连接未完成即关闭');
+          err.statusCode = 400;
+          fail(err);
+        }
+      });
+
+      stream.on('error', (err) => {
+        if (!err.statusCode) err.statusCode = 400;
+        fail(err);
+      });
+
+      writeStream.on('error', (err) => {
+        fail(err);
+      });
+
+      writeStream.on('finish', () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      });
+    });
+
+    if (sizeBytes <= 0) {
+      const err = new Error('上传文件内容为空');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    fs.chmodSync(tmpPath, 0o600);
+    fs.renameSync(tmpPath, absPath);
+
+    return finalizeUploadedAttachment({
+      stateDir,
+      classified,
+      safeDisplayName,
+      id,
+      fileName: storedFileName,
+      sizeBytes,
+      sourceTag,
+    });
+  } finally {
+    fs.rmSync(tmpPath, { force: true });
+  }
 }
 
 /**
