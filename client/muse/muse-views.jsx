@@ -61,7 +61,7 @@ export function createMuseViews(React) {
   function MuseColophonFooter({tab}) {
     const stageClass = tab === 'today' ? 'muse-stage' : 'muse-stage-narrow';
     return h('footer', {className: `${stageClass} muse-colophon`, 'data-muse-colophon': true},
-      h('span', {className: 'muse-colophon-meta'}, 'DSH Dot v0.45.5 · MIT 开源'),
+      h('span', {className: 'muse-colophon-meta'}, 'DSH Dot v0.45.6 · MIT 开源'),
       h('nav', {className: 'muse-colophon-links', 'aria-label': '项目公开链接'},
         h('a', {className: 'muse-colophon-link', href: 'https://github.com/oxmumu3/dsh-project-companion', target: '_blank', rel: 'noopener noreferrer'}, 'GitHub 开源页'),
         h('span', {'aria-hidden': true}, '·'),

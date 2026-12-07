@@ -419,6 +419,7 @@ export async function runLocalChiefWake({
       : parseChiefOutput(res?.replyText, '参谋新报');
     return {
       ...parsed,
+      wakeId: ephemeralId,
       ...(stagedWidgets.length && parsed.action === 'notify' ? { widgets: stagedWidgets } : {}),
       ...(structuredRaw ? { structured: true } : {}),
       privacyScope: 'local',
@@ -867,6 +868,7 @@ export async function runGoogleChiefWake({
     ...fencedEvents,
   ].filter(Boolean).join('\n');
 
+  const wakeId = `google-wake-${randomUUID().slice(0, 12)}`;
   const chiefResponseSink = { value: null };
   const widgets = [];
   const allowStageAction = typeof stageActionFn === 'function';
@@ -896,6 +898,7 @@ export async function runGoogleChiefWake({
   if (parsed.action !== 'notify') return { action: 'silent', ...(chiefResponseSink.value ? { structured: true } : {}) };
   return {
     ...parsed,
+    wakeId,
     ...(widgets.length ? { widgets } : {}),
     ...(chiefResponseSink.value ? { structured: true } : {}),
     privacyScope: 'google_isolated',

@@ -34,7 +34,7 @@ function sendJson(res, status, payload, req = null) {
     'Cache-Control': 'no-store',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-File-Name, X-Attachment-Kind, X-Source-Tag',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
   };
   if (raw.length >= 1024 && /\bgzip\b/.test(acceptEncoding)) {
     const gz = gzipSync(raw, { level: 6 });
@@ -92,6 +92,101 @@ function readOperationId(value) {
   if (value == null) return null;
   if (typeof value !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(value)) throw new Error('请求标识无效');
   return value;
+}
+
+const LOOPBACK_ONLY_ROUTES = new Set([
+  '/api/mcp/device-call',
+  '/api/butler/tool',
+  '/api/inbox/push',
+]);
+
+const REMOTE_MOBILE_EXACT_ROUTES = Object.freeze({
+  GET: new Set([
+    '/api/health',
+    '/api/bootstrap',
+    '/api/events',
+    '/api/safari/workspaces',
+    '/api/sessions',
+    '/api/cross-agent/sessions',
+    '/api/onboarding/proposals',
+    '/api/outputs/archive',
+    '/api/micro-cards',
+    '/api/diagnostics/delegation-ledger',
+    '/api/connectors',
+    '/api/connectors/super-productivity',
+    '/api/workers/status',
+    '/api/actions/pending',
+    '/api/device/capabilities',
+  ]),
+  POST: new Set([
+    '/api/pair',
+    '/api/pair/request-pin',
+    '/api/attachments/upload',
+    '/api/onboarding/accept-proposal',
+    '/api/micro-cards/propose',
+    '/api/sessions',
+    '/api/schedule/create',
+    '/api/connectors/toggle',
+    '/api/connectors/super-productivity',
+    '/api/reminders',
+    '/api/today/act',
+    '/api/undo',
+    '/api/command',
+    '/api/chat/stream',
+    '/api/widgets/act',
+    '/api/routines',
+    '/api/proactive/tick',
+    '/api/proactive/settings',
+    '/api/proactive/insight',
+    '/api/proactive/dream',
+    '/api/messages/read',
+    '/api/presence',
+    '/api/health/background/dismiss',
+    '/api/push/register',
+    '/api/memory/traits',
+    '/api/memory/items',
+    '/api/memory/notes',
+    '/api/apple/sync',
+    '/api/device/sync',
+    '/api/device/capabilities',
+    '/api/device/tool-result',
+    '/api/rhythm',
+    '/api/offline/flush',
+    '/api/solo/merge',
+  ]),
+});
+
+const REMOTE_MOBILE_PATTERN_ROUTES = Object.freeze([
+  { methods: new Set(['GET', 'HEAD']), pattern: /^\/api\/attachments\/[^/]+$/ },
+  { methods: new Set(['GET']), pattern: /^\/api\/outputs\/[^/]+$/ },
+  { methods: new Set(['GET']), pattern: /^\/api\/sessions\/[^/]+$/ },
+  { methods: new Set(['GET']), pattern: /^\/api\/actions\/[^/]+$/ },
+  { methods: new Set(['POST']), pattern: /^\/api\/cross-agent\/sessions\/[^/]+\/(dismiss|handoff)$/ },
+  { methods: new Set(['POST']), pattern: /^\/api\/micro-cards\/[^/]+\/(refresh|pin|approve|status|share-wechat)$/ },
+  { methods: new Set(['DELETE']), pattern: /^\/api\/micro-cards\/[^/]+$/ },
+  { methods: new Set(['POST']), pattern: /^\/api\/sessions\/[^/]+\/(control|questions\/answer)$/ },
+  { methods: new Set(['POST']), pattern: /^\/api\/dossiers\/[^/]+\/(steer|act)$/ },
+  { methods: new Set(['POST']), pattern: /^\/api\/actions\/[^/]+\/confirm$/ },
+]);
+
+export function isAllowedRemoteMobileRoute(method, pathname) {
+  const m = String(method || '').toUpperCase();
+  const p = String(pathname || '');
+  if (!p || p.includes('\0') || p.includes('\\') || /(^|\/)\.\.(\/|$)/.test(p) || /%2e/i.test(p)) {
+    return false;
+  }
+  let decoded = p;
+  try {
+    decoded = decodeURIComponent(p);
+  } catch {
+    return false;
+  }
+  if (decoded.includes('\0') || decoded.includes('\\') || /(^|\/)(\.\.|\.)(\/|$)/.test(decoded)) {
+    return false;
+  }
+  if (LOOPBACK_ONLY_ROUTES.has(p)) return false;
+  if (REMOTE_MOBILE_EXACT_ROUTES[m]?.has(p)) return true;
+  return REMOTE_MOBILE_PATTERN_ROUTES.some((entry) => entry.methods.has(m) && entry.pattern.test(p));
 }
 
 function safeTimingEqualString(a, b) {
@@ -338,7 +433,7 @@ export function createDotMobileServer({
       res.writeHead(204, {
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-File-Name, X-Attachment-Kind, X-Source-Tag',
-        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+        'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
       });
       res.end();
       return;
@@ -346,6 +441,17 @@ export function createDotMobileServer({
 
     const urlObj = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
     const pathname = urlObj.pathname;
+
+    if (!isStrictLoopbackRequest(req)) {
+      if (LOOPBACK_ONLY_ROUTES.has(pathname)) {
+        sendJson(res, 403, { ok: false, code: 'loopback_only', error: 'Forbidden: loopback only' }, req);
+        return;
+      }
+      if (!isAllowedRemoteMobileRoute(req.method, pathname)) {
+        sendJson(res, 404, { ok: false, code: 'route_not_allowed_remote', error: 'Not Found' }, req);
+        return;
+      }
+    }
 
     try {
       // Public unauthenticated health probe (never exposes secrets)

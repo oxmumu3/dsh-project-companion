@@ -261,6 +261,17 @@ export function sanitizeForMobileText(input, fallback = '') {
   return text || fallback;
 }
 
+export function normalizeVisibleReplyFingerprint(input) {
+  if (typeof input !== 'string') return '';
+  return input
+    .normalize('NFKC')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+    .replace(/[.。!！?？…]+$/u, '')
+    .trim();
+}
+
 function cleanPublicValue(value) {
   if (typeof value === 'string') return stripForbiddenMarkdown(value);
   if (Array.isArray(value)) return value.map(cleanPublicValue);
@@ -1089,6 +1100,7 @@ export class DotBridgeStore extends EventEmitter {
   #steeringWorkerIds = new Set();
   #chiefWakeResponses = new Map();
   #chiefWakeWidgets = new Map();
+  #deliveredRunVisibleIds = new Map();
   #workerStallTimeoutMs = 5 * 60_000;
   #workerErrorStreakThreshold = 3;
   desktopPendingInputs = [];
@@ -2038,6 +2050,8 @@ export class DotBridgeStore extends EventEmitter {
 
   async deliverProactiveOutreach({
     id = null,
+    runId = null,
+    allowRecentDuplicate = false,
     title = '参谋新报',
     text = '',
     surface = 'card',
@@ -2067,6 +2081,32 @@ export class DotBridgeStore extends EventEmitter {
     const cleanText = sanitizeForMobileMarkdown(text || fallbackAttachmentText) || fallbackAttachmentText;
     if (!cleanText) return { ok: false, skipped: 'empty' };
     const cleanTitle = sanitizeForMobileText(title, '参谋新报').slice(0, 32);
+    const cleanTitleFingerprint = normalizeVisibleReplyFingerprint(cleanTitle);
+    const cleanRunId = runId != null ? String(runId).trim() : '';
+    const visibleFingerprint = normalizeVisibleReplyFingerprint(cleanText);
+    if (cleanRunId && this.#deliveredRunVisibleIds.has(cleanRunId)) {
+      const prev = this.#deliveredRunVisibleIds.get(cleanRunId);
+      return { ok: true, deduplicated: true, reason: 'duplicate_visible_in_run', messageId: prev.messageId };
+    }
+    const nowMs = new Date(now).getTime();
+    const resolvedScope = privacyScope === 'google_isolated' ? 'google_isolated' : 'local';
+    if (!allowRecentDuplicate && visibleFingerprint && Number.isFinite(nowMs)) {
+      const recentDuplicate = (this.state.messages || [])
+        .slice(-5)
+        .reverse()
+        .find((m) => {
+          if (!m || m.role !== 'assistant' || m.proactive !== true) return false;
+          if ((m.privacyScope === 'google_isolated' ? 'google_isolated' : 'local') !== resolvedScope) return false;
+          if ((m.attachments?.length || 0) !== cleanAttachments.length) return false;
+          const ts = Date.parse(m.createdAt || '');
+          if (!Number.isFinite(ts) || Math.abs(nowMs - ts) > 120_000) return false;
+          return normalizeVisibleReplyFingerprint(m.proactiveTitle || '') === cleanTitleFingerprint
+            && normalizeVisibleReplyFingerprint(m.text) === visibleFingerprint;
+        });
+      if (recentDuplicate) {
+        return { ok: true, deduplicated: true, reason: 'duplicate_visible_recent', messageId: recentDuplicate.id };
+      }
+    }
     const resolvedSurface = surface === 'whisper' ? 'whisper' : 'card';
     const cleanReplies = Array.isArray(quickReplies)
       ? quickReplies.map((r) => sanitizeForMobileText(r)).filter(Boolean).slice(0, 3)
@@ -2090,6 +2130,17 @@ export class DotBridgeStore extends EventEmitter {
       ...(privacyScope === 'google_isolated' ? { privacyScope: 'google_isolated' } : {}),
     };
     this.state.messages.push(msg);
+    if (cleanRunId) {
+      this.#deliveredRunVisibleIds.set(cleanRunId, { messageId, fingerprint: visibleFingerprint, ts: nowMs });
+      if (this.#deliveredRunVisibleIds.size > 200) {
+        const oldestKey = this.#deliveredRunVisibleIds.keys().next().value;
+        if (oldestKey !== undefined) this.#deliveredRunVisibleIds.delete(oldestKey);
+      }
+    }
+    if (this.#activeButlerScope && visibleFingerprint) {
+      this.#activeButlerScope.deliveredVisibleFingerprints?.add(visibleFingerprint);
+      this.#activeButlerScope.deliveredMessageIds?.push(messageId);
+    }
     const previewBody = sanitizeForMobileText(cleanText, '打开 Dot 查看新报').slice(0, 140);
     this.state.latestProactivePing = {
       id: idFor('ping'),
@@ -3449,7 +3500,12 @@ export class DotBridgeStore extends EventEmitter {
 
   recordChiefWakeResponse(wakeId, payload) {
     if (!wakeId || !payload || typeof payload !== 'object') return false;
-    this.#chiefWakeResponses.set(String(wakeId), payload);
+    const key = String(wakeId);
+    const existing = this.#chiefWakeResponses.get(key);
+    if (existing && existing.action === 'notify') {
+      return false;
+    }
+    this.#chiefWakeResponses.set(key, payload);
     return true;
   }
 
@@ -4270,14 +4326,14 @@ export class DotBridgeStore extends EventEmitter {
       if (tool === 'respond') {
         const wakeId = String(args.wakeId || '').trim();
         if (!wakeId) return { ok: false, status: 400, error: '缺少 wakeId（仅主动唤醒会话可用）' };
-        this.recordChiefWakeResponse(wakeId, {
+        const recorded = this.recordChiefWakeResponse(wakeId, {
           action: args.action,
           surface: args.surface,
           title: args.title,
           text: args.text,
           quickReplies: args.quickReplies,
         });
-        return { ok: true, recorded: true, wakeId };
+        return { ok: true, recorded: Boolean(recorded), ...(recorded ? {} : { deduplicated: true }), wakeId };
       }
 
       if (tool === 'verify_brief') {
@@ -5863,7 +5919,17 @@ export class DotBridgeStore extends EventEmitter {
         createdAt: userMessage.createdAt,
         ...(storedAttachments.length ? { attachments: storedAttachments.map(publicAttachment) } : {}),
       };
-      const scope = { sessionId, userMessage, widgets: [], artifactIds: new Set(), createdArtifactIds: new Set(), briefCard: null, onEvent: send };
+      const scope = {
+        sessionId,
+        userMessage,
+        widgets: [],
+        artifactIds: new Set(),
+        createdArtifactIds: new Set(),
+        deliveredVisibleFingerprints: new Set(),
+        deliveredMessageIds: [],
+        briefCard: null,
+        onEvent: send,
+      };
       let turn;
       let persistMessages = !isSelfCheck;
       let ranNativeRuntime = false;
@@ -6157,12 +6223,25 @@ export class DotBridgeStore extends EventEmitter {
           || '这轮暂时没有回复。');
       const tier = widgets?.some((widget) => widget.kind === 'action_confirm') ? 'tier_c'
         : (scope.artifactIds.size || (!sessionId && briefCard)) ? 'tier_b' : 'chat';
-      const assistant = pureRuntimeFailure ? null : stampedMessage('assistant', reply, {
+      const replyFingerprint = normalizeVisibleReplyFingerprint(reply);
+      const deduplicatedVisibleReply = Boolean(
+        replyFingerprint
+        && scope.deliveredVisibleFingerprints?.has(replyFingerprint)
+        && !widgets?.length
+        && !briefCard
+      );
+      const assistant = (pureRuntimeFailure || deduplicatedVisibleReply) ? null : stampedMessage('assistant', reply, {
         tier, widgets, toolSteps, briefCard,
         ...(turnPrivacyScope ? { privacyScope: turnPrivacyScope } : {}),
       });
       if (pureRuntimeFailure) {
         if (userMessageAppended) this.#removeSessionMessage(sessionId, userMessage.id);
+      } else if (deduplicatedVisibleReply) {
+        if (appendNativeUserMessage) this.#appendSessionMessage(sessionId, userMessage);
+        const deliveredId = scope.deliveredMessageIds?.at(-1);
+        if (!sessionId && !turnPrivacyScope && turn?.ok !== false && deliveredId) {
+          this.state.butlerLastSyncedMessageId = deliveredId;
+        }
       } else if (persistMessages && assistant) {
         if (appendNativeUserMessage) this.#appendSessionMessage(sessionId, userMessage);
         this.#appendSessionMessage(sessionId, assistant);
@@ -6179,6 +6258,7 @@ export class DotBridgeStore extends EventEmitter {
       }
       const receipt = {
         ok: !ranNativeRuntime || turn.ok !== false, tier, reply, sessionId, dossierId, toolSteps, widgets, briefCard,
+        ...(deduplicatedVisibleReply ? { deduplicatedVisibleReply: true } : {}),
         ...(ranNativeRuntime && turn.ok === false ? { error: runtimeError || reply, ...(turn.code ? { code: turn.code } : {}) } : {}),
         ...(operationId ? { operationId } : {}),
         undoToken: scope.undoToken || null, tierCProposal: null,
@@ -7301,6 +7381,8 @@ export class DotBridgeStore extends EventEmitter {
           }, null));
         }
         await this.deliverProactiveOutreach({
+          ...(source !== 'manual' && execKey ? { runId: execKey } : {}),
+          ...(source === 'manual' ? { allowRecentDuplicate: true } : {}),
           title: parsed.title || current.title,
           text: `「${current.title}」\n${lastReceipt}`,
           surface: 'card',

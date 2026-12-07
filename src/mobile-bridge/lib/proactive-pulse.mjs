@@ -607,6 +607,7 @@ export function createStage4ProactivePulse({
       }
       const res = await deliverProactiveMessage({
         ...delivery.message,
+        ...(delivery.runId ? { runId: delivery.runId } : {}),
         strongPush: allowStrongPush,
         urgent: Boolean(delivery.urgent),
         now: nowInstant,
@@ -730,6 +731,7 @@ export function createStage4ProactivePulse({
     await deliverChiefOutreach({
       readerSources,
       urgent,
+      ...(outcome.wakeId ? { runId: outcome.wakeId } : {}),
       ...(quietGate.gated ? { deliverAt: quietGate.deliverAt, reason: 'quiet_hours' } : {}),
       strong: outcome.strong !== false,
       message: {
