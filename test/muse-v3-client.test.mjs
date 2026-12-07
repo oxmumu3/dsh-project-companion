@@ -1173,3 +1173,28 @@ test('V3.2 projects microCards with Semver badge split, Stage 4 timed/untimed ag
   await findAll(tree, n => n.props?.['data-muse-micro-refresh'] === 'dsh-ecosystem-radar')[0].props.onClick();
   assert.deepEqual(calls.at(-1), {action: 'micro_card_act', id: 'dsh-ecosystem-radar', operation: 'refresh'});
 });
+
+test('threads ledger keeps uniform Regular editorial serif titles and category-header-only dividers', async t => {
+  const {createMuseViews} = await loadMuseViews(t);
+  const {React, expand} = runtime();
+  const {MuseWorkbench} = createMuseViews(React);
+  const model = buildMuseViewModel({
+    muse: {
+      dossiers: [
+        {id: 'd1', title: '12-04 林峰：DeepSeek生态产品经', workspaceTitle: 'Agent', state: 'run', whyHere: '先拆两件事'},
+        {id: 'd2', title: '询问插件来源及移除方法？', workspaceTitle: 'Agent', state: 'run', whyHere: '已帮你关掉'},
+        {id: 'd3', title: '起草上线复盘文章提纲，并补充跨端联调体验说明', workspaceTitle: 'writing system', state: 'needs_you', whyHere: '可直接验收'},
+      ],
+    },
+  });
+  const tree = expand(React.createElement(MuseWorkbench, {model, tab: 'threads'}));
+  const titles = findAll(tree, n => hasClass(n, 'muse-thread-title'));
+  assert.equal(titles.length, 3);
+  for (const titleNode of titles) {
+    assert.equal(titleNode.props.className, 'muse-thread-title');
+  }
+  const css = await fs.readFile(new URL('../client/muse/muse.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(css, /\.is-conversational/);
+  assert.match(css, /\.muse-session-group\s*>\s*:is\(h2,\s*h3\)\s*\{[^}]*border-bottom:\s*1px solid var\(--dot-line\)/);
+  assert.match(css, /\.muse-session-row\s*\{[^}]*border-bottom:\s*0/);
+});

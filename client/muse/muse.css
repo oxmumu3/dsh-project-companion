@@ -1018,7 +1018,9 @@
 }
 
 .muse-more-disclosure {
-  margin-top: 8px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--dot-line);
   font-size: 12px;
   color: var(--dot-muted);
 }
@@ -1030,7 +1032,7 @@
 }
 
 .muse-session-group {
-  margin-bottom: 18px;
+  margin-bottom: 24px;
 }
 
 .muse-session-group > :is(h2, h3) {
@@ -1044,8 +1046,8 @@
   display: flex;
   align-items: center;
   gap: 16px;
-  padding: 10px 0;
-  border-bottom: 1px solid var(--dot-line);
+  padding: 12px 0;
+  border-bottom: 0;
 }
 
 .pc_dot_muse .muse-session-open {
@@ -1078,12 +1080,6 @@
   font-synthesis: none;
 }
 
-.muse-session-open .muse-thread-title.is-conversational {
-  font-family: inherit;
-  font-size: 15px;
-  font-weight: 500;
-}
-
 .muse-routine-title {
   margin: 0;
   font-family: inherit;
@@ -1097,6 +1093,11 @@
   margin: 0;
   font-size: 17px;
   overflow-wrap: anywhere;
+}
+
+.muse-session-open .muse-thread-title {
+  line-height: 1.42;
+  letter-spacing: -0.015em;
 }
 
 .muse-session-open .muse-session-summary {

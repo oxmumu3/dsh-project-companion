@@ -58,18 +58,10 @@ export function createMuseViews(React) {
     return cleaned;
   }
 
-  function isConversationalPromptTitle(title) {
-    const text = String(title || '').trim();
-    if (!text) return false;
-    if (/[?？]/.test(text)) return true;
-    if (/^(?:其实我|我不知道|请问|帮我看看|为什么|能不能|可以帮)/.test(text)) return true;
-    return text.length > 22 && /[：:，,]/.test(text);
-  }
-
   function MuseColophonFooter({tab}) {
     const stageClass = tab === 'today' ? 'muse-stage' : 'muse-stage-narrow';
     return h('footer', {className: `${stageClass} muse-colophon`, 'data-muse-colophon': true},
-      h('span', {className: 'muse-colophon-meta'}, 'DSH Dot v0.45.2 · MIT 开源'),
+      h('span', {className: 'muse-colophon-meta'}, 'DSH Dot v0.45.3 · MIT 开源'),
       h('nav', {className: 'muse-colophon-links', 'aria-label': '项目公开链接'},
         h('a', {className: 'muse-colophon-link', href: 'https://github.com/oxmumu3/dsh-project-companion', target: '_blank', rel: 'noopener noreferrer'}, 'GitHub 开源页'),
         h('span', {'aria-hidden': true}, '·'),
@@ -1453,7 +1445,7 @@ export function createMuseViews(React) {
           'aria-label': `${isExpanded ? '收起' : '打开'}${session.title}的会话`, onClick: toggle,
         }),
       },
-      h('span', {className: `muse-thread-title${isConversationalPromptTitle(session.title) ? ' is-conversational' : ''}`}, session.title),
+      h('span', {className: 'muse-thread-title'}, session.title),
       h('span', {className: 'muse-session-meta'}, [`工作区 ${workspaceTitle}`, approvedOnce && '已允许一次', progressLabel].filter(Boolean).join(' · ')),
       session.whyHere && !approvedOnce ? h('span', {className: 'muse-thread-body muse-session-summary'}, cleanPlainMarkdown(session.whyHere)) : null),
       h('div', {className: 'muse-session-row-actions'},
