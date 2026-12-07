@@ -1,4 +1,22 @@
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+
 const DIGEST_ROUTINE_ID = 'daily-digest';
+const EDITORIAL_FONT_PATH = fileURLToPath(new URL('../assets/DotEditorialSerif-Regular.woff', import.meta.url));
+let cachedEditorialFontPromise = null;
+
+function mergeByIdOrKey(primary = [], fallback = [], fallbackKeyFn = item => item?.id || item?.title || item?.text) {
+  const out = [];
+  const seen = new Set();
+  for (const item of [...(Array.isArray(primary) ? primary : []), ...(Array.isArray(fallback) ? fallback : [])]) {
+    if (!item || typeof item !== 'object') continue;
+    const key = String(item.id || fallbackKeyFn(item) || '').trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
 
 export async function buildMuseMemorySnapshot({personalProfile, museIntelligence}) {
   const profile = await personalProfile.snapshot();
@@ -74,7 +92,7 @@ export function createMuseController({
   isClosed = () => false,
 } = {}) {
   const buildSnapshot = async () => {
-    const [superagent, workspaceBrief, staleProjectMemories, mobile, connections, sessionRows, proactiveState] = await Promise.all([
+    const [superagent, workspaceBrief, staleProjectMemories, mobile, connections, sessionRows, proactiveState, companionExtras] = await Promise.all([
       superAgent?.readSynergySnapshot?.() ??
         { mode: 'standalone', available: false, ledgerRevision: 0, revision: 0, milestones: [], counts: { inReview: 0, blocked: 0, inProgress: 0, todo: 0, pending: 0 }, lastQueued: null },
       museIntelligence?.readWorkspaceBrief?.().catch(() => null) ?? null,
@@ -83,11 +101,20 @@ export function createMuseController({
       readConnections?.() ?? {},
       readSessionRows?.() ?? {},
       proactive?.snapshot?.() ?? {},
+      Promise.resolve().then(() => mobileCompanion?.readDesktopCompanionExtras?.()).catch(() => null),
     ]);
+    const reminders = mergeByIdOrKey(proactiveState?.reminders, companionExtras?.reminders, item => item?.text);
+    const scheduleItems = mergeByIdOrKey(proactiveState?.scheduleItems, companionExtras?.scheduleItems, item => `${item?.timeLabel || ''}:${item?.title || ''}`);
+    const microCards = Array.isArray(proactiveState?.microCards) && proactiveState.microCards.length
+      ? proactiveState.microCards
+      : (Array.isArray(companionExtras?.microCards) ? companionExtras.microCards : []);
     return {
       ...connections,
       ...sessionRows,
       ...proactiveState,
+      reminders,
+      scheduleItems,
+      microCards,
       ok: true,
       ...await buildMuseMemorySnapshot({personalProfile, museIntelligence}),
       ...projectMuseDigest(dailyDigest?.desktopSummary?.()),
@@ -277,6 +304,23 @@ export function createMuseController({
       } else if (action === 'project_memory_keep_stale') {
         museIntelligence?.dismissStaleMemorySuggestion?.({ projectRoot: input.projectRoot, memoryId: input.memoryId });
         result = { ok: true, text: '已保留这条项目记忆，不再重复提醒。' };
+      } else if (action === 'micro_card_act') {
+        if (typeof mobileCompanion?.actDesktopMicroCard !== 'function') {
+          result = { ok: false, code: 'UNAVAILABLE', error: '微卡片操作服务暂不可用。' };
+        } else {
+          result = await mobileCompanion.actDesktopMicroCard({ id: input.id, operation: input.operation });
+        }
+      } else if (action === 'reminder_act') {
+        if (typeof mobileCompanion?.actDesktopReminder !== 'function') {
+          result = { ok: false, code: 'UNAVAILABLE', error: '提醒操作服务暂不可用。' };
+        } else {
+          result = await mobileCompanion.actDesktopReminder({
+            id: input.id,
+            text: input.text,
+            timeLabel: input.timeLabel,
+            operation: input.operation,
+          });
+        }
       } else {
         return { ok: false, code: 'UNKNOWN_ACTION', error: '不支持这项操作，没有改动任何内容。' };
       }
@@ -326,8 +370,23 @@ export function registerMuseRoute(ctx, { controller, isClosed = () => false } = 
       if (!isSameOrigin(request)) return json({ ok: false, error: '拒绝跨站请求。' }, 403);
       if (request.method === 'GET') {
         try {
+          const url = new URL(request?.url || '/api/project_companion/muse', 'http://localhost');
+          if (url.searchParams.get('asset') === 'editorial-font.woff') {
+            if (!cachedEditorialFontPromise) {
+              cachedEditorialFontPromise = readFile(EDITORIAL_FONT_PATH);
+            }
+            const fontBytes = await cachedEditorialFontPromise;
+            return new Response(fontBytes, {
+              status: 200,
+              headers: {
+                'Content-Type': 'font/woff',
+                'Cache-Control': 'public, max-age=31536000, immutable',
+              },
+            });
+          }
           return json(await controller.snapshot());
         } catch {
+          cachedEditorialFontPromise = null;
           return json({ ok: false, error: '暂时读不到 Muse 状态。' }, 503);
         }
       }

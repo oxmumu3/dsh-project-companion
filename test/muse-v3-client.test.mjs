@@ -1101,3 +1101,75 @@ test('Today keeps the adoption undo visible above the scroll area and opens nati
   await findAll(tree, n => n.props['data-muse-session-approve'] === row.id)[0].props.onClick();
   assert.deepEqual(opened, [row.id]);
 });
+
+test('V3.2 projects microCards with Semver badge split, Stage 4 timed/untimed agenda, and bidirectional circular focus rail', async t => {
+  const {createMuseViews} = await loadMuseViews(t);
+  const {React, expand} = runtime();
+  const {MuseWorkbench} = createMuseViews(React);
+
+  const model = buildMuseViewModel({
+    muse: {
+      microCards: [
+        {
+          id: 'dsh-ecosystem-radar',
+          title: 'DSH 插件生态动态',
+          status: 'active',
+          overview: {
+            figures: [
+              {label: '最新发布 · 12/05', value: '0.2.3-alpha.4', note: '默认安装版 0.2.2-rc.5'},
+              {label: '目录收录', value: '14,730', unit: '款', note: '近 7 日 +1,157'},
+            ],
+          },
+          sections: [{title: '核心发布', kind: 'source_links', entries: [{kicker: '12/05', title: 'v0.2.3-alpha.4', caption: '最新测试版'}]}],
+        },
+        {
+          id: 'dsh-plugin-daily',
+          title: '公开插件下载与 Star 日报',
+          status: 'active',
+          overview: {
+            figures: [
+              {label: '累计下载', value: '41,155', note: 'npm +1,390'},
+              {label: '总 Star', value: '45', note: '净增待核'},
+            ],
+          },
+        },
+      ],
+      reminders: [
+        {id: 'rem-timed', text: '下午 3 点同步进展', timeLabel: '15:00', done: false},
+        {id: 'rem-untimed-1', text: '补写公众号复盘', timeLabel: '待定', done: false},
+        {id: 'rem-untimed-2', text: '整理工作区清单', timeLabel: '随时', done: false},
+      ],
+      dossiers: [
+        {id: 'prep-1', origin: 'proactive_prebake', artifactKind: 'todo', title: '起草上线复盘提纲', checklist: []},
+      ],
+    },
+  });
+
+  assert.equal(model.microCards.length, 2);
+  assert.equal(model.microCards[0].figures[0].mainValue, '0.2.3');
+  assert.equal(model.microCards[0].figures[0].badgeValue, 'alpha.4');
+  assert.equal(model.focusDeck.length >= 3, true);
+  assert.equal(model.stage4Agenda.timed.length, 1);
+  assert.equal(model.stage4Agenda.untimed.length, 2);
+
+  const calls = [];
+  let tree = expand(React.createElement(MuseWorkbench, {model, onMuseAct: input => calls.push(input)}));
+  const semverPills = findAll(tree, n => hasClass(n, 'muse-semver-pill'));
+  assert.equal(semverPills.some(n => allText(n).trim() === 'alpha.4'), true);
+
+  const untimedHead = findAll(tree, n => hasClass(n, 'muse-agenda-subhead'))[0];
+  const untimedSection = findAll(tree, n => hasClass(n, 'muse-day-grid') && hasClass(n, 'is-untimed'))[0];
+  assert.ok(untimedHead && untimedSection);
+  assert.match(allText(untimedHead), /随手办/);
+  assert.doesNotMatch(allText(untimedSection), /待定|随时/);
+
+  // Clicking prev arrow from index 0 wraps to last card (never disabled).
+  const prevBtn = findAll(tree, n => n.props?.['data-muse-rail-prev'])[0];
+  const nextBtn = findAll(tree, n => n.props?.['data-muse-rail-next'])[0];
+  assert.ok(prevBtn && nextBtn);
+  assert.equal(prevBtn.props.disabled, undefined);
+  assert.equal(nextBtn.props.disabled, undefined);
+  prevBtn.props.onClick();
+  await findAll(tree, n => n.props?.['data-muse-micro-refresh'] === 'dsh-ecosystem-radar')[0].props.onClick();
+  assert.deepEqual(calls.at(-1), {action: 'micro_card_act', id: 'dsh-ecosystem-radar', operation: 'refresh'});
+});

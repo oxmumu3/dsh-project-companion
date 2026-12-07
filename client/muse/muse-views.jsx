@@ -11,8 +11,21 @@ export function createMuseViews(React) {
     let text = String(raw || '').replace(/\r\n/g, '\n').replace(/\n+/g, ' ');
     text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '$1');
     text = text.replace(/`([^`]+)`/g, '$1').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/__([^_]+)__/g, '$1').replace(/\*([^*\n]+)\*/g, '$1');
-    text = text.replace(/^#{1,6}\s*/g, '').replace(/\s+/g, ' ').trim();
+    text = text.replace(/(?:^|\s)#{1,6}\s*/g, ' ');
+    // Strip dangling unmatched markdown markers at truncation boundaries
+    text = text.replace(/\*\*+/g, '').replace(/__+/g, '').replace(/`+/g, '');
+    text = text.replace(/\s+/g, ' ').trim();
     return text;
+  }
+
+  function lastUnclosedParenIndex(text) {
+    const opens = [];
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (ch === '(' || ch === '（') opens.push(i);
+      else if ((ch === ')' || ch === '）') && opens.length > 0) opens.pop();
+    }
+    return opens.length > 0 ? opens[0] : -1;
   }
 
   function cleanRoutineSummary(routine) {
@@ -28,15 +41,35 @@ export function createMuseViews(React) {
       const idx = text.indexOf(marker);
       if (idx >= 0 && idx < cutAt) cutAt = idx;
     }
-    text = text.slice(0, cutAt).replace(/[：:，,;；。.\s]+$/u, '').trim();
+    text = text.slice(0, cutAt);
+    const unclosedAt = lastUnclosedParenIndex(text);
+    if (unclosedAt >= 0) text = text.slice(0, unclosedAt);
+    text = text.replace(/[：:，,;；。.\s]+$/u, '').trim();
     if (!text || text.includes('/Users/') || text.includes('PATH=') || text.length > 48) return '';
     return text;
+  }
+
+  function cleanRoutineReceipt(raw) {
+    const cleaned = cleanPlainMarkdown(raw)
+      .replace(/[✅☑️✓✔]+/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleaned || /无新变化|已保持安静|没有需要提醒的事项/.test(cleaned)) return '';
+    return cleaned;
+  }
+
+  function isConversationalPromptTitle(title) {
+    const text = String(title || '').trim();
+    if (!text) return false;
+    if (/[?？]/.test(text)) return true;
+    if (/^(?:其实我|我不知道|请问|帮我看看|为什么|能不能|可以帮)/.test(text)) return true;
+    return text.length > 22 && /[：:，,]/.test(text);
   }
 
   function MuseColophonFooter({tab}) {
     const stageClass = tab === 'today' ? 'muse-stage' : 'muse-stage-narrow';
     return h('footer', {className: `${stageClass} muse-colophon`, 'data-muse-colophon': true},
-      h('span', {className: 'muse-colophon-meta'}, 'DSH Dot v0.45.1 · MIT 开源'),
+      h('span', {className: 'muse-colophon-meta'}, 'DSH Dot v0.45.2 · MIT 开源'),
       h('nav', {className: 'muse-colophon-links', 'aria-label': '项目公开链接'},
         h('a', {className: 'muse-colophon-link', href: 'https://github.com/oxmumu3/dsh-project-companion', target: '_blank', rel: 'noopener noreferrer'}, 'GitHub 开源页'),
         h('span', {'aria-hidden': true}, '·'),
@@ -349,7 +382,7 @@ export function createMuseViews(React) {
         }, '完成')));
   }
 
-  function FocusCard({focus, busy, onAction, onSaveDraft, onAsk}) {
+  function FocusCard({focus, busy, onAction, onSaveDraft, onAsk, className = 'muse-focus-card', isFront = true}) {
     const [editingDraft, setEditingDraft] = React.useState(false);
     const [draftValue, setDraftValue] = React.useState(focus?.draftSlip || '');
     const [copiedDraft, setCopiedDraft] = React.useState(false);
@@ -371,14 +404,17 @@ export function createMuseViews(React) {
       onAction?.(focus.primaryAction, focus);
     };
 
-    return h('article', {className: 'muse-focus-card', 'data-muse-focus-card': focus.kind},
+    return h('article', {
+      className,
+      ...(isFront ? {'data-muse-focus-card': focus.kind} : {}),
+    },
       h('div', {className: 'muse-focus-meta'},
         h('span', {className: 'muse-focus-source'}, focus.sourceLabel),
         focus.timeText ? h('time', null, focus.timeText) : null),
       h('h2', {className: 'muse-focus-title'}, focus.title),
-      focus.body ? h('p', {className: 'muse-focus-body'}, focus.body) : null,
+      focus.body ? h('p', {className: 'muse-focus-body'}, cleanPlainMarkdown(focus.body)) : null,
       focus.draftSlip
-        ? h('div', {className: 'muse-draft-slip', 'data-muse-draft-slip': focus.kind},
+        ? h('div', {className: 'muse-draft-slip', ...(isFront ? {'data-muse-draft-slip': focus.kind} : {})},
           focus.editableDraft
             ? h('div', {className: 'muse-draft-slip-head'},
               h('span', {className: 'muse-section-note'}, focus.draftKind === 'edited' ? '已按你的修改保存' : 'Dot 替你预拟好了草稿'),
@@ -387,7 +423,7 @@ export function createMuseViews(React) {
                   h('button', {
                     type: 'button',
                     className: 'muse-btn-link',
-                    'data-muse-draft-edit': true,
+                    ...(isFront ? {'data-muse-draft-edit': true} : {}),
                     disabled: busy,
                     onClick: () => {
                       setDraftValue(focus.draftSlip || '');
@@ -524,28 +560,476 @@ export function createMuseViews(React) {
     return [adopt, approve];
   }
 
-  function SessionFocus({session, busy, onOpenSession, onViewDetails, onMuseAct}) {
-    return h('article', {className: 'muse-focus-card muse-session-focus', 'data-muse-focus-card': 'session'},
+  function SessionFocus({session, busy, onOpenSession, onViewDetails, onMuseAct, className = 'muse-focus-card muse-session-focus', isFront = true}) {
+    const isPrebake = session.status === 'prebake';
+    return h('article', {
+      className: `${className}${isPrebake ? ' is-prebake' : ''}`,
+      ...(isFront ? {'data-muse-focus-card': 'session'} : {}),
+    },
+    h('div', {className: 'muse-focus-meta'},
+      h(SessionStatus, {session}),
+      h('span', null, `工作区 ${session.workspaceTitle}`)),
+    h('h2', {className: 'muse-focus-title'}, session.title),
+    session.whyHere ? h('p', {className: 'muse-focus-body muse-focus-excerpt'}, cleanPlainMarkdown(session.whyHere)) : null,
+    h('div', {className: 'muse-focus-actions'},
+      h('button', {
+        type: 'button',
+        className: 'muse-btn-link muse-session-detail',
+        'data-muse-session-open': session.id,
+        onClick: () => onViewDetails?.(session.id),
+      }, [session.progressLabel, isPrebake ? '查看步骤 ›' : '查看会话 ›'].filter(Boolean).join(' · ')),
+      h(SessionPrimaryAction, {session, focus: true, busy, onMuseAct, onOpenSession}),
+      isPrebake ? h(PrebakeDismiss, {session, busy, onMuseAct}) : session.pendingApproval ? null : h('button', {
+        type: 'button',
+        className: 'muse-btn-link muse-focus-cta',
+        'data-muse-session-complete': session.id,
+        disabled: busy,
+        onClick: () => onMuseAct?.({action: 'dossier_act', id: session.id, operation: 'complete'}),
+      }, '办妥')));
+  }
+
+  function MuseMicroCardFace({item, busy, onOpenMicroCard, onMuseAct, className = 'muse-rail-card', isFront = false}) {
+    const stateDot = item.status === 'pending'
+      ? h('span', {className: 'muse-session-dot is-wait', 'aria-hidden': true})
+      : item.status === 'paused'
+        ? h('span', {className: 'muse-session-dot is-stuck', 'aria-hidden': true})
+        : h('span', {className: 'muse-micro-ring', 'aria-hidden': true});
+
+    return h('article', {
+      className: `${className} muse-micro-card`,
+      ...(isFront ? {'data-muse-focus-card': 'microcard'} : {}),
+      'data-muse-micro-card': item.id,
+    },
+    h('div', {className: 'muse-focus-meta'},
+      h('span', {className: 'muse-micro-kicker'}, stateDot, item.kicker),
+      item.updatedLabel ? h('span', {className: 'muse-micro-updated'}, item.updatedLabel) : null),
+    h('h2', {className: 'muse-focus-title'}, item.title),
+    item.figures.length
+      ? h('dl', {className: 'muse-watch-figures'},
+        ...item.figures.map((fig, idx) => h('div', {key: idx, className: 'muse-watch-fig'},
+          h('dt', {className: 'muse-watch-fig-label'}, fig.label),
+          h('dd', {className: 'muse-watch-fig-value'},
+            fig.badgeValue
+              ? h('span', {className: 'muse-watch-semver'},
+                h('span', {className: 'muse-watch-num'}, fig.mainValue),
+                h('span', {className: 'muse-semver-pill', title: `${fig.mainValue}-${fig.badgeValue}`}, fig.badgeValue))
+              : h('span', {className: 'muse-watch-num'},
+                fig.mainValue,
+                fig.unit ? h('span', {className: 'muse-watch-unit'}, ` ${fig.unit}`) : null),
+            fig.note ? h('span', {className: 'muse-watch-note'}, fig.note) : null))))
+      : (item.sourceSummary ? h('p', {className: 'muse-focus-body muse-focus-excerpt'}, item.sourceSummary) : null),
+    h('div', {className: 'muse-focus-actions'},
+      h('button', {
+        type: 'button',
+        className: 'muse-btn-link muse-session-detail',
+        'data-muse-micro-open': item.id,
+        onClick: () => onOpenMicroCard?.(item.id),
+      }, '查看明细 ›'),
+      h('button', {
+        type: 'button',
+        className: 'muse-btn-link muse-micro-refresh',
+        'data-muse-micro-refresh': item.id,
+        disabled: busy,
+        onClick: () => onMuseAct?.({action: 'micro_card_act', id: item.id, operation: 'refresh'}),
+      }, '↻ 刷新')));
+  }
+
+  function MuseMicroCardDialog({card, busy, onClose, onMuseAct, onAsk}) {
+    const dialog = React.useRef(null);
+    React.useEffect(() => {
+      const el = dialog.current;
+      if (!el || el.open) return;
+      if (typeof el.showModal === 'function') el.showModal();
+      else el.setAttribute('open', '');
+    });
+    const sections = Array.isArray(card.sections) ? card.sections : [];
+    const blocks = Array.isArray(card.blocks) ? card.blocks : [];
+    return h('dialog', {
+      ref: dialog,
+      className: 'muse-dialog muse-micro-dialog',
+      'aria-labelledby': 'muse-micro-dialog-title',
+      'data-muse-micro-detail': card.id,
+      onCancel: event => { event.preventDefault(); onClose?.(); },
+    },
+    h('header', {className: 'muse-dialog-head'},
+      h('div', null,
+        h('p', {className: 'muse-sheet-sub'}, [card.kicker, card.updatedLabel, card.cadenceLabel].filter(Boolean).join(' · ')),
+        h('h2', {className: 'muse-dialog-title', id: 'muse-micro-dialog-title'}, card.title)),
+      h('button', {type: 'button', className: 'muse-btn-outline', onClick: onClose}, '关闭')),
+    h('div', {className: 'muse-dialog-body muse-micro-dialog-body'},
+      sections.length ? sections.map((sec, idx) => h('section', {key: idx, className: 'muse-micro-section'},
+        sec.title ? h('h3', {className: 'muse-micro-section-title'}, sec.title) : null,
+        sec.note ? h('p', {className: 'muse-hairline-sub'}, sec.note) : null,
+        sec.kind === 'metric_trend' && Array.isArray(sec.figures)
+          ? h('dl', {className: 'muse-watch-figures muse-watch-figures-detail'},
+            ...sec.figures.map((fig, fi) => h('div', {key: fi, className: 'muse-watch-fig'},
+              h('dt', {className: 'muse-watch-fig-label'}, fig.label),
+              h('dd', {className: 'muse-watch-fig-value'},
+                h('span', {className: 'muse-watch-num'}, fig.value, fig.unit ? h('span', {className: 'muse-watch-unit'}, ` ${fig.unit}`) : null),
+                fig.note ? h('span', {className: 'muse-watch-note'}, fig.note) : null))))
+          : null,
+        sec.kind === 'notes' && Array.isArray(sec.paragraphs)
+          ? sec.paragraphs.map((p, pi) => h('p', {key: pi, className: 'muse-micro-para'}, p))
+          : null,
+        sec.kind === 'source_links' && Array.isArray(sec.entries)
+          ? sec.entries.map((entry, ei) => h('div', {key: ei, className: 'muse-hairline-row'},
+            h('div', {className: 'muse-hairline-main'},
+              entry.kicker ? h('div', {className: 'muse-hairline-sub'}, entry.kicker) : null,
+              h('div', {className: 'muse-hairline-title'}, entry.title),
+              entry.caption ? h('div', {className: 'muse-hairline-sub'}, entry.caption) : null),
+            entry.url ? h('a', {className: 'muse-btn-link', href: entry.url, target: '_blank', rel: 'noopener noreferrer'}, '查看 ›') : null))
+          : null,
+        sec.kind === 'table' && Array.isArray(sec.columns)
+          ? h('div', {className: 'muse-micro-table'},
+            h('div', {className: 'muse-micro-table-head'},
+              ...sec.columns.slice(0, 4).map((col, ci) => h('span', {key: ci}, col))),
+            ...(sec.tableRows || []).map((row, ri) => h('div', {key: ri, className: 'muse-micro-table-row'},
+              ...sec.columns.slice(0, 4).map((_, ci) => h('span', {key: ci}, row[ci] ?? '')))))
+          : null,
+        sec.kind === 'rank_lists' && Array.isArray(sec.lists)
+          ? sec.lists.map((list, li) => h('div', {key: li, className: 'muse-micro-rank-list'},
+            list.title ? h('h4', {className: 'muse-hairline-sub'}, list.title) : null,
+            ...(list.items || []).map((item, ii) => h('div', {key: ii, className: 'muse-hairline-row'},
+              h('div', {className: 'muse-hairline-main'},
+                h('div', {className: 'muse-hairline-title'}, `${item.rank}. ${item.name}`),
+                item.summary ? h('div', {className: 'muse-hairline-sub'}, item.summary) : null),
+              h('span', {className: 'muse-section-note'}, item.value)))))
+          : null,
+        sec.footnote ? h('p', {className: 'muse-hairline-sub'}, sec.footnote) : null))
+        : blocks.map((blk, bi) => h('div', {key: bi, className: 'muse-micro-section'},
+          h('h3', {className: 'muse-micro-section-title'}, blk.label),
+          blk.type === 'metric_strip' && Array.isArray(blk.items)
+            ? h('dl', {className: 'muse-watch-figures muse-watch-figures-detail'},
+              ...blk.items.map((it, ii) => h('div', {key: ii, className: 'muse-watch-fig'},
+                h('dt', {className: 'muse-watch-fig-label'}, it.label),
+                h('dd', {className: 'muse-watch-fig-value'}, h('span', {className: 'muse-watch-num'}, it.value),
+                  it.delta ? h('span', {className: 'muse-watch-note'}, it.delta) : null))))
+            : null,
+          blk.type === 'status_list' && Array.isArray(blk.rows)
+            ? blk.rows.map((r, ri) => h('div', {key: ri, className: 'muse-hairline-row'},
+              h('span', {className: 'muse-hairline-title'}, r.name),
+              h('span', {className: 'muse-section-note'}, r.value)))
+            : null))),
+    h('footer', {className: 'muse-dialog-foot'},
+      h('button', {
+        type: 'button',
+        className: 'muse-btn-link',
+        onClick: () => {
+          onClose?.();
+          onAsk?.(`围绕「${card.title}」，帮我解释一下最新数据变化。`);
+        },
+      }, '在对话中聊这张卡'),
+      h('button', {
+        type: 'button',
+        className: 'muse-btn-primary',
+        disabled: busy,
+        'data-muse-micro-dialog-refresh': card.id,
+        onClick: () => onMuseAct?.({action: 'micro_card_act', id: card.id, operation: 'refresh'}),
+      }, busy ? '刷新中…' : '立即刷新')));
+  }
+
+  function MuseFocusCarousel({
+    cards,
+    busy,
+    onAction,
+    onSaveDraft,
+    onAsk,
+    onOpenSession,
+    onViewDetails,
+    onOpenMicroCard,
+    onMuseAct,
+  }) {
+    const count = cards.length;
+    const wrapIdx = i => ((i % count) + count) % count;
+    const [activeIdx, setActiveIdx] = React.useState(0);
+    const [baseSlot, setBaseSlot] = React.useState(0);
+    const [viewWidth, setViewWidth] = React.useState(880);
+    const railRef = React.useRef(null);
+    const slotRefs = React.useRef(new Map());
+    const stateRef = React.useRef({
+      pos: 0, target: 0, frame: 0, drag: null, blockClick: false, wheelTimer: 0, count,
+    });
+
+    const isLoop = count > 1;
+    const peek = viewWidth < 560 ? 14 : 16;
+    const gap = 14;
+    const visibleFull = viewWidth >= 820 ? Math.min(count, 3) : viewWidth >= 560 ? Math.min(count, 2) : 1;
+    const leftOffset = peek + gap;
+    const cardWidth = isLoop
+      ? Math.max(228, Math.min(340, Math.floor((viewWidth - leftOffset * 2 - (visibleFull - 1) * gap) / visibleFull)))
+      : Math.min(360, viewWidth);
+    const pitch = cardWidth + gap;
+
+    const layoutNow = (pos, curW = viewWidth) => {
+      const s = stateRef.current;
+      s.pos = pos;
+      const wPeek = curW < 560 ? 14 : 16;
+      const wVisible = curW >= 820 ? Math.min(count, 3) : curW >= 560 ? Math.min(count, 2) : 1;
+      const wLeft = wPeek + gap;
+      const wCard = isLoop
+        ? Math.max(228, Math.min(340, Math.floor((curW - wLeft * 2 - (wVisible - 1) * gap) / wVisible)))
+        : Math.min(360, curW);
+      const wPitch = wCard + gap;
+      const nextBase = Math.floor(pos);
+      setBaseSlot(prev => (prev === nextBase ? prev : nextBase));
+      const nextActive = wrapIdx(Math.round(pos));
+      setActiveIdx(prev => (prev === nextActive ? prev : nextActive));
+      for (const [k, el] of slotRefs.current.entries()) {
+        if (!el) continue;
+        const x = wLeft + (k - pos) * wPitch;
+        const isPeek = x < wLeft - 6 || x + wCard > curW - wLeft + 6;
+        el.style.width = `${wCard}px`;
+        el.style.transform = `translate3d(${x.toFixed(2)}px,0,0)`;
+        el.classList.toggle('is-peek', isPeek);
+        el.setAttribute('aria-hidden', isPeek ? 'true' : 'false');
+      }
+    };
+
+    const goTo = nextTarget => {
+      if (!isLoop) return;
+      const s = stateRef.current;
+      if (s.frame) cancelAnimationFrame(s.frame);
+      s.target = Math.round(nextTarget);
+      const wrapped = wrapIdx(s.target);
+      setActiveIdx(wrapped);
+      const railEl = railRef.current;
+      if (!railEl || typeof requestAnimationFrame !== 'function' || Math.abs(s.target - s.pos) < 0.002) {
+        s.pos = s.target = wrapped;
+        setBaseSlot(wrapped);
+        layoutNow(wrapped);
+        return;
+      }
+      const start = s.pos;
+      const delta = s.target - start;
+      const duration = Math.min(340, 200 + 50 * Math.abs(delta));
+      const began = performance.now();
+      const tick = now => {
+        if (!railRef.current) { s.frame = 0; return; }
+        const t = Math.min(1, (now - began) / duration);
+        if (t < 1) {
+          const eased = 1 - Math.pow(1 - t, 3.15);
+          layoutNow(start + delta * eased, railRef.current.clientWidth || viewWidth);
+          s.frame = requestAnimationFrame(tick);
+        } else {
+          s.frame = 0;
+          s.pos = s.target = wrapped;
+          setBaseSlot(wrapped);
+          layoutNow(wrapped, railRef.current.clientWidth || viewWidth);
+        }
+      };
+      s.frame = requestAnimationFrame(tick);
+    };
+
+    React.useEffect(() => {
+      stateRef.current.count = count;
+      if (activeIdx >= count) {
+        stateRef.current.pos = stateRef.current.target = 0;
+        setActiveIdx(0);
+        setBaseSlot(0);
+      }
+      const railEl = railRef.current;
+      if (!railEl || !isLoop) return;
+      const measure = () => {
+        const nextW = railEl.clientWidth || 880;
+        setViewWidth(nextW);
+        layoutNow(stateRef.current.pos, nextW);
+      };
+      measure();
+      const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null;
+      ro?.observe(railEl);
+      const onWheel = e => {
+        if (Math.abs(e.deltaX) <= Math.abs(e.deltaY) || Math.abs(e.deltaX) < 0.5) return;
+        e.preventDefault();
+        const s = stateRef.current;
+        if (s.frame) { cancelAnimationFrame(s.frame); s.frame = 0; }
+        clearTimeout(s.wheelTimer);
+        const wNow = railEl.clientWidth || viewWidth;
+        const wVis = wNow >= 820 ? 3 : wNow >= 560 ? 2 : 1;
+        const wLeft = (wNow < 560 ? 14 : 16) + gap;
+        const pNow = Math.max(228, Math.min(340, Math.floor((wNow - wLeft * 2 - (wVis - 1) * gap) / wVis))) + gap;
+        layoutNow(s.pos + e.deltaX / pNow, wNow);
+        s.wheelTimer = setTimeout(() => goTo(Math.round(stateRef.current.pos)), 110);
+      };
+      railEl.addEventListener('wheel', onWheel, {passive: false});
+      return () => {
+        ro?.disconnect();
+        railEl.removeEventListener('wheel', onWheel);
+        if (stateRef.current.frame) cancelAnimationFrame(stateRef.current.frame);
+        clearTimeout(stateRef.current.wheelTimer);
+      };
+    }, [count, isLoop]);
+
+    React.useEffect(() => {
+      if (railRef.current && isLoop) {
+        layoutNow(stateRef.current.pos, railRef.current.clientWidth || viewWidth);
+      }
+    }, [baseSlot, viewWidth, isLoop]);
+
+    const renderCard = (card, isFront) => {
+      const cardClass = isFront ? 'muse-card-unit muse-focus-card' : 'muse-card-unit muse-rail-card';
+      if (card.kind === 'microcard') {
+        return h(MuseMicroCardFace, {
+          item: card,
+          busy,
+          onOpenMicroCard,
+          onMuseAct,
+          className: cardClass,
+          isFront,
+        });
+      }
+      if (card.session) {
+        return h(SessionFocus, {
+          session: card.session,
+          busy,
+          onOpenSession,
+          onViewDetails,
+          onMuseAct,
+          className: `${cardClass} muse-session-focus`,
+          isFront,
+        });
+      }
+      if (card.draftSlip || card.editableDraft) {
+        return h(FocusCard, {focus: card, busy, onAction, onSaveDraft, onAsk, className: cardClass, isFront});
+      }
+      return h('article', {
+        className: cardClass,
+        ...(isFront ? {'data-muse-focus-card': card.kind} : {}),
+      },
       h('div', {className: 'muse-focus-meta'},
-        h(SessionStatus, {session}),
-        h('span', null, `工作区 ${session.workspaceTitle}`)),
-      h('h2', {className: 'muse-focus-title'}, session.title),
-      session.whyHere ? h('p', {className: 'muse-focus-body'}, session.whyHere) : null,
+        h('span', {className: 'muse-focus-source'}, card.sourceLabel),
+        card.timeText ? h('time', null, card.timeText) : null),
+      h('h2', {className: 'muse-focus-title'}, card.title),
+      card.body ? h('p', {className: 'muse-focus-body muse-focus-excerpt'}, cleanPlainMarkdown(card.body)) : null,
       h('div', {className: 'muse-focus-actions'},
         h('button', {
           type: 'button',
-          className: 'muse-btn-link muse-session-detail',
-          'data-muse-session-open': session.id,
-          onClick: () => onViewDetails?.(session.id),
-        }, [session.progressLabel, session.status === 'prebake' ? '查看步骤 ›' : '查看详情 ›'].filter(Boolean).join(' · ')),
-        h(SessionPrimaryAction, {session, focus: true, busy, onMuseAct, onOpenSession}),
-        session.status === 'prebake' ? h(PrebakeDismiss, {session, busy, onMuseAct}) : session.pendingApproval ? null : h('button', {
-          type: 'button',
           className: 'muse-btn-link muse-focus-cta',
-          'data-muse-session-complete': session.id,
           disabled: busy,
-          onClick: () => onMuseAct?.({action: 'dossier_act', id: session.id, operation: 'complete'}),
-        }, '办妥')));
+          onClick: () => card.primaryAction?.type === 'ask'
+            ? onAsk?.(card.primaryAction.prompt)
+            : onAction?.(card.primaryAction, card),
+        }, card.primaryLabel || '去处理 ›'),
+        card.secondaryLabel ? h('button', {
+          type: 'button',
+          className: 'muse-btn-link',
+          disabled: busy,
+          onClick: () => card.secondaryAction?.type === 'ask'
+            ? onAsk?.(card.secondaryAction.prompt)
+            : onAction?.(card.secondaryAction, card),
+        }, card.secondaryLabel) : null));
+    };
+
+    const virtualIndices = isLoop
+      ? Array.from({length: visibleFull + 3}, (_, offset) => baseSlot - 1 + offset)
+      : [0];
+    const safeActive = wrapIdx(activeIdx);
+
+    return h('section', {className: 'muse-focus-deck', 'aria-label': '今日焦点事项', 'data-muse-focus-deck': true},
+      h('div', {className: 'muse-focus-deck-head'},
+        h('div', {className: 'muse-focus-deck-meta'},
+          h('span', {className: 'muse-section-title'}, '焦点事项'),
+          h('span', {className: 'muse-section-note'}, `${count} 项`)),
+        isLoop ? h('div', {className: 'muse-rail-nav', role: 'group', 'aria-label': '左右切换焦点卡片'},
+          h('button', {
+            type: 'button',
+            className: 'muse-rail-arrow',
+            'data-muse-rail-prev': true,
+            'aria-label': '上一张焦点卡',
+            onClick: () => goTo(stateRef.current.target - 1),
+          }, '‹'),
+          h('button', {
+            type: 'button',
+            className: 'muse-rail-arrow',
+            'data-muse-rail-next': true,
+            'aria-label': '下一张焦点卡',
+            onClick: () => goTo(stateRef.current.target + 1),
+          }, '›')) : null),
+      h('div', {className: `muse-rail-wrap${isLoop ? ' is-loop has-left has-right' : ''}`},
+        h('div', {
+          ref: railRef,
+          className: `muse-card-rail${isLoop ? ' is-loop' : ''}`,
+          role: 'region',
+          'aria-roledescription': isLoop ? '轮播' : undefined,
+          onPointerDown: e => {
+            if (!isLoop || e.button !== 0 || e.target?.closest?.('button,a,input')) return;
+            const s = stateRef.current;
+            if (s.frame) { cancelAnimationFrame(s.frame); s.frame = 0; }
+            s.drag = {id: e.pointerId, startX: e.clientX, startPos: s.pos, lastX: e.clientX, lastT: performance.now(), vx: 0, moved: false};
+          },
+          onPointerMove: e => {
+            const s = stateRef.current;
+            if (!s.drag || e.pointerId !== s.drag.id) return;
+            const dx = e.clientX - s.drag.startX;
+            if (!s.drag.moved && Math.abs(dx) > 6) {
+              s.drag.moved = true;
+              railRef.current?.classList.add('is-dragging');
+              railRef.current?.setPointerCapture?.(s.drag.id);
+            }
+            if (s.drag.moved) {
+              const now = performance.now();
+              const dt = Math.max(8, now - s.drag.lastT);
+              s.drag.vx = (e.clientX - s.drag.lastX) / dt;
+              s.drag.lastX = e.clientX;
+              s.drag.lastT = now;
+              layoutNow(s.drag.startPos - dx / pitch);
+            }
+          },
+          onPointerUp: e => {
+            const s = stateRef.current;
+            if (!s.drag || e.pointerId !== s.drag.id) return;
+            const d = s.drag;
+            s.drag = null;
+            railRef.current?.classList.remove('is-dragging');
+            if (d.moved) {
+              s.blockClick = true;
+              setTimeout(() => { stateRef.current.blockClick = false; }, 60);
+              goTo(Math.round(s.pos - (d.vx * 140) / pitch));
+            }
+          },
+        },
+        ...virtualIndices.map(k => {
+          const idx = wrapIdx(k);
+          const card = cards[idx];
+          const isFront = k === baseSlot || (!isLoop && idx === safeActive);
+          const x = leftOffset + (k - stateRef.current.pos) * pitch;
+          const isPeek = isLoop && (x < leftOffset - 6 || x + cardWidth > viewWidth - leftOffset + 6);
+          return h('div', {
+            key: `slot-${k}-${card.key}`,
+            ref: el => {
+              if (el) slotRefs.current.set(k, el);
+              else slotRefs.current.delete(k);
+            },
+            className: `muse-card-slot${isPeek ? ' is-peek' : ''}`,
+            'data-muse-slot': k,
+            'data-muse-logical-idx': idx,
+            style: isLoop ? {width: `${cardWidth}px`, transform: `translate3d(${x.toFixed(2)}px,0,0)`} : undefined,
+            onClick: e => {
+              if (stateRef.current.blockClick) {
+                e.preventDefault();
+                e.stopPropagation();
+                return;
+              }
+              if (isPeek && !e.target?.closest?.('button,a,input')) {
+                e.preventDefault();
+                goTo(stateRef.current.target + (k < stateRef.current.pos ? -1 : 1));
+              }
+            },
+          }, renderCard(card, isFront));
+        }))),
+      isLoop ? h('div', {className: 'muse-rail-pager', role: 'group', 'aria-label': '焦点卡片页码'},
+        ...cards.map((c, idx) => h('button', {
+          key: c.key,
+          type: 'button',
+          className: idx === safeActive ? 'active' : '',
+          'aria-label': `第 ${idx + 1} 张，${c.title}`,
+          'aria-current': idx === safeActive ? 'true' : 'false',
+          onClick: () => {
+            let diff = idx - safeActive;
+            if (diff > count / 2) diff -= count;
+            if (diff < -count / 2) diff += count;
+            if (diff !== 0) goTo(stateRef.current.target + diff);
+          },
+        }))) : null);
   }
 
   function PrebakeDetail({session, busy, onClose, onMuseAct, onOpenSession}) {
@@ -571,7 +1055,7 @@ export function createMuseViews(React) {
         metadata.length ? h('p', {className: 'muse-sheet-sub muse-prebake-trigger'}, `触发于 ${metadata.join(' · ')}`) : null),
       h('button', {type: 'button', className: 'muse-btn-outline', onClick: onClose}, '关闭')),
     h('div', {className: 'muse-dialog-body'},
-      session.whyHere ? h('p', null, session.whyHere) : null,
+      session.whyHere ? h('p', null, cleanPlainMarkdown(session.whyHere)) : null,
       session.checklist.length ? h('ul', {className: 'muse-prebake-checklist'},
         ...session.checklist.map((step, index) => h('li', {key: step.id ?? index},
           `${step.checked ? '✓ ' : '○ '}${step.text || step.title || step.label || ''}`))) : null,
@@ -605,17 +1089,17 @@ export function createMuseViews(React) {
     note: 'M4 2.4h6v9.3L7 9.5l-3 2.2z',
   };
 
-  function Stage4TimelineRow({row, onOpenSession, onAsk, busy}) {
+  function Stage4TimelineRow({row, onOpenSession, onAsk, onMuseAct, busy, showsTime = true}) {
     const [expanded, setExpanded] = React.useState(false);
     const icon = timelineIcons[row.iconCategory] || timelineIcons[row.kind === 'reminder' ? 'note' : 'work'];
     const group = row.groupedNames?.length > 1;
     const detail = group ? row.groupedNames.join('、') : row.subtitle || row.location || row.sourceLabel;
     const action = row.actionLabel && row.actionPrompt && !(row.kind === 'reminder' && row.iconCategory === 'life');
-    return h('div', {className: 'muse-day-entry', 'data-muse-timeline-row': row.id},
-      h('div', {className: 'muse-day-grid'},
-        h('span', {className: `muse-day-time${row.overdue ? ' is-overdue' : ''}`},
+    return h('div', {className: `muse-day-entry${showsTime ? '' : ' is-untimed'}`, 'data-muse-timeline-row': row.id},
+      h('div', {className: `muse-day-grid${showsTime ? '' : ' is-untimed'}`},
+        showsTime ? h('span', {className: `muse-day-time${row.overdue ? ' is-overdue' : ''}`},
           row.overdue ? h('span', {className: 'muse-dot-overdue', 'aria-hidden': true}) : null,
-          row.timeLabel),
+          row.timeLabel) : null,
         h('svg', {viewBox: '0 0 14 14', width: 14, height: 14, 'aria-hidden': true,
           fill: 'none', stroke: 'currentColor', strokeWidth: 1.45, strokeLinejoin: 'round', strokeLinecap: 'round'},
         h('path', {d: icon})),
@@ -625,7 +1109,14 @@ export function createMuseViews(React) {
           onClick: () => onAsk?.(row.actionPrompt),
         }, h('span', {className: 'muse-session-dot is-ai-inline', 'aria-hidden': true}), row.actionLabel) : null),
         row.kind === 'reminder'
-          ? h('span', {className: 'muse-day-terminal', role: 'img', 'aria-label': '未完成'}, h('span', {className: 'muse-day-ring'}))
+          ? h('button', {
+            type: 'button',
+            className: 'muse-day-terminal',
+            'data-muse-reminder-toggle': row.id,
+            disabled: busy,
+            'aria-label': `勾销提醒：${row.title}`,
+            onClick: () => onMuseAct?.({action: 'reminder_act', id: row.id, text: row.title, operation: 'toggle'}),
+          }, h('span', {className: 'muse-day-ring'}))
           : row.linkedDossierId || detail ? h('button', {
             type: 'button', className: 'muse-btn-link muse-day-terminal',
             'aria-label': `${group ? '展开生日名单' : '查看日程'}：${row.title}`,
@@ -745,6 +1236,7 @@ export function createMuseViews(React) {
     onOpenProject,
     onOpenSession,
     onViewDetails = onOpenSession,
+    onOpenMicroCard,
     onOpenWorkspacePicker,
     onOpenTab,
     onMuseAct,
@@ -755,25 +1247,33 @@ export function createMuseViews(React) {
     contextHintDismissed = false,
     onDismissContextHint,
   }) {
-    const visibleFolded = model.folded.slice(0, 3);
-    const hiddenFolded = model.folded.slice(3);
+    const [addingReminder, setAddingReminder] = React.useState(false);
+    const [reminderDraft, setReminderDraft] = React.useState('');
     const eventCount = model.stage4Timeline?.filter(row => row.kind === 'event').length ?? model.events.length;
-    const ordinaryCount = model.carouselCards.length - model.prebakeCount;
-    const headlineCounts = [
-      model.prebakeCount ? `${model.prebakeCount} 项预办` : '',
-      eventCount ? `${eventCount} 场日程` : '',
-      ordinaryCount ? `${ordinaryCount} 件在办` : '',
-    ].filter(Boolean);
     const showDay0 = Boolean(workspaceOnboarding?.needed && !workspaceOnboarding?.skipped);
     const showMobileHero = Boolean(model.mobile && !model.mobile.paired && !mobileHeroDismissed);
     const hasAuthorizedWorkspaces = model.mountedWorkspaces.length > 0 || model.today.dots.length > 0;
     const showContextHint = Boolean(!showDay0 && !contextHintDismissed && hasAuthorizedWorkspaces);
 
     const agendaCount = model.stage4Timeline ? model.stage4Timeline.length : (model.events.length + model.today.promises.length);
-    const totalFocusCount = model.carouselCards.length;
-    const headlineTitle = (model.proactiveSettings || model.prebakeCount || model.focus)
+    const focusDeck = Array.isArray(model.focusDeck) ? model.focusDeck : [];
+    const totalFocusCount = Math.max(focusDeck.length, model.carouselCards.length);
+    const timedAgenda = model.stage4Agenda ? model.stage4Agenda.timed : (model.stage4Timeline ?? []);
+    const untimedAgenda = model.stage4Agenda ? model.stage4Agenda.untimed : [];
+    const headlineTitle = (model.proactiveSettings || model.prebakeCount || model.focus || focusDeck.length > 0)
       ? `${model.greetingPrefix}，先定这一件事。`
       : model.greeting;
+
+    const submitReminder = async event => {
+      event?.preventDefault?.();
+      const text = reminderDraft.trim();
+      if (!text || busy) return;
+      const res = await onMuseAct?.({action: 'reminder_act', operation: 'add', text, timeLabel: '随时'});
+      if (res?.ok !== false) {
+        setReminderDraft('');
+        setAddingReminder(false);
+      }
+    };
 
     return h('div', {className: 'muse-stage'},
       h('section', {className: 'muse-hero'},
@@ -841,9 +1341,21 @@ export function createMuseViews(React) {
                   }, '暂不连接')
                   : null))
             : null,
-          model.focus?.session
-            ? h(SessionFocus, {session: model.focus.session, busy, onOpenSession, onViewDetails, onMuseAct})
-            : h(FocusCard, {focus: model.focus, busy, onAction, onSaveDraft, onAsk}),
+          focusDeck.length > 0
+            ? h(MuseFocusCarousel, {
+              cards: focusDeck,
+              busy,
+              onAction,
+              onSaveDraft,
+              onAsk,
+              onOpenSession,
+              onViewDetails,
+              onOpenMicroCard,
+              onMuseAct,
+            })
+            : (model.focus?.session
+              ? h(SessionFocus, {session: model.focus.session, busy, onOpenSession, onViewDetails, onMuseAct})
+              : h(FocusCard, {focus: model.focus, busy, onAction, onSaveDraft, onAsk})),
           showContextHint
             ? h('div', {className: 'muse-context-hint', 'data-muse-context-hint': true},
               h('span', null, '想让 Dot 顺手盯着日程、邮件或笔记？以后随时去「连接」页按需授权 Google 三件套 / flomo / 滴答清单 / 微信。'),
@@ -853,41 +1365,6 @@ export function createMuseViews(React) {
                   ? h('button', {type: 'button', className: 'muse-btn-link muse-dismiss', 'aria-label': '收起提示', onClick: () => onDismissContextHint()}, '×')
                   : null))
             : null,
-          model.folded.length > 0
-            ? h('section', {className: 'muse-section', 'aria-label': '顺手排队的事项'},
-              h('div', {className: 'muse-section-head'},
-                h('h3', {className: 'muse-section-title'}, `排在后面的 ${model.folded.length} 件事`),
-                h('span', {className: 'muse-section-note'}, '不抢桌面焦点，需要时点一下换上来')),
-              ...visibleFolded.map(item => h('div', {key: item.key, className: 'muse-hairline-row', 'data-muse-folded': item.key},
-                h('div', {className: 'muse-hairline-main'},
-                  h('div', {className: 'muse-hairline-title'}, item.title),
-                  h('div', {className: 'muse-hairline-sub muse-session-meta'},
-                    item.session ? h(SessionStatus, {session: item.session}) : null,
-                    `${item.sourceLabel}${item.timeText ? ` · ${item.timeText}` : ''}`)),
-                h('div', {className: 'muse-hairline-actions'},
-                  h('button', {
-                    type: 'button', className: 'muse-btn-link',
-                    onClick: () => model.prebakeCount && item.session ? onViewDetails?.(item.session.id) : onPinFocus?.(item.key),
-                  }, model.prebakeCount && item.session ? '查看详情 ›' : '切到焦点'),
-                  item.session?.status === 'prebake' ? h(PrebakeDismiss, {session: item.session, busy, onMuseAct}) : null,
-                  item.askPrompt ? h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onAsk?.(item.askPrompt)}, '聊聊') : null))),
-              hiddenFolded.length > 0
-                ? h('details', {className: 'muse-more-disclosure'},
-                  h('summary', null, `还有 ${hiddenFolded.length} 件安静收起的事项`),
-                  ...hiddenFolded.map(item => h('div', {key: item.key, className: 'muse-hairline-row'},
-                    h('div', {className: 'muse-hairline-main'},
-                      h('div', {className: 'muse-hairline-title'}, item.title),
-                      h('div', {className: 'muse-hairline-sub muse-session-meta'},
-                        item.session ? h(SessionStatus, {session: item.session}) : null,
-                        item.sourceLabel)),
-                    h('div', {className: 'muse-hairline-actions'},
-                      h('button', {
-                        type: 'button', className: 'muse-btn-link',
-                        onClick: () => model.prebakeCount && item.session ? onViewDetails?.(item.session.id) : onPinFocus?.(item.key),
-                      }, model.prebakeCount && item.session ? '查看详情 ›' : '切到焦点'),
-                      item.session?.status === 'prebake' ? h(PrebakeDismiss, {session: item.session, busy, onMuseAct}) : null))))
-                : null)
-            : null,
           model.proactiveSettings && model.carouselCards.length > 5
             ? h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onOpenTab?.('threads')},
               `全部 ${model.carouselCards.length} 件 ›`) : null),
@@ -895,10 +1372,36 @@ export function createMuseViews(React) {
           model.stage4Timeline ? h('div', {className: 'muse-rail-group'},
             h('h3', {className: 'muse-rail-title'},
               h('span', null, '日程与随手办'),
-              h('span', {className: 'muse-section-note'}, `${model.stage4Timeline.length} 项待处理`)),
-            model.stage4Timeline.length ? model.stage4Timeline.map(row => h(Stage4TimelineRow, {
-              key: `${row.kind}:${row.id}`, row, busy, onOpenSession: onViewDetails, onAsk: onCarryPrompt ?? onAsk,
-            })) : h('p', {className: 'muse-rail-empty'},
+              h('div', {className: 'muse-hairline-actions'},
+                h('span', {className: 'muse-section-note'}, `${model.stage4Timeline.length} 项待处理`),
+                onMuseAct ? h('button', {
+                  type: 'button',
+                  className: 'muse-btn-link',
+                  'data-muse-reminder-add-toggle': true,
+                  onClick: () => setAddingReminder(v => !v),
+                }, addingReminder ? '收起' : '+ 记一条') : null)),
+            addingReminder ? h('form', {className: 'muse-reminder-inline-form', onSubmit: submitReminder},
+              h('input', {
+                type: 'text',
+                className: 'muse-input',
+                placeholder: '想提醒自己什么？',
+                value: reminderDraft,
+                disabled: busy,
+                autoFocus: true,
+                onChange: e => setReminderDraft(e.target.value),
+              }),
+              h('button', {type: 'submit', className: 'muse-btn-primary muse-compact-button', disabled: busy || !reminderDraft.trim()}, '记下')) : null,
+            model.stage4Timeline.length ? [
+              ...timedAgenda.map(row => h(Stage4TimelineRow, {
+                key: `${row.kind}:${row.id}`, row, busy, showsTime: true, onOpenSession: onViewDetails, onAsk: onCarryPrompt ?? onAsk, onMuseAct,
+              })),
+              ...(untimedAgenda.length ? [
+                timedAgenda.length ? h('div', {key: 'untimed-head', className: 'muse-agenda-subhead'}, '随手办') : null,
+                ...untimedAgenda.map(row => h(Stage4TimelineRow, {
+                  key: `${row.kind}:${row.id}`, row, busy, showsTime: false, onOpenSession: onViewDetails, onAsk: onCarryPrompt ?? onAsk, onMuseAct,
+                })),
+              ] : []),
+            ] : h('p', {className: 'muse-rail-empty'},
               model.today.sourcesPhase === 'reading' ? '正在核对日程…' : '今天没有待处理的日程或随手办。')) : h('div', {className: 'muse-rail-group'},
             h('h3', {className: 'muse-rail-title'},
               h('span', null, '今日日程'),
@@ -950,7 +1453,7 @@ export function createMuseViews(React) {
           'aria-label': `${isExpanded ? '收起' : '打开'}${session.title}的会话`, onClick: toggle,
         }),
       },
-      h('span', {className: 'muse-thread-title'}, session.title),
+      h('span', {className: `muse-thread-title${isConversationalPromptTitle(session.title) ? ' is-conversational' : ''}`}, session.title),
       h('span', {className: 'muse-session-meta'}, [`工作区 ${workspaceTitle}`, approvedOnce && '已允许一次', progressLabel].filter(Boolean).join(' · ')),
       session.whyHere && !approvedOnce ? h('span', {className: 'muse-thread-body muse-session-summary'}, cleanPlainMarkdown(session.whyHere)) : null),
       h('div', {className: 'muse-session-row-actions'},
@@ -988,7 +1491,7 @@ export function createMuseViews(React) {
       h('div', {className: 'muse-session-meta'}, `工作区 ${session.workspaceTitle} · 事项会话`),
       session.approvedOnce ? h('p', {className: 'muse-session-execution'}, '已允许一次 · 事项继续推进') : null,
       h('div', {role: 'log', 'aria-label': '最近会话', className: 'muse-session-log'},
-        session.whyHere ? h('p', null, session.whyHere) : null,
+        session.whyHere ? h('p', null, cleanPlainMarkdown(session.whyHere)) : null,
         ...messages.map((message, index) => h('p', {key: message.id ?? index},
           h('strong', null, message.role === 'user' ? '你' : 'Dot'), ' ', message.text))),
       detail?.error ? h('p', {role: 'status'}, detail.error) : null,
@@ -1013,7 +1516,7 @@ export function createMuseViews(React) {
         onClick: () => onOpenSession?.(id)}, '打开完整会话 ›')));
   }
 
-  function MuseSessionsView({model, busy, onMuseAct, onOpenSession}) {
+  function MuseSessionsView({model, busy, onAsk, onMuseAct, onOpenSession}) {
     const [expandedId, setExpandedId] = React.useState(null);
     const [replyDrafts, setReplyDrafts] = React.useState({});
     const [sessionDetails, setSessionDetails] = React.useState({});
@@ -1055,6 +1558,8 @@ export function createMuseViews(React) {
     };
     const groups = Object.keys(approvedMap).length || model.carouselCards.some(session => session.approvedOnce)
       ? groupSessionsByStatus(model.carouselCards.map(withReceipt)) : model.statusGroups;
+    const synergyMilestones = model.mode === 'synergy' && Array.isArray(model.superagent?.milestones)
+      ? model.superagent.milestones : [];
     const counts = Object.fromEntries(groups.map(group => [group.id, group.items.length]));
     const summary = [
       {status: 'wait', label: '待拍板'},
@@ -1075,7 +1580,24 @@ export function createMuseViews(React) {
           h(SessionRow, {session, busy, isExpanded: expandedId === session.id, onToggle, onApproved, onMuseAct, onOpenSession}),
           expandedId === session.id ? h(SessionThread, {session, detail: sessionDetails[session.id],
             draft: replyDrafts[session.id] ?? '', busy, onDraft, onReply, onOpenSession}) : null))))
-        : h('p', {className: 'muse-rail-empty'}, '眼下没有在办会话。'),
+        : (!synergyMilestones.length ? h('p', {className: 'muse-rail-empty'}, '眼下没有在办会话。') : null),
+      synergyMilestones.length ? h('section', {className: 'muse-session-group', 'data-muse-synergy-group': true},
+        h('h2', {className: 'muse-session-group-title'}, h(SessionStatus, {session: {status: 'wait', statusLabel: '协同看板事项'}})),
+        ...synergyMilestones.map(ms => {
+          const desc = cleanPlainMarkdown(ms.summary || (ms.checklist ? `清单进度 ${ms.checklist.done}/${ms.checklist.total}，等待你的验收结论。` : '协同任务已提交成果，等待你的验收或下一句指示。'));
+          return h('article', {key: `ms-${ms.id}`, className: 'muse-session-row'},
+            h('div', {className: 'muse-session-open'},
+              h('span', {className: 'muse-thread-title'}, ms.title),
+              h('span', {className: 'muse-session-meta'}, `SuperAgent 协同 · ${ms.blocked ? '需要你解卡' : '待你验收'}`),
+              desc ? h('span', {className: 'muse-thread-body muse-session-summary'}, desc) : null),
+            onAsk ? h('div', {className: 'muse-session-row-actions'},
+              h('button', {
+                type: 'button',
+                className: 'muse-btn-link',
+                disabled: busy,
+                onClick: () => onAsk(`请对照「${ms.title}」的当前状态帮我核对关键验收点，我还需要注意什么？`),
+              }, '聊聊')) : null);
+        })) : null,
       h('details', {className: 'muse-more-disclosure', 'data-muse-session-archive': true},
         h('summary', null, `查看已办妥与全部历史会话（${model.archivedSessions.length}）`),
         model.archivedSessions.length
@@ -1085,7 +1607,7 @@ export function createMuseViews(React) {
 
   function MuseThreadsView({model, onAsk, busy, onMuseAct, onOpenSession}) {
     const [filter, setFilter] = React.useState('all');
-    if (model.v10) return h(MuseSessionsView, {model, busy, onMuseAct, onOpenSession});
+    if (model.v10) return h(MuseSessionsView, {model, busy, onAsk, onMuseAct, onOpenSession});
     const filters = [
       {id: 'all', label: '全部脉络'},
       {id: 'attention', label: '等待与承诺'},
@@ -1149,7 +1671,7 @@ export function createMuseViews(React) {
     return h('details', {className: 'muse-memory-evidence', 'data-muse-note-id': item.id},
       h('summary', {className: item.active === false ? 'muse-memory-paused' : undefined},
         h('span', {className: 'muse-memory-summary-main'},
-          h('span', {className: 'muse-memory-text'}, item.text),
+          h('span', {className: 'muse-memory-text'}, cleanPlainMarkdown(item.text)),
           item.tagBadge ? h('span', {className: 'muse-memory-badge'},
             h('span', {className: 'muse-session-dot is-ai-inline', 'aria-hidden': true}), item.tagBadge) : null,
           item.active === false ? h('span', {className: 'muse-section-note'}, '已暂停') : null),
@@ -1214,13 +1736,13 @@ export function createMuseViews(React) {
         type: 'button', className: 'muse-btn-link danger', 'data-muse-note-delete': item.id,
         disabled: busy, onClick: () => onMuseAct?.({action: 'memory_item', id: item.id, remove: true}),
       }, '忘掉')));
+    const hasAnyBucketItems = model.memoryGroups.some(group => group.items.length > 0);
+    const visibleBuckets = hasAnyBucketItems
+      ? model.memoryGroups.filter(group => group.items.length > 0)
+      : model.memoryGroups;
     return [
-      model.stage4Memory ? h('section', {key: 'stage4-memory', className: 'muse-section'},
-        h('div', {className: 'muse-section-head'},
-          h('h2', {className: 'muse-section-title'}, '活体记忆'),
-          h('span', {className: 'muse-memory-budget', 'data-muse-memory-budget': true},
-            model.memoryBytes === null ? '4 KB' : `${(model.memoryBytes / 1024).toFixed(1)} / 4 KB`)),
-        ...model.memoryGroups.map(group => h('section', {key: group.id, className: 'muse-memory-bucket', 'data-muse-memory-group': group.id},
+      model.stage4Memory ? h('div', {key: 'stage4-memory', className: 'muse-memory-groups'},
+        ...visibleBuckets.map(group => h('section', {key: group.id, className: 'muse-section muse-memory-bucket', 'data-muse-memory-group': group.id},
           h('h3', {className: 'muse-trait-group-title'}, group.label),
           group.items.length
             ? group.items.map(item => h(MemoryEvidence, {key: item.id, item, busy, onMuseAct}))
@@ -1231,13 +1753,14 @@ export function createMuseViews(React) {
           ? model.routines.map(routine => {
             const cleanDesc = cleanRoutineSummary(routine);
             const metaLine = [routine.scheduleLabel, cleanDesc].filter(Boolean).join(' · ');
+            const cleanReceipt = routine.lastReceipt ? cleanRoutineReceipt(routine.lastReceipt) : '';
             return h('article', {key: routine.id, className: 'muse-hairline-row', 'data-muse-routine-id': routine.id},
               h('div', {className: 'muse-hairline-main'},
-                h('h3', {className: 'muse-memory-text'}, routine.title),
+                h('h3', {className: 'muse-routine-title'}, routine.title),
                 metaLine ? h('p', {className: 'muse-hairline-sub'}, metaLine) : null,
-                routine.lastReceipt
+                cleanReceipt
                   ? h('p', {className: `muse-routine-receipt${routine.id === 'daily-digest' && digestCompleted ? ' is-done' : ''}`},
-                    routine.id === 'daily-digest' && digestCompleted ? `✓ ${cleanPlainMarkdown(routine.lastReceipt)}` : cleanPlainMarkdown(routine.lastReceipt))
+                    cleanReceipt)
                   : null),
               h('div', {className: 'muse-hairline-actions'},
                 h('button', {
@@ -1309,8 +1832,10 @@ export function createMuseViews(React) {
         h('header', {className: 'muse-sheet-header'},
           h('p', {className: 'muse-kicker'}, '个人工作区'),
           h('h1', {className: 'muse-greeting'}, '关于你的记忆'),
-          model.stage4Memory ? h('p', {className: 'muse-subline'},
-            `${model.memoryGroups.reduce((count, group) => count + group.items.length, 0)} 条生效的记忆，${model.routines.length} 项守候。`) : null,
+          model.stage4Memory ? h('div', {className: 'muse-subline muse-memory-masthead-sub'},
+            h('span', null, `${model.memoryGroups.reduce((count, group) => count + group.items.length, 0)} 条生效的记忆，${model.routines.length} 项守候。`),
+            h('span', {className: 'muse-memory-budget', 'data-muse-memory-budget': true},
+              model.memoryBytes === null ? '4 KB' : `${(model.memoryBytes / 1024).toFixed(1)} / 4 KB`)) : null,
           !model.memoryItems ? h('p', {className: 'muse-subline'}, '随时改写或忘掉已经记下的偏好、节律与随记。') : null),
         h('div', {className: 'muse-note-composer'},
           model.memoryItems ? h('select', {
@@ -1348,7 +1873,7 @@ export function createMuseViews(React) {
             disabled: busy || !noteDraft.trim(),
             onClick: () => void submitNote(),
           }, '记下来')),
-        model.mode === 'synergy'
+        model.mode === 'synergy' && noteDraft.trim().length > 0
           ? h('label', {style: {display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--dot-muted)', marginBottom: 18}},
             h('input', {type: 'checkbox', checked: alsoQueue, onChange: event => setAlsoQueue(event.target.checked)}),
             '这条顺口如果是工程任务，同时放进 SuperAgent「待确认」栏')
@@ -1972,7 +2497,9 @@ export function createMuseViews(React) {
   }) {
     const scrollRef = React.useRef(null);
     const [prebakeDetailId, setPrebakeDetailId] = React.useState(null);
+    const [microCardDetailId, setMicroCardDetailId] = React.useState(null);
     const prebakeDetail = model.carouselCards.find(item => item.id === prebakeDetailId && item.status === 'prebake');
+    const microCardDetail = (model.microCards || []).find(item => item.id === microCardDetailId);
     const selectSession = id => {
       if (model.carouselCards.some(item => item.id === id && item.status === 'prebake')) setPrebakeDetailId(id);
       else onOpenSession?.(id);
@@ -2015,6 +2542,7 @@ export function createMuseViews(React) {
             onOpenProject,
             onOpenSession,
             onViewDetails: selectSession,
+            onOpenMicroCard: id => setMicroCardDetailId(id),
             onMuseAct,
             onOpenWorkspacePicker,
             onOpenTab: onTab,
@@ -2073,6 +2601,10 @@ export function createMuseViews(React) {
       prebakeDetail ? h(PrebakeDetail, {
         key: prebakeDetail.id, session: prebakeDetail, busy, onMuseAct, onOpenSession,
         onClose: () => setPrebakeDetailId(null),
+      }) : null,
+      microCardDetail ? h(MuseMicroCardDialog, {
+        key: microCardDetail.id, card: microCardDetail, busy, onMuseAct, onAsk,
+        onClose: () => setMicroCardDetailId(null),
       }) : null,
       h(MuseBriefDialog, {
         open: briefOpen,

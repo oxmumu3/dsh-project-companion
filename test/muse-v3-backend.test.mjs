@@ -687,3 +687,60 @@ test('desktop session actions read without a notification and forward only the r
     assert.equal((await absent.act({action, id: 's'})).code, 'UNAVAILABLE');
   }
 });
+
+test('muse route serves embedded editorial font woff and controller forwards micro_card_act and reminder_act', async () => {
+  const registered = [];
+  const calls = [];
+  const controller = createMuseController({
+    personalProfile: {snapshot: async () => ({})},
+    onChange: () => calls.push('notify'),
+    mobileCompanion: {
+      actDesktopMicroCard: async input => {
+        calls.push(['micro_card_act', input]);
+        return {ok: true, microCards: [{id: input.id, title: 'DSH 插件生态动态', status: 'active'}]};
+      },
+      actDesktopReminder: async input => {
+        calls.push(['reminder_act', input]);
+        return {ok: true, reminders: [{id: input.id || 'rem-new', text: input.text || '记一笔', done: true}]};
+      },
+    },
+  });
+
+  const unregisterFns = [];
+  const ctx = {
+    get(name) {
+      if (name !== 'connection') return null;
+      return {
+        fetch: {
+          register(entry) {
+            registered.push(entry);
+            return () => unregisterFns.push(entry.path);
+          },
+        },
+      };
+    },
+  };
+  const stop = registerMuseRoute(ctx, {controller});
+  assert.equal(registered.length, 1);
+
+  const fontRes = await registered[0].fetch(new Request('http://localhost/api/project_companion/muse?asset=editorial-font.woff'));
+  assert.equal(fontRes.status, 200);
+  assert.equal(fontRes.headers.get('Content-Type'), 'font/woff');
+  const fontBuf = await fontRes.arrayBuffer();
+  assert.ok(fontBuf.byteLength > 100000);
+
+  const microRes = await controller.act({action: 'micro_card_act', id: 'dsh-ecosystem-radar', operation: 'refresh'});
+  assert.equal(microRes.ok, true);
+  assert.equal(microRes.microCards[0].id, 'dsh-ecosystem-radar');
+
+  const remRes = await controller.act({action: 'reminder_act', id: 'rem-1', operation: 'toggle'});
+  assert.equal(remRes.ok, true);
+  assert.deepEqual(calls, [
+    ['micro_card_act', {id: 'dsh-ecosystem-radar', operation: 'refresh'}],
+    'notify',
+    ['reminder_act', {id: 'rem-1', text: undefined, timeLabel: undefined, operation: 'toggle'}],
+    'notify',
+  ]);
+  stop();
+  assert.deepEqual(unregisterFns, ['/api/project_companion/muse']);
+});

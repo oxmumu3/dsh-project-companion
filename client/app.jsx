@@ -15,7 +15,7 @@ import {createMuseViews} from './muse/muse-views.jsx';
 
 const museSnapshotFields = [
   'profile', 'digest', 'superagent', 'workspaceBrief', 'staleProjectMemories', 'mobile',
-  'dossiers', 'carouselCards', 'memoryItems', 'routines', 'connectors', 'contextMode', 'mountedWorkspaces',
+  'dossiers', 'carouselCards', 'microCards', 'memoryItems', 'routines', 'connectors', 'contextMode', 'mountedWorkspaces',
   'liveInsight', 'proactiveSettings', 'scheduleItems', 'reminders',
 ];
 const updateMuseSnapshot = (previous, value) => ({
@@ -44,7 +44,11 @@ export default function createDotClient(require){
     const {TodayOverlay}=createTodayOverlay(React);
     const {Toast,injectStyles}=createUi(React);
     const museStatusColors=`
+      @font-face{font-family:'DotEditorialSerif';font-style:normal;font-weight:400;font-display:swap;src:url('/api/project_companion/muse?asset=editorial-font.woff') format('woff');}
       .pc_dot_muse,.muse-dialog{
+        --dot-editorial-serif:'DotEditorialSerif','Songti SC','STSong','Noto Serif SC',Georgia,serif;
+        --dot-ink-2:color-mix(in srgb,var(--dot-ink) 74%,var(--dot-paper));
+        --dot-surface-soft:color-mix(in srgb,var(--dot-ink) 5%,var(--dot-paper));
         --dot-session-wait:#D4820A;
         --dot-session-run:#3E63DD;
         --dot-session-done:#288054;
@@ -114,10 +118,10 @@ export default function createDotClient(require){
     const dotFont='-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif';
     const dotAppearanceTokens={
       '--dsw-font-family':{light:dotFont,dark:dotFont},
-      '--dsw-alias-bg-base':{light:'#F6F4EF',dark:'#141413'},
-      '--dsw-alias-bg-layer-1':{light:'#eeece6',dark:'#1d1e1d'},
-      '--dsw-alias-bg-layer-2':{light:'#fffdf8',dark:'#242524'},
-      '--dsw-alias-bg-layer-3':{light:'#ffffff',dark:'#2c2e2d'},
+      '--dsw-alias-bg-base':{light:'#F6F4EF',dark:'#151412'},
+      '--dsw-alias-bg-layer-1':{light:'#EFECE3',dark:'#1D1C19'},
+      '--dsw-alias-bg-layer-2':{light:'#EFECE3',dark:'#1D1C19'},
+      '--dsw-alias-bg-layer-3':{light:'#FFFCF6',dark:'#22201D'},
       '--dsw-alias-bg-module-platform':{light:'#eeece6',dark:'#202328'},
       '--dsw-alias-label-primary':{light:'#222b35',dark:'#e7ebf0'},
       '--dsw-alias-label-secondary':{light:'#5c6672',dark:'#aab4c1'},
@@ -2302,7 +2306,7 @@ function createDotGoalBoardViews(React) {
           setup&&!readOnly?h(Modal,{open:true,closeLabel:'关闭',title:'连接微信与选择项目',className:'pc_setup_modal',onClose:()=>{setSetup(false);void refresh();}},h(SetupSection,{renderFactorySlot:props.renderFactorySlot,close:()=>{setSetup(false);void refresh();}})):null);
       }
       if(typeof ctx.layout?.selectPanel==='function'){
-        ctx.effect(()=>{if(typeof document==='undefined')return;const tag=document.createElement('style');tag.dataset.pluginCss='dsh-project-companion/workbench';tag.textContent=dotCss+personalCss+museCss;document.head.appendChild(tag);return()=>tag.remove();});
+        ctx.effect(()=>{if(typeof document==='undefined')return;const tag=document.createElement('style');tag.dataset.pluginCss='dsh-project-companion/workbench';tag.textContent=dotCss+personalCss+museCss+museStatusColors;document.head.appendChild(tag);return()=>tag.remove();});
         ctx.effect(()=>ctx.slots.inject('main',()=>ctx.slots.register({name:'main',key:dotPanel,children:{'dot.desktop.conversation':{kind:'single',scope:'session'},'dot.project.conversation':{kind:'single',scope:'session'}}},Workbench)));
         ctx.effect(()=>ctx.slots.inject('dot.project.conversation',()=>ctx.slots.register({name:'dot.project.conversation'},DesktopConversationContent)));
         ctx.effect(()=>ctx.slots.inject('dot.desktop.conversation',()=>ctx.slots.register({name:'dot.desktop.conversation'},DesktopConversationContent)));

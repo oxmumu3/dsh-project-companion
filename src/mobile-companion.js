@@ -2007,10 +2007,112 @@ export function createMobileCompanion(options = {}) {
     void ensureRelay();
   }
 
+  function readDesktopCompanionExtras() {
+    if (fullBridgeInstance?.store) {
+      const snap = fullBridgeInstance.store.getSnapshot();
+      return {
+        microCards: asArray(snap?.microCards),
+        reminders: asArray(snap?.reminders).filter(row => row && row.done !== true),
+        scheduleItems: asArray(snap?.scheduleItems),
+      };
+    }
+    let microCards = [];
+    if (stateDir) {
+      const mcPath = path.join(stateDir, 'micro-cards.json');
+      try {
+        if (fs.existsSync(mcPath)) {
+          const parsed = JSON.parse(fs.readFileSync(mcPath, 'utf8'));
+          microCards = asArray(parsed?.cards).map(card => ({
+            id: card.id,
+            title: card.title,
+            status: card.status,
+            pinnedToToday: card.pinnedToToday !== false,
+            pinnedAt: card.pinnedAt || null,
+            updatedLabel: card.updatedLabel || '',
+            updatedAt: card.updatedAt || null,
+            cadenceLabel: card.cadenceLabel || '',
+            sourceSummary: card.sourceSummary || '',
+            overview: card.overview || null,
+            blocks: asArray(card.blocks),
+            sections: asArray(card.sections),
+            shareSummary: card.shareSummary || '',
+          }));
+        }
+      } catch {
+        microCards = [];
+      }
+    }
+    return {
+      microCards,
+      reminders: embeddedState.reminders.filter(row => row && row.done !== true).map(row => ({ ...row, ...projectReminderFields(row) })),
+      scheduleItems: mobileState.appleCalendarItems.map(projectSchedule),
+    };
+  }
+
+  async function actDesktopMicroCard({ id, operation = 'refresh' } = {}) {
+    if (!id) return { ok: false, code: 'INVALID_CARD', error: '缺少微卡片编号。' };
+    if (!fullBridgeInstance?.store) {
+      return { ok: false, code: 'UNAVAILABLE', error: '微卡片刷新服务暂不可用。' };
+    }
+    try {
+      if (operation === 'refresh') {
+        const res = await fullBridgeInstance.store.refreshMicroCard(id, { live: true });
+        void broadcastSnapshot();
+        return {
+          ok: res?.ok !== false,
+          card: res?.card ?? null,
+          microCards: fullBridgeInstance.store.listMicroCards(),
+          text: res?.ok === false ? (res.error || '刷新未成功') : `已刷新「${res?.card?.title || '微卡片'}」。`,
+          ...(res?.ok === false ? { error: res.error || '刷新未成功' } : {}),
+        };
+      }
+      if (operation === 'pin' || operation === 'unpin') {
+        const res = fullBridgeInstance.store.setMicroCardPinned(id, operation === 'pin');
+        void broadcastSnapshot();
+        return {
+          ok: true,
+          card: res?.card ?? null,
+          microCards: fullBridgeInstance.store.listMicroCards(),
+          text: operation === 'pin' ? '已钉到今日焦点。' : '已移出今日焦点。',
+        };
+      }
+      return { ok: false, code: 'UNKNOWN_OP', error: '不支持的微卡片操作。' };
+    } catch (error) {
+      return { ok: false, code: 'MICROCARD_ERROR', error: error?.message || '微卡片操作未完成。' };
+    }
+  }
+
+  function actDesktopReminder({ id, text, timeLabel, operation = 'toggle' } = {}) {
+    try {
+      const action = operation === 'add' ? 'add' : operation === 'remove' ? 'remove' : 'toggle';
+      const res = fullBridgeInstance?.store
+        ? fullBridgeInstance.store.manageReminder({ action, id, text, timeLabel })
+        : mutateReminder({ action, id, text, timeLabel });
+      void broadcastSnapshot();
+      const label = res?.reminder?.text || cleanWireText(text || '');
+      const message = action === 'add'
+        ? `已记下：${label || '新提醒'}`
+        : action === 'remove'
+          ? '已删除这条提醒。'
+          : (res?.reminder?.done ? `已办妥：${label || '提醒'}` : `已恢复：${label || '提醒'}`);
+      return {
+        ok: true,
+        reminder: res?.reminder ?? null,
+        undoToken: res?.undoToken ?? null,
+        text: message,
+      };
+    } catch (error) {
+      return { ok: false, code: 'REMINDER_ERROR', error: error?.message || '提醒操作未完成。' };
+    }
+  }
+
   return {
     ensureStarted,
     summary,
     pairInfo,
+    readDesktopCompanionExtras,
+    actDesktopMicroCard,
+    actDesktopReminder,
     notifyChange: () => broadcastSnapshot(),
     readProactiveDeviceContext,
     writeProactiveDraft,

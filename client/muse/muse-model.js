@@ -140,16 +140,88 @@ function eventTimeText(event) {
 
 const sameLocalDay = (a, b) => a.toDateString() === b.toDateString();
 
+const SEMVER_RE = /^(\d+\.\d+\.\d+)-([0-9A-Za-z.-]+)$/;
+
+function splitFigureValue(value) {
+  const text = clean(value) || '—';
+  const match = text.match(SEMVER_RE);
+  if (!match) return { mainValue: text, badgeValue: '' };
+  return { mainValue: match[1], badgeValue: match[2] };
+}
+
+function inferReminderCategory(title, explicit) {
+  if (explicit === 'admin' || explicit === 'birthday' || explicit === 'doc') return explicit;
+  const text = clean(title);
+  if (/买|逛|超市|买菜|水果|买药|取件|快递|外卖|奶茶|咖啡|吃饭|喂|遛|接送/.test(text)) return 'life';
+  if (/发票|报销|账单|水费|电费|税|合同|签字|缴费|续费/.test(text)) return 'admin';
+  if (/公众号|复盘|短图文|文章|提纲|视频|思考|文案|博客|长文|脚本/.test(text)) return 'doc';
+  if (explicit === 'work' || /代码|通道|守护|插件|工作台|Agent|agent|PR|构建|修复|部署|测试|上线|发布|提案|方案|PRD/.test(text)) return 'work';
+  return 'note';
+}
+
+function isUntimedReminder(row) {
+  if (!row || row.kind !== 'reminder' || row.overdue) return false;
+  const t = clean(row.timeLabel);
+  return !t || t === '随时' || t === '待定' || t === '—';
+}
+
+function microCardKicker(card) {
+  if (card.status === 'pending') return '待启用';
+  if (card.status === 'paused') return '已暂停';
+  const id = clean(card.id).toLowerCase();
+  const title = clean(card.title);
+  if (id.includes('deepseek') || title.includes('生态')) return '生态监测';
+  if (id.includes('plugin_daily') || title.includes('日报')) return '插件日报';
+  return '数据监测';
+}
+
+function projectMicroCard(card, now = new Date()) {
+  if (!card || typeof card !== 'object') return null;
+  const id = clean(card.id);
+  const title = clean(card.title) || '未命名微卡片';
+  if (!id) return null;
+  const rawFigures = Array.isArray(card.overview?.figures) && card.overview.figures.length
+    ? card.overview.figures
+    : (Array.isArray(card.blocks) ? card.blocks.find(b => b?.type === 'metric_strip')?.items ?? [] : []);
+  const figures = rawFigures.slice(0, 2).map(fig => ({
+    label: clean(fig.label),
+    ...splitFigureValue(fig.value),
+    unit: clean(fig.unit),
+    note: clean(fig.note || fig.delta),
+  }));
+  return {
+    key: `microcard:${id}`,
+    kind: 'microcard',
+    id,
+    microCard: card,
+    title,
+    status: clean(card.status) || 'active',
+    kicker: microCardKicker(card),
+    updatedLabel: clean(card.updatedLabel) || (card.updatedAt ? atText(card.updatedAt, now) : ''),
+    figures,
+    event: clean(card.overview?.event),
+    sourceSummary: clean(card.sourceSummary),
+    cadenceLabel: clean(card.cadenceLabel),
+    sections: Array.isArray(card.sections) ? card.sections : [],
+    blocks: Array.isArray(card.blocks) ? card.blocks : [],
+  };
+}
+
 function buildStage4Timeline(schedule, reminders, now) {
   const rows = [];
   const birthdays = [];
   for (const item of schedule) {
-    const start = new Date(item?.startAt ?? '');
-    if (!item?.id || (Number.isFinite(start.getTime()) && !sameLocalDay(start, now))) continue;
+    const start = new Date(item?.startAt ?? item?.startTimestamp ?? '');
+    const mdCal = /^(\d{1,2})\/(\d{1,2})\b/.exec(clean(item?.timeLabel));
+    const calNotToday = Number.isFinite(start.getTime())
+      ? !sameLocalDay(start, now)
+      : (mdCal ? (Number(mdCal[1]) !== now.getMonth() + 1 || Number(mdCal[2]) !== now.getDate()) : false);
+    if (!item?.id || calNotToday) continue;
+    const rawCalTime = clean(item.timeLabel || item.timeText || (item.startAt && eventTimeText(item))).replace(/^\d{1,2}\/\d{1,2}\s+/, '');
     const row = {
       ...item, kind: 'event', title: clean(item.title) || '日程',
       timeLabel: item.allDay || item.isAllDayBirthday ? '全天'
-        : clean(item.timeLabel || item.timeText || (item.startAt && eventTimeText(item))).split(' – ')[0] || '今天',
+        : rawCalTime.split(' – ')[0] || '今天',
     };
     if (row.isAllDayBirthday) birthdays.push(row);
     else rows.push(row);
@@ -164,10 +236,20 @@ function buildStage4Timeline(schedule, reminders, now) {
   for (const item of reminders) {
     const title = clean(item?.text || item?.title);
     if (!item?.id || item.done === true || !title) continue;
-    const due = new Date(item.dueAt ?? '');
-    const overdue = item.overdue === true || (due < now && !sameLocalDay(due, now));
+    const due = new Date(item.dueAt ?? item.dueTimestamp ?? '');
+    const rawTime = clean(item.timeLabel);
+    const mdRem = /^(\d{1,2})\/(\d{1,2})\b/.exec(rawTime);
+    const mdOverdue = mdRem
+      ? (Number(mdRem[1]) < now.getMonth() + 1 || (Number(mdRem[1]) === now.getMonth() + 1 && Number(mdRem[2]) < now.getDate()))
+      : false;
+    const overdue = item.overdue === true || (Number.isFinite(due.getTime()) && due < now && !sameLocalDay(due, now)) || mdOverdue;
     rows.push({
-      ...item, kind: 'reminder', title, overdue, timeLabel: overdue ? '昨日' : clean(item.timeLabel) || '随时',
+      ...item,
+      kind: 'reminder',
+      title,
+      overdue,
+      iconCategory: inferReminderCategory(title, clean(item.iconCategory)),
+      timeLabel: overdue ? '昨日' : rawTime || '随时',
     });
   }
   const timeOrder = row => row.overdue ? -2 : row.timeLabel === '全天' ? -1
@@ -308,11 +390,25 @@ export function buildMuseViewModel({
     startAt: ev.startAt ?? null,
     allDay: ev.allDay === true,
   }));
-  const stage4Timeline = proactiveSettings ? buildStage4Timeline(
-    [muse?.scheduleItems, activity?.scheduleItems, activity?.events].find(Array.isArray) ?? [],
-    [muse?.reminders, activity?.reminders].find(Array.isArray) ?? [],
+  const rawScheduleItems = [muse?.scheduleItems, activity?.scheduleItems].find(Array.isArray);
+  const rawReminders = [muse?.reminders, activity?.reminders].find(Array.isArray);
+  const hasStage4Agenda = Boolean(proactiveSettings || rawScheduleItems?.length || rawReminders?.length);
+  const stage4Timeline = hasStage4Agenda ? buildStage4Timeline(
+    rawScheduleItems ?? (Array.isArray(activity?.events) ? activity.events : []),
+    rawReminders ?? [],
     safeNow,
   ) : null;
+  const stage4Agenda = stage4Timeline
+    ? {
+      timed: stage4Timeline.filter(row => !isUntimedReminder(row)),
+      untimed: stage4Timeline.filter(isUntimedReminder),
+    }
+    : null;
+  const rawMicroCards = [muse?.microCards, activity?.microCards].find(Array.isArray) ?? [];
+  const microCards = rawMicroCards
+    .filter(c => c && c.pinnedToToday !== false && c.status !== 'removed')
+    .map(c => projectMicroCard(c, safeNow))
+    .filter(Boolean);
 
   const prebakeCount = carouselCards.filter(row => row.status === 'prebake').length;
   const dailyCards = proactiveSettings || prebakeCount ? carouselCards.slice(0, 5) : carouselCards;
@@ -462,6 +558,21 @@ export function buildMuseViewModel({
       askPrompt: '帮我扫一眼今天所有已连接来源和工作区，有没有遗漏的事情？',
     };
   }
+
+  const focusDeck = (() => {
+    const ordered = [];
+    const seenKeys = new Set();
+    const pushItem = item => {
+      if (!item || seenKeys.has(item.key)) return;
+      seenKeys.add(item.key);
+      ordered.push(item);
+    };
+    candidates.filter(c => c.session?.status === 'prebake').forEach(pushItem);
+    microCards.forEach(pushItem);
+    if (focus) pushItem(focus);
+    folded.forEach(pushItem);
+    return ordered;
+  })();
 
   // De-boxed workspace rows: synergy blends SuperAgent milestones; standalone shows local project abstracts.
   const projectSessionMap = new Map();
@@ -720,7 +831,10 @@ export function buildMuseViewModel({
     mobile,
     events,
     stage4Timeline,
+    stage4Agenda,
+    microCards,
     focus,
+    focusDeck,
     folded,
     v10,
     carouselCards,
