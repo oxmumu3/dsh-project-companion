@@ -61,7 +61,7 @@ export function createMuseViews(React) {
   function MuseColophonFooter({tab}) {
     const stageClass = tab === 'today' ? 'muse-stage' : 'muse-stage-narrow';
     return h('footer', {className: `${stageClass} muse-colophon`, 'data-muse-colophon': true},
-      h('span', {className: 'muse-colophon-meta'}, 'DSH Dot v0.45.3 · MIT 开源'),
+      h('span', {className: 'muse-colophon-meta'}, 'DSH Dot v0.45.4 · MIT 开源'),
       h('nav', {className: 'muse-colophon-links', 'aria-label': '项目公开链接'},
         h('a', {className: 'muse-colophon-link', href: 'https://github.com/oxmumu3/dsh-project-companion', target: '_blank', rel: 'noopener noreferrer'}, 'GitHub 开源页'),
         h('span', {'aria-hidden': true}, '·'),
@@ -916,26 +916,21 @@ export function createMuseViews(React) {
       : [0];
     const safeActive = wrapIdx(activeIdx);
 
-    return h('section', {className: 'muse-focus-deck', 'aria-label': '今日焦点事项', 'data-muse-focus-deck': true},
+    return h('section', {
+      className: 'muse-focus-deck',
+      'aria-label': '今日焦点事项',
+      'data-muse-focus-deck': true,
+      onKeyDown: isLoop ? e => {
+        if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.target?.closest?.('input,textarea')) {
+          e.preventDefault();
+          goTo(stateRef.current.target + (e.key === 'ArrowLeft' ? -1 : 1));
+        }
+      } : undefined,
+    },
       h('div', {className: 'muse-focus-deck-head'},
         h('div', {className: 'muse-focus-deck-meta'},
           h('span', {className: 'muse-section-title'}, '焦点事项'),
-          h('span', {className: 'muse-section-note'}, `${count} 项`)),
-        isLoop ? h('div', {className: 'muse-rail-nav', role: 'group', 'aria-label': '左右切换焦点卡片'},
-          h('button', {
-            type: 'button',
-            className: 'muse-rail-arrow',
-            'data-muse-rail-prev': true,
-            'aria-label': '上一张焦点卡',
-            onClick: () => goTo(stateRef.current.target - 1),
-          }, '‹'),
-          h('button', {
-            type: 'button',
-            className: 'muse-rail-arrow',
-            'data-muse-rail-next': true,
-            'aria-label': '下一张焦点卡',
-            onClick: () => goTo(stateRef.current.target + 1),
-          }, '›')) : null),
+          h('span', {className: 'muse-section-note'}, `${count} 项`))),
       h('div', {className: `muse-rail-wrap${isLoop ? ' is-loop has-left has-right' : ''}`},
         h('div', {
           ref: railRef,
@@ -1001,8 +996,9 @@ export function createMuseViews(React) {
                 e.stopPropagation();
                 return;
               }
-              if (isPeek && !e.target?.closest?.('button,a,input')) {
+              if (isPeek) {
                 e.preventDefault();
+                e.stopPropagation();
                 goTo(stateRef.current.target + (k < stateRef.current.pos ? -1 : 1));
               }
             },

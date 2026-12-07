@@ -1163,13 +1163,25 @@ test('V3.2 projects microCards with Semver badge split, Stage 4 timed/untimed ag
   assert.match(allText(untimedHead), /随手办/);
   assert.doesNotMatch(allText(untimedSection), /待定|随时/);
 
-  // Clicking prev arrow from index 0 wraps to last card (never disabled).
-  const prevBtn = findAll(tree, n => n.props?.['data-muse-rail-prev'])[0];
-  const nextBtn = findAll(tree, n => n.props?.['data-muse-rail-next'])[0];
-  assert.ok(prevBtn && nextBtn);
-  assert.equal(prevBtn.props.disabled, undefined);
-  assert.equal(nextBtn.props.disabled, undefined);
-  prevBtn.props.onClick();
+  // Desktop focus carousel uses peeking cards + bottom pager dots (no top ‹/› arrow buttons).
+  const arrowNodes = findAll(tree, n =>
+    n.props?.['data-muse-rail-prev']
+    || n.props?.['data-muse-rail-next']
+    || hasClass(n, 'muse-rail-nav')
+    || hasClass(n, 'muse-rail-arrow')
+  );
+  assert.equal(arrowNodes.length, 0);
+  const pager = findAll(tree, n => hasClass(n, 'muse-rail-pager'))[0];
+  assert.ok(pager);
+  const pagerDots = findAll(pager, n => n.type === 'button');
+  assert.equal(pagerDots.length, model.focusDeck.length);
+  pagerDots.at(-1).props.onClick();
+  const leftPeekSlot = findAll(tree, n => hasClass(n, 'muse-card-slot') && hasClass(n, 'is-peek'))[0];
+  assert.ok(leftPeekSlot);
+  leftPeekSlot.props.onClick({preventDefault() {}, stopPropagation() {}});
+  const css = await fs.readFile(new URL('../client/muse/muse.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(css, /\.muse-rail-(nav|arrow)/);
+  assert.match(css, /\.muse-card-slot\.is-peek\s*>\s*\*\s*\{[^}]*pointer-events:\s*none/);
   await findAll(tree, n => n.props?.['data-muse-micro-refresh'] === 'dsh-ecosystem-radar')[0].props.onClick();
   assert.deepEqual(calls.at(-1), {action: 'micro_card_act', id: 'dsh-ecosystem-radar', operation: 'refresh'});
 });
