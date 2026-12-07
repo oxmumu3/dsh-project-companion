@@ -63,6 +63,9 @@ export function createMuseController({
   readPromises = () => [],
   readConnections = null,
   readSessionRows = null,
+  readSession = null,
+  replySession = null,
+  approveSession = null,
   changeDossier = null,
   undoDossier = null,
   changeConnector = null,
@@ -163,6 +166,14 @@ export function createMuseController({
       } else if (action === 'proactive_dream_run') {
         result = await proactive?.runDream({force: input.force === true}) ??
           {ok: false, code: 'UNAVAILABLE', error: '暂时无法复盘记忆。'};
+      } else if (action === 'session_read') {
+        return {ok: true, session: await readSession?.(input.id) ?? null};
+      } else if (action === 'session_reply') {
+        result = await replySession?.({id: input.id, text: input.text}) ??
+          {ok: false, code: 'UNAVAILABLE', error: '会话回复暂不可用。'};
+      } else if (action === 'session_approve') {
+        result = await approveSession?.({id: input.id, approvalId: input.approvalId, callId: input.callId}) ??
+          {ok: false, code: 'UNAVAILABLE', error: '事项批准暂不可用。'};
       } else if (action === 'dossier_act') {
         result = await changeDossier?.({id: input.id, action: input.operation}) ??
           {ok: false, code: 'UNAVAILABLE', error: '事项操作暂不可用。'};

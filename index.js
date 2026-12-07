@@ -1079,6 +1079,7 @@ export async function installCompanion(ctx,options={}){
     readConnections:connectorLedger.snapshot,changeConnector:connectorLedger.toggle,
     refreshSources:async()=>{await dotSourceReader.refreshNow();return dotSourceReader.snapshot();},
     readSessionRows:museSessionHost.snapshot,changeDossier:museSessionHost.desktopAct,undoDossier:museSessionHost.desktopUndo,
+    readSession:museSessionHost.readSession,replySession:museSessionHost.replySession,approveSession:museSessionHost.approveSession,
     archiveProjectMemory:async({projectRoot,memoryId}={})=>{
       if(disposed||await service.isPaused())throw new Error('项目助理已暂停或关闭，未修改记忆。');
       return memory.forget({root:projectRoot,sessionId:'muse-user-archive',id:memoryId,userRequested:true,authorizeMutation:async()=>!disposed&&!(await service.isPaused())&&await authorizeRoot(projectRoot)});

@@ -1079,13 +1079,22 @@ export function createDshSessionAdapter({
     return { ok: true, shared: true, liveInsight: dismiss ? null : next.liveInsight };
   }
   function updateSharedProactivePrebake(id, action) {
-    if (!['dismiss_prebake', 'adopt_prebake'].includes(action) || !id || !fs.existsSync(home)) {
+    if (!['dismiss_prebake', 'adopt_prebake', 'restore_prebake'].includes(action) || !id || !fs.existsSync(home)) {
       return { ok: false, shared: false };
     }
     const { domain, row } = sharedProactiveDomain();
     if (!row) return { ok: false, shared: false };
     const current = Object.hasOwn(row.prebakes, id) ? row.prebakes[id] : null;
-    if (!current || current.origin !== 'proactive_prebake' || current.hidden) return { ok: false, shared: false };
+    if (!current) return { ok: false, shared: false };
+    if (action === 'restore_prebake') {
+      if (current.origin !== 'adopted_prebake') return { ok: false, shared: true };
+      domain.write(checkedProactive({
+        ...row,
+        prebakes: { ...row.prebakes, [id]: { ...current, origin: 'proactive_prebake', hidden: false } },
+      }));
+      return { ok: true, shared: true };
+    }
+    if (current.origin !== 'proactive_prebake' || current.hidden) return { ok: false, shared: true };
     const dismiss = action === 'dismiss_prebake';
     const patternKey = current.patternKey || `prebake:${current.prebakeTrigger.source}:${current.prebakeTrigger.workspace}`;
     const entry = {

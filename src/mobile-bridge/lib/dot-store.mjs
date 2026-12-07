@@ -2402,6 +2402,22 @@ export class DotBridgeStore extends EventEmitter {
     return this.sessionAdapter.save(patch);
   }
 
+  #setPrebakeOrigin(id, origin) {
+    const adopting = origin === 'adopted_prebake';
+    const changed = this.sessionAdapter.updateSharedProactivePrebake?.(id, adopting ? 'adopt_prebake' : 'restore_prebake');
+    if (changed?.shared && !changed.ok) return false;
+    try {
+      this.#saveSession({ id, origin });
+    } catch (error) {
+      // A native metadata conflict must leave the shared pre-bake retryable.
+      if (changed?.ok) {
+        this.sessionAdapter.updateSharedProactivePrebake(id, adopting ? 'restore_prebake' : 'adopt_prebake');
+      }
+      throw error;
+    }
+    return true;
+  }
+
   #promoteLegacyMemoriesIfNeeded() {
     if (!this.dshHome || this.state.migrations?.stage6MemoryPromotedV1) return;
     const profileFile = path.join(path.resolve(this.dshHome), 'storages', 'project_companion_personal_profile.json');
@@ -3136,6 +3152,10 @@ export class DotBridgeStore extends EventEmitter {
     if (!entry || entry.expiresAt <= Date.now()) return fail();
     if (entry.kind === 'session') {
       if (!this.sessionAdapter.transition(entry.id, 'restore', entry.undoState).changed) return fail();
+    } else if (entry.kind === 'adopt_prebake') {
+      const current = this.#readSession(entry.id);
+      if (!current || current.origin !== 'adopted_prebake' || publicDossier(current).archived) return fail();
+      if (!this.#setPrebakeOrigin(entry.id, entry.priorOrigin || 'proactive_prebake')) return fail();
     } else if (entry.kind === 'legacy_session') {
       const current = this.#readSession(entry.id);
       if (!current?.archived || current.updatedAt !== entry.changedAt) return fail();
@@ -3193,10 +3213,8 @@ export class DotBridgeStore extends EventEmitter {
       if (previous.origin !== 'proactive_prebake' || previous.archived || previous.preparing) {
         throw new Error('这项准备已处理');
       }
-      const wasNative = this.sessionAdapter.readDossiers().some((item) => item.id === dossierId);
       if (action === 'adopt_prebake') {
-        this.sessionAdapter.updateSharedProactivePrebake?.(dossierId, 'adopt_prebake');
-        this.#saveSession({ id: dossierId, origin: 'adopted_prebake' });
+        if (!this.#setPrebakeOrigin(dossierId, 'adopted_prebake')) throw new Error('这项准备已处理');
         try {
           this.delegationLedger.record({
             source: 'proactive_prebake',
@@ -3205,33 +3223,39 @@ export class DotBridgeStore extends EventEmitter {
             detail: '用户留用了参谋预办事项',
           });
         } catch {}
-      } else {
-        this.sessionAdapter.updateSharedProactivePrebake?.(dossierId, 'dismiss_prebake');
-        if (wasNative) {
-          this.sessionAdapter.transition(dossierId, 'complete');
-        } else {
-          this.state.dossiers = this.state.dossiers.filter((item) => item.id !== dossierId);
-        }
-        this.state.dismissedPrebakeIds.push(dossierId);
-        readOptional(() => {
-          const draftPath = this.#draftPath(dossierId);
-          if (readOwnedFile(this.stateDir, draftPath)) fs.rmSync(draftPath, { force: true });
-        });
-        this.#recordMemoryObservation({
-          kind: 'dismiss_prebake', patternKey: `prebake:${previous.prebakeTrigger?.source || 'local'}:${previous.prebakeTrigger?.workspace || previous.workspaceTitle || 'personal'}`,
-          summary: `减少为「${previous.workspaceTitle || '个人事务'}」主动准备类似事项`,
-          quote: previous.title, quoteSource: dossierId, sourceText: previous.title,
-        });
-        try {
-          this.delegationLedger.record({
-            source: 'proactive_prebake',
-            outcome: 'stalled_90',
-            cause: 'dismissed_prebake',
-            label: previous.title,
-            detail: '用户忽略了预办事项',
-          });
-        } catch {}
+        const undoToken = this.#undo({ kind: 'adopt_prebake', id: dossierId, priorOrigin: previous.origin || 'proactive_prebake' });
+        this.#saveState();
+        return {
+          ok: true, dossier: this.getSession(dossierId)?.dossier ?? null,
+          undoToken, undoMessage: '已采纳', snapshot: this.getSnapshot(),
+        };
       }
+      const wasNative = this.sessionAdapter.readDossiers().some((item) => item.id === dossierId);
+      this.sessionAdapter.updateSharedProactivePrebake?.(dossierId, 'dismiss_prebake');
+      if (wasNative) {
+        this.sessionAdapter.transition(dossierId, 'complete');
+      } else {
+        this.state.dossiers = this.state.dossiers.filter((item) => item.id !== dossierId);
+      }
+      this.state.dismissedPrebakeIds.push(dossierId);
+      readOptional(() => {
+        const draftPath = this.#draftPath(dossierId);
+        if (readOwnedFile(this.stateDir, draftPath)) fs.rmSync(draftPath, { force: true });
+      });
+      this.#recordMemoryObservation({
+        kind: 'dismiss_prebake', patternKey: `prebake:${previous.prebakeTrigger?.source || 'local'}:${previous.prebakeTrigger?.workspace || previous.workspaceTitle || 'personal'}`,
+        summary: `减少为「${previous.workspaceTitle || '个人事务'}」主动准备类似事项`,
+        quote: previous.title, quoteSource: dossierId, sourceText: previous.title,
+      });
+      try {
+        this.delegationLedger.record({
+          source: 'proactive_prebake',
+          outcome: 'stalled_90',
+          cause: 'dismissed_prebake',
+          label: previous.title,
+          detail: '用户忽略了预办事项',
+        });
+      } catch {}
       this.#saveState();
       return { ok: true, dossier: this.getSession(dossierId)?.dossier ?? null, snapshot: this.getSnapshot() };
     }

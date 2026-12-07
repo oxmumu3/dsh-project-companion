@@ -8,6 +8,7 @@ import {createDotConnectorLedger} from '../src/dot-connector-ledger.js';
 import {createDotSources} from '../src/dot-sources.js';
 import {createMuseController} from '../src/muse-route.js';
 import {createMuseSessionHost} from '../src/muse-session-host.js';
+import {createProactiveWatermark} from '../src/proactive-watermark.js';
 import {createSessionLedger, sessionLedgerRowSchema} from '../src/session-ledger.js';
 import {createWorkspaceAccess, workspaceAccessRowSchema} from '../src/workspace-access.js';
 
@@ -110,6 +111,14 @@ test('native chat returns only the selected host turn and the ledger reflects ar
   assert.deepEqual(streamed, [{type: 'text_delta', delta: 'selected session '}, {type: 'text_delta', delta: 'reply'}]);
   assert.equal((await host.readSession(one.id)).messages[0].text, response.reply);
   assert.equal((await host.snapshot()).todayFocus.workspaceTitle, 'Agent');
+  const inline = await host.replySession({id: one.id, text: '  继续  '});
+  assert.equal(inline.ok, true);
+  assert.equal(inline.reply, response.reply);
+  assert.equal(inline.session.id, one.id);
+  for (const invalid of ['', '  ', 42, '长'.repeat(4001)]) {
+    assert.equal((await host.replySession({id: one.id, text: invalid})).ok, false);
+  }
+  assert.equal((await host.replySession({id: 'other', text: '继续'})).ok, false);
   const archived = await host.desktopAct({id: one.id, action: 'complete'});
   assert.equal(archived.ok, true);
   assert.equal((await host.snapshot()).todayFocus, null);
@@ -472,4 +481,93 @@ test('connector ledger distinguishes transient unavailable vs needs_authorizatio
   const refreshOk = await muse.act({action: 'sources_refresh'});
   assert.equal(refreshOk.ok, true);
   assert.match(refreshOk.text, /恢复正常/);
+});
+
+test('desktop adoption and its one-use undo persist the original prebake and trigger', async () => {
+  const id = 'prepared', root = '/work/project';
+  const metadata = {origin: 'proactive_prebake', hidden: false, patternKey: 'schedule',
+    prebakeTrigger: {source: 'calendar', workspace: 'Project', tokenCost: 25}};
+  const store = memoryStore();
+  await store.put('profile', {id: 'profile', version: 1, watermarks: {}, seen: {}, liveInsight: null,
+    insightPattern: '', insightUrgent: false, feedback: [], prebakes: {[id]: metadata}, budgetDay: '', pushed: 0, prepared: 1});
+  const proactive = createProactiveWatermark({store});
+  await proactive.snapshot();
+  const ledger = createSessionLedger({store: memoryStore()});
+  await ledger.apply({sessionId: id, root, title: '准备议程', kind: 'start'});
+  const host = createMuseSessionHost({ctx: {get() {}}, ledger,
+    workspaceAccess: {capture: async () => ({grants: [{root, label: 'Project'}]}), authorizeSync: () => true, assertCurrent() {}},
+    canRun: async () => true, isForeground: async () => false, foregroundSession: async () => null,
+    getPrebakeMetadata: proactive.getPrebakeMetadata, mutatePrebake: proactive.actPrebake});
+  const controller = createMuseController({personalProfile: {snapshot: () => ({})},
+    changeDossier: host.desktopAct, undoDossier: host.desktopUndo});
+  const adopted = await controller.act({action: 'dossier_act', operation: 'adopt_prebake', id});
+  assert.equal(adopted.ok, true);
+  assert.equal(adopted.text, '已采纳预办，转入在办。');
+  assert.ok(adopted.undoToken && Date.parse(adopted.undoExpiresAt) > Date.now());
+  assert.equal('undoState' in adopted, false);
+  assert.equal((await host.readSession(id)).origin, 'adopted_prebake');
+  const undone = await controller.act({action: 'dossier_undo', undoToken: adopted.undoToken});
+  assert.equal(undone.text, '已撤回采纳，回到预办。');
+  assert.deepEqual((await store.get('profile')).prebakes[id], metadata);
+  assert.equal((await host.readSession(id)).origin, metadata.origin);
+  assert.equal((await host.desktopUndo({undoToken: adopted.undoToken})).ok, false);
+  assert.equal((await proactive.actPrebake({id, action: 'restore_prebake'})).ok, false);
+});
+
+test('one-click approval is bound to the current request in the granted session', async () => {
+  const id = 'review', root = '/work/project';
+  const scope = {sessionId: id, root, title: '确认排期'};
+  const ledger = createSessionLedger({store: memoryStore()});
+  await ledger.apply({...scope, kind: 'approval-asked', approvalId: 'a1', callId: 'c1'});
+  const calls = [];
+  const approvals = {decide(target, decision) {
+    assert.equal(this, approvals);
+    calls.push([target, decision]);
+    return true;
+  }};
+  const services = {};
+  const host = createMuseSessionHost({ctx: {get: key => services[key]}, ledger,
+    workspaceAccess: {capture: async () => ({grants: [{root, label: '编辑部'}]}), authorizeSync: () => true, assertCurrent() {}},
+    canRun: async () => true, isForeground: async () => false, foregroundSession: async () => null});
+  const request = {id, approvalId: 'a1', callId: 'c1'};
+  assert.deepEqual((await host.readSession(id)).pendingApproval, {id: 'a1', callId: 'c1'});
+  assert.equal((await host.approveSession(request)).fallback, 'open_session');
+  services.approvals = approvals;
+  assert.equal((await host.approveSession({...request, approvalId: 'another'})).ok, false);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(await host.approveSession(request), {ok: true, approvedSessionId: id, text: '已允许一次，事项继续推进。'});
+  assert.deepEqual(calls, [['a1', 'allow-once']]);
+  await ledger.apply({...scope, kind: 'approval-decided', approvalId: 'a1'});
+  assert.equal('pendingApproval' in (await host.readSession(id)), false);
+  assert.equal((await host.approveSession(request)).ok, false);
+});
+
+test('inline actions prefer the native gateway, pass the exact session and keep terminal errors', async () => {
+  const {host, ledger, id} = await transcriptFixture();
+  const prompts = [], controls = [];
+  host.gateway.prompt = async input => {
+    prompts.push(input);
+    return {ok: true, reply: '已收到补充'};
+  };
+  const sent = await host.replySession({id, text: '  补一行  '});
+  assert.equal(sent.reply, '已收到补充');
+  assert.equal(sent.session.id, id);
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].text, '补一行');
+  assert.equal(prompts[0].sessionId, id);
+  assert.match(prompts[0].operationId, /^[0-9a-f-]{36}$/);
+  host.gateway.prompt = async () => ({ok: false, error: '正在处理会话'});
+  assert.deepEqual(await host.replySession({id, text: '请继续'}), {ok: false, error: '正在处理会话'});
+
+  await ledger.apply({sessionId: id, root: '/work/project', kind: 'approval-asked', approvalId: 'a2', callId: 'c2'});
+  host.gateway.control = async ({signal, ...input}) => {
+    assert.equal(signal.aborted, false);
+    controls.push(input);
+    await ledger.apply({sessionId: id, root: '/work/project', kind: 'approval-decided', approvalId: 'a2'});
+    return {ok: true};
+  };
+  const approved = await host.approveSession({id, approvalId: 'a2', callId: 'c2'});
+  assert.equal(approved.approvedSessionId, id);
+  assert.deepEqual(controls, [{sessionId: id, action: 'approve', approvalId: 'a2', callId: 'c2'}]);
+  assert.equal((await host.readSession(id)).status, 'run');
 });

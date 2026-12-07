@@ -29,6 +29,8 @@ async function loadMuseViews(t) {
 }
 
 function runtime() {
+  // Stateful React test harness preserving component hook slots across re-renders.
+  const hookStore = new Map();
   const stack = [];
   const React = {
     createElement: (type, props, ...children) => ({
@@ -54,18 +56,20 @@ function runtime() {
     useEffect: () => {},
     useMemo: fn => fn(),
   };
-  const expand = node => {
+  const expand = (node, keyPath = 'root') => {
     if (node === null || node === undefined || typeof node === 'boolean') return null;
     if (typeof node === 'string' || typeof node === 'number') return node;
-    if (Array.isArray(node)) return node.map(expand).flat(Infinity).filter(x => x !== null);
+    if (Array.isArray(node)) return node.map((item, i) => expand(item, `${keyPath}[${i}]`)).flat(Infinity).filter(x => x !== null);
     if (typeof node.type === 'function') {
-      const frame = {cursor: 0, slots: []};
-      stack.push(frame);
-      try { return expand(node.type(node.props)); } finally { stack.pop(); }
+      const id = `${keyPath}:${node.type.name || 'fn'}`;
+      let slots = hookStore.get(id);
+      if (!slots) { slots = []; hookStore.set(id, slots); }
+      stack.push({cursor: 0, slots});
+      try { return expand(node.type(node.props), id); } finally { stack.pop(); }
     }
     return {
       ...node,
-      children: (node.children ?? []).map(expand).flat(Infinity).filter(x => x !== null),
+      children: (node.children ?? []).map((c, i) => expand(c, `${keyPath}.${i}`)).flat(Infinity).filter(x => x !== null),
     };
   };
   return {React, expand};
@@ -271,6 +275,9 @@ test('muse.css uses --dot-* semantic tokens without raw hex/rgb, uses @container
   const noComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
   assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(noComments), false, 'muse.css must not hardcode hex colors');
   assert.equal(/\brgba?\s*\(/.test(noComments), false, 'muse.css must not hardcode rgb()/rgba() colors');
+  assert.match(noComments, /\.muse-today-prebakes\s*\{[^}]*display:\s*inline-flex;[^}]*align-items:\s*center;[^}]*gap:\s*6px;/);
+  assert.match(noComments, /\.muse-today-prebakes \.muse-session-dot\s*\{[^}]*margin:\s*0;/);
+  assert.match(noComments, /\.muse-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\);[^}]*gap:\s*28px;/);
   assert.match(noComments, /container-type:\s*inline-size;/);
   assert.match(noComments, /container-name:\s*muse;/);
   assert.match(noComments, /@container\s+muse\s*\(\s*max-width:\s*740px\s*\)/);
@@ -315,49 +322,7 @@ test('buildMuseViewModel & MuseTodayView support Half-Step 1 editable draft slip
   assert.equal(model.focus.primaryAction.promiseId, 'prom-1');
   assert.equal(model.focus.primaryAction.draftText, model.focus.draftSlip);
 
-  // Stateful React test harness preserving component hook slots across re-renders.
-  const hookStore = new Map();
-  const stack = [];
-  const React = {
-    createElement: (type, props, ...children) => ({
-      type,
-      props: props ?? {},
-      children: children.flat(Infinity).filter(c => c !== null && c !== undefined && c !== false && c !== true),
-    }),
-    useState: initial => {
-      const frame = stack.at(-1);
-      const index = frame.cursor++;
-      if (!(index in frame.slots)) frame.slots[index] = typeof initial === 'function' ? initial() : initial;
-      return [
-        frame.slots[index],
-        next => { frame.slots[index] = typeof next === 'function' ? next(frame.slots[index]) : next; },
-      ];
-    },
-    useRef: initial => {
-      const frame = stack.at(-1);
-      const index = frame.cursor++;
-      if (!(index in frame.slots)) frame.slots[index] = {current: initial};
-      return frame.slots[index];
-    },
-    useEffect: () => {},
-    useMemo: fn => fn(),
-  };
-  const expand = (node, keyPath = 'root') => {
-    if (node === null || node === undefined || typeof node === 'boolean') return null;
-    if (typeof node === 'string' || typeof node === 'number') return node;
-    if (Array.isArray(node)) return node.map((item, i) => expand(item, `${keyPath}[${i}]`)).flat(Infinity).filter(x => x !== null);
-    if (typeof node.type === 'function') {
-      const id = `${keyPath}:${node.type.name || 'fn'}`;
-      let slots = hookStore.get(id);
-      if (!slots) { slots = []; hookStore.set(id, slots); }
-      stack.push({cursor: 0, slots});
-      try { return expand(node.type(node.props), id); } finally { stack.pop(); }
-    }
-    return {
-      ...node,
-      children: (node.children ?? []).map((c, i) => expand(c, `${keyPath}.${i}`)).flat(Infinity).filter(x => x !== null),
-    };
-  };
+  const {React, expand} = runtime();
   const findAll = (tree, pred, acc = []) => {
     if (!tree || typeof tree !== 'object') return acc;
     if (Array.isArray(tree)) { for (const x of tree) findAll(x, pred, acc); return acc; }
@@ -616,7 +581,16 @@ test('Muse v10 shows the active cards, opens native sessions and restores an arc
   assert.match(allText(tree), /1\/2 步/);
   assert.match(allText(tree), /完整成稿 · 1650 字/);
   assert.doesNotMatch(allText(tree), /65%/);
-  findAll(tree, item => item.props['data-muse-session-open'] === 'wait')[0].props.onClick();
+  const toggle = findAll(tree, item => item.props['data-muse-session-toggle'] === 'wait')[0];
+  assert.equal(toggle?.type, 'button');
+  assert.equal(toggle.props['aria-expanded'], false);
+  await toggle.props.onClick();
+  const expanded = render('threads');
+  assert.equal(findAll(expanded, item => item.props['data-muse-session-toggle'] === 'wait')[0].props['aria-expanded'], true);
+  const tray = findAll(expanded, item => item.props['data-muse-session-thread'] === 'wait')[0];
+  const open = findAll(tray, item => item.props['data-muse-session-open'] === 'wait')[0];
+  assert.equal(allText(open), '打开完整会话 ›');
+  open.props.onClick();
   findAll(tree, item => item.props['data-muse-session-complete'] === 'wait')[0].props.onClick();
   const archive = findAll(tree, item => item.props['data-muse-session-archive'])[0];
   assert.equal(archive.type, 'details');
@@ -625,6 +599,7 @@ test('Muse v10 shows the active cards, opens native sessions and restores an arc
   findAll(archive, item => item.props['data-muse-session-reopen'] === 'archived')[0].props.onClick();
   assert.deepEqual(opened, ['wait']);
   assert.deepEqual(actions, [
+    {action: 'session_read', id: 'wait'},
     {action: 'dossier_act', id: 'wait', operation: 'complete'},
     {action: 'dossier_act', id: 'archived', operation: 'reopen'},
   ]);
@@ -679,7 +654,7 @@ test('Muse v10 counts only iPhone permissions an actual paired device reported',
   assert.match(allText(health), /在手机查看/);
 });
 
-test('Muse Day-0 onboarding, dual-platform download/pair dialog, and collapsible session groups', async t => {
+test('Muse Day-0 onboarding, dual-platform download/pair dialog, and status groups', async t => {
   const {createMuseViews} = await loadMuseViews(t);
   const {React, expand} = runtime();
   const {MuseTodayView, MuseThreadsView, MuseMobilePairDialog} = createMuseViews(React);
@@ -724,10 +699,9 @@ test('Muse Day-0 onboarding, dual-platform download/pair dialog, and collapsible
   assert.equal(findProp(postSetupToday, 'data-muse-context-hint').length, 1);
 
   const sessions = expand(React.createElement(MuseThreadsView, {model}));
-  const groups = findProp(sessions, 'data-muse-session-group');
-  assert.equal(groups.length, 4);
-  assert.equal(groups[0].props.open, true);
-  assert.equal(groups[3].props.open, false);
+  const groups = findProp(sessions, 'data-muse-status-group');
+  assert.deepEqual(groups.map(group => group.props['data-muse-status-group']), ['wait', 'quiet']);
+  assert.deepEqual(findProp(groups[1], 'data-muse-session-toggle').map(row => row.props['data-muse-session-toggle']), ['s2', 's3', 's4']);
 
   const pairDialog = expand(React.createElement(MuseMobilePairDialog, {
     open: true,
@@ -1032,4 +1006,98 @@ test('MuseTodayView and MuseConnectionsView separate transient unavailable from 
   findAll(connAuth, n => n.props['data-muse-connector-toggle'] === 'dida')[0].props.onClick();
   assert.deepEqual(authCalls[1], ['dida', {force: true}]);
   assert.deepEqual(actions[2], {action: 'connector_toggle', id: 'dida', enabled: false});
+});
+
+test('a confirmed approval moves the same session to running and its receipt opens an IME-safe reply', async t => {
+  const {createMuseViews} = await loadMuseViews(t);
+  const {React, expand} = runtime();
+  const {MuseWorkbench} = createMuseViews(React);
+  const row = {id: 'review', title: '核对修订稿', workspaceTitle: '编辑部', state: 'needs_you',
+    needs: {kind: 'approval', id: 'a1', callId: 'c1'}};
+  const model = buildMuseViewModel({muse: {dossiers: [row]}});
+  const calls = [], opened = [];
+  let allow = false;
+  const render = (tab = 'threads') => expand(React.createElement(MuseWorkbench, {model, tab,
+    onOpenSession: id => opened.push(id),
+    onMuseAct: async input => {
+      calls.push(input);
+      if (input.action === 'session_approve') return allow ? {ok: true} : {ok: false, fallback: 'open_session'};
+      return {ok: true, session: {id: row.id, messages: [{role: 'assistant', text: input.text || '修订稿已准备好'}]}};
+    },
+  }));
+  const get = (tree, key, value = row.id) => findAll(tree, item => item.props['data-muse-' + key] === value)[0];
+  assert.ok(get(render('today'), 'session-approve'));
+  await get(render(), 'session-approve').props.onClick();
+  assert.deepEqual(opened, [row.id]);
+  assert.ok(get(render(), 'status-group', 'wait'));
+  allow = true;
+  await get(render(), 'session-approve').props.onClick();
+  assert.deepEqual(calls.at(-1), {action: 'session_approve', id: row.id, approvalId: 'a1', callId: 'c1'});
+  const running = get(render(), 'status-group', 'run');
+  assert.match(allText(running), /核对修订稿/);
+  assert.match(allText(running), /工作区 编辑部 · 已允许一次/);
+  assert.equal(get(render(), 'status-group', 'wait'), undefined);
+  const receipt = get(running, 'approval-receipt');
+  assert.equal(allText(receipt), '查看会话 ›');
+  await receipt.props.onClick();
+  const tray = get(render(), 'session-thread');
+  assert.match(allText(tray), /已允许一次 · 事项继续推进/);
+  assert.match(allText(findAll(tray, item => item.props.role === 'log')[0]), /修订稿已准备好/);
+  const input = get(tray, 'session-reply-input');
+  input.props.onChange({target: {value: ' 补上日期 '}});
+  let blocked = 0;
+  const enter = extra => ({key: 'Enter', preventDefault: () => blocked++, ...extra});
+  input.props.onCompositionStart();
+  input.props.onKeyDown(enter({}));
+  await get(render(), 'session-form').props.onSubmit(enter({}));
+  input.props.onCompositionEnd();
+  input.props.onKeyDown(enter({nativeEvent: {isComposing: true}}));
+  input.props.onKeyDown(enter({keyCode: 229}));
+  assert.equal(blocked, 4);
+  assert.equal(calls.some(call => call.action === 'session_reply'), false);
+  await get(render(), 'session-form').props.onSubmit({preventDefault() {}});
+  assert.deepEqual(calls.at(-1), {action: 'session_reply', id: row.id, text: '补上日期'});
+  assert.equal(get(render(), 'session-reply-input').props.value, '');
+  assert.match(allText(get(render(), 'session-thread')), /补上日期/);
+  await get(render(), 'session-toggle').props.onClick();
+  assert.equal(get(render(), 'session-thread'), undefined);
+  await get(render(), 'approval-receipt').props.onClick();
+  assert.equal(calls.filter(call => call.action === 'session_read').length, 1);
+});
+
+test('prebake leads the five nonempty status groups and Today offers direct adoption', async t => {
+  const {createMuseViews} = await loadMuseViews(t);
+  const {React, expand} = runtime();
+  const {MuseWorkbench} = createMuseViews(React);
+  const row = {id: 'prep', origin: 'proactive_prebake', artifactKind: 'todo', title: '准备议程', checklist: []};
+  const model = buildMuseViewModel({muse: {dossiers: [...v10Snapshot.dossiers, row]}});
+  assert.deepEqual(model.statusGroups.map(({id, status, title, items}) => [id, status, title, items.length]), [
+    ['prebake', 'prebake', '在办案卷', 1], ['run', 'run', '正在跟进', 1], ['wait', 'wait', '待你拍板', 1],
+    ['quiet', 'quiet', '静候续办', 1], ['done', 'done', '已处理', 1],
+  ]);
+  const calls = [];
+  const today = expand(React.createElement(MuseWorkbench, {model, onMuseAct: input => calls.push(input)}));
+  assert.match(allText(findAll(today, n => n.props['data-muse-session-open'] === row.id)[0]), /查看步骤 ›/);
+  findAll(today, n => n.props['data-muse-focus-adopt'] === row.id)[0].props.onClick();
+  assert.deepEqual(calls, [{action: 'dossier_act', id: row.id, operation: 'adopt_prebake'}]);
+});
+
+test('Today keeps the adoption undo visible above the scroll area and opens native approval fallback', async t => {
+  const {createMuseViews} = await loadMuseViews(t);
+  const {React, expand} = runtime();
+  const {MuseWorkbench} = createMuseViews(React);
+  const row = {id: 'prepare', title: '准备提案', state: 'needs_you', origin: 'proactive_prebake', artifactKind: 'todo',
+    needs: {kind: 'approval', id: 'a1', callId: 'c1'}};
+  const model = buildMuseViewModel({muse: {dossiers: [row]}});
+  const opened = [];
+  const tree = expand(React.createElement(MuseWorkbench, {model,
+    undoBanner: {kind: 'dossier', token: 'one', message: '已采纳预办，转入在办。'},
+    onMuseAct: () => ({ok: false, fallback: 'open_session'}), onOpenSession: id => opened.push(id),
+  }));
+  const bar = node => node.props['data-muse-undo-bar'];
+  assert.equal(findAll(tree, bar).length, 1);
+  assert.equal(findAll(findAll(tree, node => node.type === 'main')[0], bar).length, 0);
+  assert.ok(findAll(tree, n => n.props['data-muse-focus-adopt'] === row.id)[0]);
+  await findAll(tree, n => n.props['data-muse-session-approve'] === row.id)[0].props.onClick();
+  assert.deepEqual(opened, [row.id]);
 });

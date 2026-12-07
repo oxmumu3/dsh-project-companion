@@ -42,6 +42,12 @@ function workspaceTitle(value) {
   return clean(clean(value).split(/[\\/]+/).filter(Boolean).at(-1)) || '个人事务';
 }
 
+export function groupSessionsByStatus(sessions) {
+  return Object.entries({prebake: '在办案卷', run: '正在跟进', wait: '待你拍板', quiet: '静候续办', done: '已处理'})
+    .map(([status, title]) => ({id: status, status, title, items: sessions.filter(session => session.status === status)}))
+    .filter(group => group.items.length);
+}
+
 function sessionModel(row, now) {
   const archived = row.archived === true || row.state === 'handled';
   const status = archived ? 'done' : row.origin === 'proactive_prebake' ? 'prebake'
@@ -65,6 +71,10 @@ function sessionModel(row, now) {
     status,
     statusLabel,
     progressLabel,
+    pendingApproval: row.pendingApproval ?? (row.state === 'needs_you' && row.needs?.kind === 'approval'
+      ? {id: row.needs.id ?? null, callId: row.needs.callId ?? null} : null),
+    approvedOnce: row.approvedOnce === true,
+    messages: Array.isArray(row.messages) ? row.messages : [],
     whyHere: clean(row.whyHere || row.summary || row.what),
     updatedAt,
     relativeTime: clean(row.relativeTime) || atText(updatedAt, now),
@@ -718,6 +728,7 @@ export function buildMuseViewModel({
     greetingPrefix: greetingPrefix(safeNow),
     todayFocus: carouselCards[0] ?? null,
     sessionGroups,
+    statusGroups: groupSessionsByStatus(carouselCards),
     archivedSessions,
     workspaceRows,
     threads,

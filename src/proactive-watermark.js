@@ -336,9 +336,16 @@ export function createProactiveWatermark({
         return {ok: true};
       });
     },
-    actPrebake({id, action} = {}) {
+    actPrebake({id, action, authorize} = {}) {
       return serial(async () => {
         const current = Object.hasOwn(state.prebakes, id) ? state.prebakes[id] : null;
+        if (authorize && !authorize()) return {ok: false, error: '工作区授权已变化。'};
+        if (action === 'restore_prebake') {
+          if (current?.origin !== 'adopted_prebake' || current.hidden) return {ok: false, error: '这项预办已更新。'};
+          await save({...state, prebakes: {...state.prebakes, [id]: {...current, origin: 'proactive_prebake', hidden: false}}});
+          onChange();
+          return {ok: true};
+        }
         if (current?.origin !== 'proactive_prebake' || current.hidden || !['dismiss_prebake', 'adopt_prebake'].includes(action)) {
           return {ok: false, error: '这项预办已更新。'};
         }

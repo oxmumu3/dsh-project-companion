@@ -1803,10 +1803,14 @@ function createDotGoalBoardViews(React) {
         };
         const museAct=async(payload={})=>{
           if(!active.current)return null;
+          if(payload.action==='session_read'){
+            try{return await todayPost('/api/project_companion/muse',payload);}
+            catch{return {ok:false,error:'暂时读不到会话，可打开完整会话查看。'};}
+          }
           museRevision.current++;
           setError('');setBusy(true);
           try{
-            const value=await todayPost('/api/project_companion/muse',payload);
+            const value=await todayPost('/api/project_companion/muse',payload,payload.action==='session_reply'?630_000:undefined);
             if(active.current&&value&&typeof value==='object'){
               museRevision.current++;
               setMuseState(previous=>updateMuseSnapshot(previous,value));
@@ -1818,11 +1822,13 @@ function createDotGoalBoardViews(React) {
             if(active.current){
               if(value.undoToken){
                 const dossier=payload.action==='dossier_act';
-                setUndoBanner({token:value.undoToken,kind:dossier?'dossier':'profile',message:value.text||(dossier?'已办妥。':'刚才那条记忆已经更新。'),expiresAt:value.undoExpiresAt});
+                const dossierMessage=payload.operation==='adopt_prebake'?'已采纳预办，转入在办。':'已办妥。';
+                setUndoBanner({token:value.undoToken,kind:dossier?'dossier':'profile',message:value.text||(dossier?dossierMessage:'刚才那条记忆已经更新。'),expiresAt:value.undoExpiresAt});
               }else if(payload.action==='profile_undo'||payload.action==='dossier_undo'){
                 setUndoBanner(null);
               }
-              if(value.text)setNotice(value.text);
+              if(value.undoToken)setNotice('');
+              else if(value.text)setNotice(value.text);
             }
             if(['superagent_pending','rhythm_configure','routine_toggle','workspace_brief_refresh','promise_draft_save','promise_draft_reset','dossier_act','dossier_undo','connector_toggle','sources_refresh'].includes(payload.action)){
               await todayStoreRef.current.refreshNow();

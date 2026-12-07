@@ -103,6 +103,162 @@ export function sanitizeMicroCardBlocks(rawBlocks) {
   return out;
 }
 
+export function sanitizeHttpsUrl(raw) {
+  try {
+    const text = String(raw || '').trim();
+    if (!text || text.length > 300) return null;
+    const url = new URL(text);
+    return url.protocol === 'https:' && url.href.length <= 300 ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeSourceCheckedAt(raw) {
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim();
+  const iso = /^(\d{4}-\d{2}-\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
+  const match = iso.exec(text);
+  if (!match || !Number.isFinite(Date.parse(text))) return null;
+  // Date.parse silently rolls invalid dates such as February 30 into March.
+  const calendarDay = new Date(match[1]);
+  return calendarDay.toISOString().slice(0, 10) === match[1] ? text : null;
+}
+
+function cardText(raw, limit = Infinity, fallback = '') {
+  const scalar = typeof raw === 'string' || Number.isFinite(raw) ? raw : '';
+  const text = cleanStr(scalar, fallback, Infinity);
+  if (text.length <= limit) return text;
+  const chars = Array.from(text.slice(0, limit * 2 + 1));
+  return chars.length > limit ? chars.slice(0, limit - 1).join('').trimEnd() + '…' : text;
+}
+
+function isRecord(raw) {
+  return raw !== null && typeof raw === 'object' && !Array.isArray(raw);
+}
+
+// Count valid entries toward the limit, so a malformed item cannot hide later data.
+function collectItems(raw, limit, sanitize) {
+  const items = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const value = sanitize(item, items.length);
+      if (value !== null) items.push(value);
+      if (items.length === limit) break;
+    }
+  }
+  return items;
+}
+
+function sanitizeFigures(raw, limit, labelLimit, noteLimit) {
+  return collectItems(raw, limit, (figure) => {
+    if (!isRecord(figure)) return null;
+    const label = cardText(figure.label, labelLimit);
+    const value = cardText(figure.value, 28);
+    if (!label || !value) return null;
+    return { label, value, unit: cardText(figure.unit, 8), note: cardText(figure.note, noteLimit) };
+  });
+}
+
+export function sanitizeMicroCardOverview(raw) {
+  const figures = sanitizeFigures(raw?.figures, 2, 32, 48);
+  return figures.length ? { figures, event: cardText(raw.event, 96) || null } : null;
+}
+
+function sanitizeSourceEntry(raw) {
+  if (!isRecord(raw)) return null;
+  const kicker = cardText(raw.kicker, 40);
+  const title = cardText(raw.title, 80);
+  const caption = cardText(raw.caption, 140);
+  const url = sanitizeHttpsUrl(raw.url);
+  return kicker || title || caption || url ? { kicker, title, caption, url } : null;
+}
+
+function sanitizeRankList(raw) {
+  if (!isRecord(raw)) return null;
+  const title = cardText(raw.title, 32);
+  const items = collectItems(raw.items, 5, (item, index) => {
+    if (!isRecord(item)) return null;
+    const name = cardText(item.name, 40);
+    const value = cardText(item.value, 24);
+    if (!name || !value) return null;
+    return {
+      rank: Number.isInteger(item.rank) && item.rank >= 1 && item.rank <= 5 ? item.rank : index + 1,
+      name, summary: cardText(item.summary, 80), author: cardText(item.author, 32),
+      value, url: sanitizeHttpsUrl(item.url),
+    };
+  });
+  return title && items.length ? { title, metricKey: cardText(raw.metricKey, 16), items } : null;
+}
+
+function sanitizeTrendSparkline(raw) {
+  if (!Array.isArray(raw?.points)) return null;
+  const points = [];
+  const labels = [];
+  for (let i = 0; i < raw.points.length && points.length < 30; i++) {
+    if (!Number.isFinite(raw.points[i])) continue;
+    points.push(raw.points[i]);
+    if (Array.isArray(raw.labels) && i < raw.labels.length) labels.push(cardText(raw.labels[i]));
+  }
+  return points.length >= 2
+    ? { label: cardText(raw.label, 48), points, labels, caption: cardText(raw.caption, 120) }
+    : null;
+}
+
+function sanitizeSectionPayload(raw) {
+  switch (raw.kind) {
+    case 'source_links': {
+      const entries = collectItems(raw.entries, 10, sanitizeSourceEntry);
+      return entries.length ? { entries } : null;
+    }
+    case 'notes': {
+      const text = cardText(raw.statusRow?.text, 80);
+      const statusRow = text ? { dot: ALLOWED_DOT_STATES.has(raw.statusRow.dot) ? raw.statusRow.dot : 'quiet', text } : null;
+      const paragraphs = collectItems(raw.paragraphs, 6, (p) => cardText(p, 220) || null);
+      return statusRow || paragraphs.length ? { statusRow, paragraphs } : null;
+    }
+    case 'rank_lists': {
+      const lists = collectItems(raw.lists, 2, sanitizeRankList);
+      return lists.length ? { lists } : null;
+    }
+    case 'metric_trend': {
+      const figures = sanitizeFigures(raw.figures, 3, 36, 64);
+      return figures.length ? { figures, sparkline: sanitizeTrendSparkline(raw.sparkline) } : null;
+    }
+    case 'table': {
+      if (!Array.isArray(raw.columns)) return null;
+      const columns = raw.columns.slice(0, 4).map((label) => cardText(label, 20));
+      if (columns.length < 2 || columns.some(label => !label)) return null;
+      const tableRows = collectItems(raw.tableRows, 20, (row) => (
+        Array.isArray(row) && row.length ? columns.map((_, index) => cardText(row[index], 36, '—')) : null
+      ));
+      return tableRows.length ? { columns, tableRows } : null;
+    }
+    default: return null;
+  }
+}
+
+export function sanitizeMicroCardSections(raw) {
+  return collectItems(raw, 8, (section, index) => {
+    if (!isRecord(section)) return null;
+    const payload = sanitizeSectionPayload(section);
+    if (!payload) return null;
+    const { kind } = section;
+    return {
+      id: `sec-${index}-${kind}`, kind, title: cardText(section.title, 48),
+      note: cardText(section.note, 160), footnote: cardText(section.footnote, 200), ...payload,
+    };
+  });
+}
+
+function sanitizeCardDetails(raw) {
+  return {
+    sourceCheckedAt: sanitizeSourceCheckedAt(raw?.sourceCheckedAt),
+    overview: sanitizeMicroCardOverview(raw?.overview),
+    sections: sanitizeMicroCardSections(raw?.sections),
+  };
+}
+
 function sanitizeCollector(raw) {
   if (!raw || typeof raw !== 'object') return { kind: 'static_snapshot' };
   const kind = ALLOWED_COLLECTOR_KINDS.has(raw.kind) ? raw.kind : 'static_snapshot';
@@ -159,6 +315,7 @@ export function createMicroCardsStore({
       lastError: card.lastError ? cleanStr(card.lastError, '', 120) : null,
       appStorePolicy: 'PURE_DATA_NO_EXECUTABLE_CODE',
       blocks: sanitizeMicroCardBlocks(card.blocks),
+      ...sanitizeCardDetails(card),
       shareSummary: cleanStr(card.shareSummary || `${card.title}：${card.sourceSummary}`, '', 320),
     };
   }
@@ -191,6 +348,7 @@ export function createMicroCardsStore({
     if (blocks.length === 0) throw new Error('工作区数据文件中未包含有效宣纸积木块');
     return {
       blocks,
+      ...sanitizeCardDetails(parsed),
       shareSummary: cleanStr(parsed?.shareSummary || card.shareSummary || card.title, card.title, 320),
     };
   }
@@ -228,6 +386,9 @@ export function createMicroCardsStore({
       refreshIntervalMinutes = 60,
       collector,
       blocks = [],
+      sourceCheckedAt,
+      overview,
+      sections,
       pinnedToToday = true,
       shareSummary = '',
     } = {}) {
@@ -248,6 +409,7 @@ export function createMicroCardsStore({
           pinnedAt: nowIso,
           collector: sanitizeCollector(collector),
           blocks: cleanBlocks,
+          ...sanitizeCardDetails({ sourceCheckedAt, overview, sections }),
           shareSummary: cleanStr(shareSummary, '', 320),
           updatedAt: nowIso,
           nextRefreshAt: new Date(Date.now() + safeInterval * 60_000).toISOString(),
@@ -262,6 +424,9 @@ export function createMicroCardsStore({
         card.refreshIntervalMinutes = safeInterval;
         if (collector) card.collector = sanitizeCollector(collector);
         if (cleanBlocks.length > 0) card.blocks = cleanBlocks;
+        if (sourceCheckedAt !== undefined) card.sourceCheckedAt = sanitizeSourceCheckedAt(sourceCheckedAt);
+        if (overview !== undefined) card.overview = sanitizeMicroCardOverview(overview);
+        if (sections !== undefined) card.sections = sanitizeMicroCardSections(sections);
         if (shareSummary) card.shareSummary = cleanStr(shareSummary, card.shareSummary, 320);
         card.pinnedToToday = pinnedToToday !== false;
         card.status = 'pending';
@@ -348,10 +513,14 @@ export function createMicroCardsStore({
         } else {
           result = {
             blocks: sanitizeMicroCardBlocks(card.blocks),
+            ...sanitizeCardDetails(card),
             shareSummary: card.shareSummary || card.title,
           };
         }
         card.blocks = result.blocks;
+        card.sourceCheckedAt = result.sourceCheckedAt;
+        card.overview = result.overview;
+        card.sections = result.sections;
         card.shareSummary = result.shareSummary;
         delete card.liveStarsCache;
         card.updatedAt = new Date().toISOString();

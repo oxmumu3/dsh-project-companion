@@ -2,7 +2,7 @@
  * DSH Dot Muse desktop views.
  * Pure React.createElement components consuming `buildMuseViewModel`.
  */
-import {MEMORY_BUCKETS, TRAIT_PRESETS} from './muse-model.js';
+import {groupSessionsByStatus, MEMORY_BUCKETS, TRAIT_PRESETS} from './muse-model.js';
 
 export function createMuseViews(React) {
   const h = React.createElement;
@@ -10,7 +10,7 @@ export function createMuseViews(React) {
   function MuseColophonFooter({tab}) {
     const stageClass = tab === 'today' ? 'muse-stage' : 'muse-stage-narrow';
     return h('footer', {className: `${stageClass} muse-colophon`, 'data-muse-colophon': true},
-      h('span', {className: 'muse-colophon-meta'}, 'DSH Dot v0.44.2 · MIT 开源'),
+      h('span', {className: 'muse-colophon-meta'}, 'DSH Dot v0.45.0 · MIT 开源'),
       h('nav', {className: 'muse-colophon-links', 'aria-label': '项目公开链接'},
         h('a', {className: 'muse-colophon-link', href: 'https://github.com/oxmumu3/dsh-project-companion', target: '_blank', rel: 'noopener noreferrer'}, 'GitHub 开源页'),
         h('span', {'aria-hidden': true}, '·'),
@@ -489,7 +489,24 @@ export function createMuseViews(React) {
     }, '×');
   }
 
-  function SessionFocus({session, busy, onOpenSession, onMuseAct}) {
+  function SessionPrimaryAction({session, focus = false, busy, onMuseAct, onApproved, onOpenSession}) {
+    const props = {type: 'button', disabled: busy, className: 'muse-btn-primary muse-compact-button'};
+    const adopt = session.status === 'prebake' && h('button', {...props, key: 'adopt',
+      [focus ? 'data-muse-focus-adopt' : 'data-muse-session-adopt']: session.id,
+      onClick: () => onMuseAct?.({action: 'dossier_act', id: session.id, operation: 'adopt_prebake'}),
+    }, '采纳并推进');
+    const approve = session.pendingApproval && h('button', {...props, key: 'approve', 'data-muse-session-approve': session.id,
+      onClick: async () => {
+        const {id, callId} = session.pendingApproval;
+        const result = await onMuseAct?.({action: 'session_approve', id: session.id, approvalId: id, callId});
+        if (result?.ok) onApproved?.(session);
+        else if (result?.fallback === 'open_session') onOpenSession?.(session.id);
+      },
+    }, '允许一次');
+    return [adopt, approve];
+  }
+
+  function SessionFocus({session, busy, onOpenSession, onViewDetails, onMuseAct}) {
     return h('article', {className: 'muse-focus-card muse-session-focus', 'data-muse-focus-card': 'session'},
       h('div', {className: 'muse-focus-meta'},
         h(SessionStatus, {session}),
@@ -501,9 +518,10 @@ export function createMuseViews(React) {
           type: 'button',
           className: 'muse-btn-link muse-session-detail',
           'data-muse-session-open': session.id,
-          onClick: () => onOpenSession?.(session.id),
-        }, [session.progressLabel, '查看详情 ›'].filter(Boolean).join(' · ')),
-        session.status === 'prebake' ? h(PrebakeDismiss, {session, busy, onMuseAct}) : h('button', {
+          onClick: () => onViewDetails?.(session.id),
+        }, [session.progressLabel, session.status === 'prebake' ? '查看步骤 ›' : '查看详情 ›'].filter(Boolean).join(' · ')),
+        h(SessionPrimaryAction, {session, focus: true, busy, onMuseAct, onOpenSession}),
+        session.status === 'prebake' ? h(PrebakeDismiss, {session, busy, onMuseAct}) : session.pendingApproval ? null : h('button', {
           type: 'button',
           className: 'muse-btn-outline muse-compact-button',
           'data-muse-session-complete': session.id,
@@ -706,6 +724,7 @@ export function createMuseViews(React) {
     onCarryPrompt,
     onOpenProject,
     onOpenSession,
+    onViewDetails = onOpenSession,
     onOpenWorkspacePicker,
     onOpenTab,
     onMuseAct,
@@ -797,7 +816,7 @@ export function createMuseViews(React) {
                   : null))
             : null,
           model.focus?.session
-            ? h(SessionFocus, {session: model.focus.session, busy, onOpenSession, onMuseAct})
+            ? h(SessionFocus, {session: model.focus.session, busy, onOpenSession, onViewDetails, onMuseAct})
             : h(FocusCard, {focus: model.focus, busy, onAction, onSaveDraft, onAsk}),
           showContextHint
             ? h('div', {className: 'muse-context-hint', 'data-muse-context-hint': true},
@@ -822,7 +841,7 @@ export function createMuseViews(React) {
                 h('div', {className: 'muse-hairline-actions'},
                   h('button', {
                     type: 'button', className: 'muse-btn-link',
-                    onClick: () => model.prebakeCount && item.session ? onOpenSession?.(item.session.id) : onPinFocus?.(item.key),
+                    onClick: () => model.prebakeCount && item.session ? onViewDetails?.(item.session.id) : onPinFocus?.(item.key),
                   }, model.prebakeCount && item.session ? '查看详情 ›' : '切到焦点'),
                   item.session?.status === 'prebake' ? h(PrebakeDismiss, {session: item.session, busy, onMuseAct}) : null,
                   item.askPrompt ? h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onAsk?.(item.askPrompt)}, '聊聊') : null))),
@@ -838,34 +857,19 @@ export function createMuseViews(React) {
                     h('div', {className: 'muse-hairline-actions'},
                       h('button', {
                         type: 'button', className: 'muse-btn-link',
-                        onClick: () => model.prebakeCount && item.session ? onOpenSession?.(item.session.id) : onPinFocus?.(item.key),
+                        onClick: () => model.prebakeCount && item.session ? onViewDetails?.(item.session.id) : onPinFocus?.(item.key),
                       }, model.prebakeCount && item.session ? '查看详情 ›' : '切到焦点'),
                       item.session?.status === 'prebake' ? h(PrebakeDismiss, {session: item.session, busy, onMuseAct}) : null))))
                 : null)
             : null,
           model.proactiveSettings && model.carouselCards.length > 5
             ? h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onOpenTab?.('threads')},
-              `全部 ${model.carouselCards.length} 件 ›`) : null,
-          h('section', {className: 'muse-section muse-workspace-section', 'aria-label': '在推进的工作区'},
-            h('div', {className: 'muse-section-head'},
-              h('h3', {className: 'muse-section-title'}, model.mode === 'synergy' ? '在推进的项目与协同里程碑' : '在推进的本地工作区'),
-              h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onOpenWorkspacePicker?.()}, '选关注文件夹')),
-            model.workspaceRows.length > 0
-              ? model.workspaceRows.map(row => h('div', {key: row.key, className: 'muse-hairline-row', 'data-muse-workspace-row': row.key},
-                h('div', {className: 'muse-hairline-main'},
-                  h('div', {className: 'muse-hairline-title'}, row.title),
-                  h('div', {className: 'muse-hairline-sub'}, `${row.statusText}${row.summary ? ` · ${row.summary}` : ''}`)),
-                h('div', {className: 'muse-hairline-actions'},
-                  row.projectId
-                    ? h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onOpenProject?.(row.projectId)}, '打开项目')
-                    : null,
-                  h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onAsk?.(row.askPrompt)}, '问 Dot'))))
-              : h('p', {className: 'muse-rail-empty'}, '还没有勾选要跟踪的工作区文件夹。点右上角「选关注文件夹」，即使不装 SuperAgent，Dot 也会把代码会话进度抽象到这里。'))),
+              `全部 ${model.carouselCards.length} 件 ›`) : null),
         h('aside', {className: 'muse-col-rail', 'aria-label': '今日日程与答应过的事'},
           model.stage4Timeline ? h('div', {className: 'muse-rail-group'},
             h('h3', {className: 'muse-rail-title'}, '日程与随手提醒'),
             model.stage4Timeline.length ? model.stage4Timeline.map(row => h(Stage4TimelineRow, {
-              key: `${row.kind}:${row.id}`, row, busy, onOpenSession, onAsk: onCarryPrompt ?? onAsk,
+              key: `${row.kind}:${row.id}`, row, busy, onOpenSession: onViewDetails, onAsk: onCarryPrompt ?? onAsk,
             })) : h('p', {className: 'muse-rail-empty'},
               model.today.sourcesPhase === 'reading' ? '正在核对日程…' : '今天没有待处理的日程或随手提醒。')) : h('div', {className: 'muse-rail-group'},
             h('h3', {className: 'muse-rail-title'},
@@ -892,37 +896,140 @@ export function createMuseViews(React) {
                   row.dispatch
                     ? h('button', {type: 'button', className: 'muse-btn-link', disabled: busy, onClick: () => onAction?.({type: 'dispatch_promise', promiseId: row.id, what: row.what})}, '派去跟进')
                     : h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onAsk?.(`帮我看一下「${row.what}」现在推进得怎样了。`)}, '查看'))))
-              : h('p', {className: 'muse-rail-empty'}, '没有积压在邮箱或清单里忘记回复的事。')))));
+              : h('p', {className: 'muse-rail-empty'}, '没有积压在邮箱或清单里忘记回复的事。'))),
+        h('section', {className: 'muse-section muse-workspace-section', 'aria-label': '在推进的工作区'},
+          h('div', {className: 'muse-section-head'},
+            h('h3', {className: 'muse-section-title'}, model.mode === 'synergy' ? '在推进的项目与协同里程碑' : '在推进的本地工作区'),
+            h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onOpenWorkspacePicker?.()}, '选关注文件夹')),
+          model.workspaceRows.length > 0
+            ? model.workspaceRows.map(row => h('div', {key: row.key, className: 'muse-hairline-row', 'data-muse-workspace-row': row.key},
+              h('div', {className: 'muse-hairline-main'},
+                h('div', {className: 'muse-hairline-title'}, row.title),
+                h('div', {className: 'muse-hairline-sub'}, `${row.statusText}${row.summary ? ` · ${row.summary}` : ''}`)),
+              h('div', {className: 'muse-hairline-actions'},
+                row.projectId
+                  ? h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onOpenProject?.(row.projectId)}, '打开项目')
+                  : null,
+                h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onAsk?.(row.askPrompt)}, '问 Dot'))))
+            : h('p', {className: 'muse-rail-empty'}, '还没有勾选要跟踪的工作区文件夹。点右上角「选关注文件夹」，即使不装 SuperAgent，Dot 也会把代码会话进度抽象到这里。'))));
   }
 
-  function SessionRow({session, busy, onOpenSession, onMuseAct, showWorkspace = false}) {
-    return h('article', {className: 'muse-session-row', 'data-muse-session-id': session.id},
-      h('button', {
-        type: 'button',
-        className: 'muse-session-open',
-        'data-muse-session-open': session.id,
-        onClick: () => onOpenSession?.(session.id),
+  function SessionRow({session, busy, isExpanded, onToggle, onApproved, onOpenSession, onMuseAct}) {
+    const {id, archived, approvedOnce, workspaceTitle, progressLabel} = session;
+    const toggle = () => onToggle(session);
+    return h('div', {className: 'muse-session-row', 'data-muse-session-id': id},
+      h('button', {type: 'button', className: archived ? 'muse-session-open' : 'muse-session-open muse-session-toggle muse-dossier-link',
+        ...(archived ? {'data-muse-session-open': id, onClick: () => onOpenSession?.(id)} : {
+          'data-muse-session-toggle': id, 'aria-expanded': isExpanded,
+          'aria-label': `${isExpanded ? '收起' : '打开'}${session.title}的会话`, onClick: toggle,
+        }),
       },
-      h('span', {className: 'muse-session-meta'},
-        h(SessionStatus, {session}),
-        showWorkspace ? h('span', null, `工作区 ${session.workspaceTitle}`) : null,
-        session.progressLabel ? h('span', null, session.progressLabel) : null),
       h('span', {className: 'muse-thread-title'}, session.title),
-      session.whyHere ? h('span', {className: 'muse-thread-body muse-session-summary'}, session.whyHere) : null),
-      session.status === 'prebake' ? h(PrebakeDismiss, {session, busy, onMuseAct}) : h('button', {
-        type: 'button',
-        className: `muse-compact-button ${session.archived ? 'muse-btn-link' : 'muse-btn-outline'}`,
-        [session.archived ? 'data-muse-session-reopen' : 'data-muse-session-complete']: session.id,
-        disabled: busy,
-        onClick: () => onMuseAct?.({action: 'dossier_act', id: session.id, operation: session.archived ? 'reopen' : 'complete'}),
-      }, session.archived ? '恢复' : '办结'));
+      h('span', {className: 'muse-session-meta'}, [`工作区 ${workspaceTitle}`, approvedOnce && '已允许一次', progressLabel].filter(Boolean).join(' · ')),
+      session.whyHere && !approvedOnce ? h('span', {className: 'muse-thread-body muse-session-summary'}, session.whyHere) : null),
+      h('div', {className: 'muse-session-row-actions'},
+        archived ? h('button', {type: 'button', className: 'muse-btn-link muse-compact-button', 'data-muse-session-reopen': id,
+          disabled: busy, onClick: () => onMuseAct?.({action: 'dossier_act', id, operation: 'reopen'}),
+        }, '恢复') : [
+          h(SessionPrimaryAction, {key: 'primary', session, busy, onMuseAct, onApproved, onOpenSession}),
+          session.status === 'prebake' ? h(PrebakeDismiss, {key: 'dismiss', session, busy, onMuseAct})
+            : approvedOnce ? h('button', {key: 'receipt', type: 'button', className: 'muse-btn-link',
+              'data-muse-approval-receipt': id, 'aria-expanded': isExpanded, onClick: toggle}, '查看会话 ›')
+            : session.pendingApproval ? null : h('button', {key: 'complete', type: 'button',
+              className: 'muse-btn-outline muse-compact-button', 'data-muse-session-complete': id, disabled: busy,
+              onClick: () => onMuseAct?.({action: 'dossier_act', id, operation: 'complete'}),
+            }, '办结'),
+        ]));
+  }
+
+  function SessionThread({session, detail, draft, busy, onDraft, onReply, onOpenSession}) {
+    const composingRef = React.useRef(false);
+    const formRef = React.useRef(null);
+    const sendingRef = React.useRef(false);
+    const {id} = session;
+    const messages = detail?.messages ?? session.messages;
+    React.useEffect(() => {
+      const form = formRef.current;
+      const scroll = form?.closest('.muse-scroll');
+      const dock = scroll?.parentElement?.querySelector('.muse-capsule-dock');
+      if (!dock) return;
+      const overlap = form.getBoundingClientRect().bottom + 32 - dock.getBoundingClientRect().top;
+      if (overlap > 0) scroll.scrollTop += Math.ceil(overlap);
+    }, [id, detail, session.approvedOnce]);
+    const composing = event => composingRef.current || event.nativeEvent?.isComposing ||
+      event.keyCode === 229 || event.nativeEvent?.keyCode === 229;
+    return h('div', {className: 'muse-session-proof', 'data-muse-session-thread': id},
+      h('div', {className: 'muse-session-meta'}, `工作区 ${session.workspaceTitle} · 事项会话`),
+      session.approvedOnce ? h('p', {className: 'muse-session-execution'}, '已允许一次 · 事项继续推进') : null,
+      h('div', {role: 'log', 'aria-label': '最近会话', className: 'muse-session-log'},
+        session.whyHere ? h('p', null, session.whyHere) : null,
+        ...messages.map((message, index) => h('p', {key: message.id ?? index},
+          h('strong', null, message.role === 'user' ? '你' : 'Dot'), ' ', message.text))),
+      detail?.error ? h('p', {role: 'status'}, detail.error) : null,
+      h('form', {className: 'muse-session-inline-form', 'data-muse-session-form': id, ref: formRef,
+        onSubmit: async event => {
+          event.preventDefault();
+          if (composing(event) || busy || sendingRef.current || !draft.trim()) return;
+          sendingRef.current = true;
+          try { await onReply(id, draft.trim()); } finally { sendingRef.current = false; }
+        },
+      },
+      h('input', {type: 'text', className: 'muse-input', 'data-muse-session-reply-input': id, maxLength: 600,
+        'aria-label': '补充事项会话', placeholder: '接着这件事说…', value: draft, disabled: busy,
+        onChange: event => onDraft(id, event.target.value),
+        onCompositionStart: () => { composingRef.current = true; },
+        onCompositionEnd: () => { composingRef.current = false; },
+        onKeyDown: event => { if (event.key === 'Enter' && composing(event)) event.preventDefault(); },
+      }),
+      h('button', {type: 'submit', className: 'muse-btn-outline muse-compact-button', 'data-muse-session-reply-send': id,
+        disabled: busy || !draft.trim()}, '发送'),
+      h('button', {type: 'button', className: 'muse-btn-link', 'data-muse-session-open': id,
+        onClick: () => onOpenSession?.(id)}, '打开完整会话 ›')));
   }
 
   function MuseSessionsView({model, busy, onMuseAct, onOpenSession}) {
-    const counts = model.carouselCards.reduce((result, session) => {
-      result[session.status] = (result[session.status] || 0) + 1;
-      return result;
-    }, {});
+    const [expandedId, setExpandedId] = React.useState(null);
+    const [replyDrafts, setReplyDrafts] = React.useState({});
+    const [sessionDetails, setSessionDetails] = React.useState({});
+    const [approvedMap, setApprovedMap] = React.useState({});
+    const approvedRequests = React.useRef(new Map());
+    const reads = React.useRef(new Set());
+    const onApproved = session => {
+      approvedRequests.current.set(session.id, session.pendingApproval);
+      setApprovedMap(previous => ({...previous, [session.id]: true}));
+    };
+    const onDraft = (id, text) => setReplyDrafts(previous => ({...previous, [id]: text}));
+    const onToggle = async session => {
+      const {id} = session;
+      if (expandedId === id) { setExpandedId(null); return; }
+      setExpandedId(id);
+      if (sessionDetails[id]?.messages || reads.current.has(id)) return;
+      reads.current.add(id);
+      try {
+        const result = await onMuseAct?.({action: 'session_read', id});
+        const detail = result?.session ?? {error: result?.error || '暂时读不到会话，可打开完整会话查看。'};
+        // A reply may have returned a newer transcript while the first read was pending.
+        setSessionDetails(previous => previous[id]?.messages ? previous : {...previous, [id]: detail});
+      } finally { reads.current.delete(id); }
+    };
+    const onReply = async (id, text) => {
+      const result = await onMuseAct?.({action: 'session_reply', id, text});
+      if (!result?.ok) return;
+      setReplyDrafts(previous => previous[id]?.trim() === text ? {...previous, [id]: ''} : previous);
+      if (result.session) setSessionDetails(previous => ({...previous, [id]: result.session}));
+    };
+    // A later approval for the same session must have its own decision.
+    const withReceipt = session => {
+      if (session.status === 'done' || session.status === 'quiet') return session;
+      const approved = approvedRequests.current.get(session.id);
+      const pending = session.pendingApproval;
+      const matches = approvedMap[session.id] && (!pending || (approved?.id === pending.id && approved?.callId === pending.callId));
+      return matches || session.approvedOnce
+        ? {...session, status: 'run', approvedOnce: true, pendingApproval: null} : session;
+    };
+    const groups = Object.keys(approvedMap).length || model.carouselCards.some(session => session.approvedOnce)
+      ? groupSessionsByStatus(model.carouselCards.map(withReceipt)) : model.statusGroups;
+    const counts = Object.fromEntries(groups.map(group => [group.id, group.items.length]));
     const summary = [
       {status: 'wait', label: '待拍板'},
       {status: 'run', label: '跟进中'},
@@ -935,29 +1042,17 @@ export function createMuseViews(React) {
           ? h('p', {className: 'muse-session-meta muse-status-overview'},
             ...summary.map(item => h(SessionStatus, {key: item.status, session: {...item, statusLabel: `${counts[item.status]} ${item.label}`}})))
           : null),
-      model.sessionGroups.length
-        ? model.sessionGroups.map((group, index) => {
-          const activeCount = group.items.filter(s => ['wait', 'run', 'prebake'].includes(s.status)).length;
-          const defaultOpen = index < 3 || activeCount > 0;
-          return h('details', {
-            key: group.workspaceTitle,
-            className: 'muse-session-group muse-session-group-details',
-            'data-muse-session-group': group.workspaceTitle,
-            open: defaultOpen,
-          },
-            h('summary', {className: 'muse-session-group-summary'},
-              h('span', {className: 'muse-session-group-title'}, `工作区 ${group.workspaceTitle}`),
-              h('span', {className: 'muse-session-group-meta'},
-                activeCount ? `${activeCount} 进行中 · 共 ${group.items.length} 项` : `${group.items.length} 项`)),
-            ...group.items.map(session => h(SessionRow, {key: session.id, session, busy, onOpenSession, onMuseAct})));
-        })
+      groups.length ? groups.map(group => h('section', {key: group.id, className: 'muse-session-group', 'data-muse-status-group': group.id},
+        h('h2', {className: 'muse-session-group-title'}, h(SessionStatus, {session: {status: group.status, statusLabel: group.title}})),
+        ...group.items.map(session => h('article', {key: session.id},
+          h(SessionRow, {session, busy, isExpanded: expandedId === session.id, onToggle, onApproved, onMuseAct, onOpenSession}),
+          expandedId === session.id ? h(SessionThread, {session, detail: sessionDetails[session.id],
+            draft: replyDrafts[session.id] ?? '', busy, onDraft, onReply, onOpenSession}) : null))))
         : h('p', {className: 'muse-rail-empty'}, '眼下没有在办会话。'),
       h('details', {className: 'muse-more-disclosure', 'data-muse-session-archive': true},
         h('summary', null, `查看已办妥与全部历史会话（${model.archivedSessions.length}）`),
         model.archivedSessions.length
-          ? model.archivedSessions.map(session => h(SessionRow, {
-            key: session.id, session, busy, onOpenSession, onMuseAct, showWorkspace: true,
-          }))
+          ? model.archivedSessions.map(session => h(SessionRow, {key: session.id, session, busy, onOpenSession, onMuseAct}))
           : h('p', {className: 'muse-rail-empty'}, '还没有已办妥的会话。')));
   }
 
@@ -1840,6 +1935,11 @@ export function createMuseViews(React) {
         onOpenBrief: onBriefOpen,
         onOpenMobilePair,
       }),
+      undoBanner && tab !== 'memory'
+        ? h('div', {className: 'muse-undo-region'},
+          h('div', {className: tab === 'today' ? 'muse-stage' : 'muse-stage-narrow'},
+            h(MuseUndoBar, {undoBanner, onMuseAct, onDismissUndo})))
+        : null,
       h('main', {ref: scrollRef, className: 'muse-scroll', 'data-muse-scroll': true},
         feedback
           ? h('div', {className: `${tab === 'today' ? 'muse-stage' : 'muse-stage-narrow'} muse-notice-line ${feedback.kind === 'error' ? '' : 'info'}`, role: 'status'},
@@ -1847,9 +1947,6 @@ export function createMuseViews(React) {
             feedback.actionLabel && typeof feedback.onAction === 'function'
               ? h('button', {type: 'button', className: 'muse-btn-link', onClick: () => feedback.onAction()}, feedback.actionLabel)
               : null)
-          : null,
-        undoBanner && tab !== 'memory'
-          ? h('div', {className: 'muse-stage-narrow'}, h(MuseUndoBar, {undoBanner, onMuseAct, onDismissUndo}))
           : null,
         tab === 'today'
           ? h(MuseTodayView, {
@@ -1861,7 +1958,8 @@ export function createMuseViews(React) {
             onAsk,
             onCarryPrompt: onCarryInsight,
             onOpenProject,
-            onOpenSession: selectSession,
+            onOpenSession,
+            onViewDetails: selectSession,
             onMuseAct,
             onOpenWorkspacePicker,
             onOpenTab: onTab,
@@ -1873,7 +1971,7 @@ export function createMuseViews(React) {
             onDismissContextHint,
           })
           : tab === 'threads'
-            ? h(MuseThreadsView, {model, onAsk, busy, onMuseAct, onOpenSession: selectSession})
+            ? h(MuseThreadsView, {model, onAsk, busy, onMuseAct, onOpenSession})
             : tab === 'memory'
               ? h(MuseMemoryView, {
                 model,

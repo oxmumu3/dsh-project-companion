@@ -214,6 +214,8 @@ export function projectMuseDossier(row, grant, messages = [], nativeOverlay = {}
     id: row.sessionId, title: row.title || '工作会话', summary: row.what, whyHere: row.what,
     workspaceTitle: cleanWorkspace(row.projectLabel) || cleanWorkspace(grant.label) || cleanWorkspace(basename(grant.root)) || '工作区',
     state: row.state, status, statusLabel: archived ? '已办妥' : statusLabels[status], archived,
+    ...(row.state === 'needs_you' && row.needs?.kind === 'approval'
+      ? {pendingApproval: {id: row.needs.id ?? null, callId: row.needs.callId ?? null}} : {}),
     artifactKind, artifactMarkdown, checklist,
     artifactWordCount: artifactMarkdown ? [...artifactMarkdown.trim().matchAll(/\p{Script=Han}|[\p{L}\p{N}]+/gu)]
       .reduce((count, [word]) => count + (/\p{Script=Han}/u.test(word) ? [...word].length : 1), 0) : null,
@@ -375,10 +377,14 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
     const authorize = () => workspaceAccess.authorizeSync(snapshot);
     const metadata = getPrebakeMetadata(id);
     if (metadata?.hidden) return stale();
-    if (action === 'adopt_prebake' || action === 'dismiss_prebake') {
-      if (metadata?.origin !== 'proactive_prebake' || typeof mutatePrebake !== 'function') return stale();
+    if (['adopt_prebake', 'dismiss_prebake', 'restore_prebake'].includes(action)) {
+      const origin = action === 'restore_prebake' ? 'adopted_prebake' : 'proactive_prebake';
+      if (metadata?.origin !== origin || typeof mutatePrebake !== 'function') return stale();
       const result = await mutatePrebake({id, action, authorize});
-      if (result?.ok) onChange();
+      if (!result?.ok) return result;
+      onChange();
+      if (action === 'adopt_prebake') return {ok: true, text: '已采纳预办，转入在办。', undoState: {id, kind: action}};
+      if (action === 'restore_prebake') return {ok: true, text: '已撤回采纳，回到预办。'};
       return result;
     }
     if (action === 'complete') {
@@ -398,6 +404,7 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
   }
 
   async function desktopAct(input) {
+    if (input?.action === 'restore_prebake') return stale();
     const {undoState, ...result} = await act(input);
     if (!undoState) return result;
     const now = Number(clock());
@@ -411,7 +418,56 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
     const entry = undo.get(undoToken);
     undo.delete(undoToken);
     if (!entry || entry.until <= Number(clock())) return stale();
-    return act({id: entry.previous.id, action: 'undo', previous: entry.previous});
+    return act({id: entry.previous.id, action: entry.previous.kind === 'adopt_prebake' ? 'restore_prebake' : 'undo', previous: entry.previous});
+  }
+
+  async function replySession({id, text} = {}) {
+    const trimmed = typeof text === 'string' ? text.trim() : '';
+    if (!trimmed || trimmed.length > 4000) return {ok: false, error: '请输入 1 到 4000 字的回复。'};
+    const selected = await scope(id).catch(() => null);
+    if (!selected || selected.row.state === 'handled' || getPrebakeMetadata(id)?.hidden || !await canRun()) return stale();
+    const failure = '消息发送未完成，可打开完整会话查看。';
+    try {
+      let res = await gateway.prompt({sessionId: id, text: trimmed, operationId: randomUUID(), signal: lifecycle});
+      if (res?.fallbackHeadless || res?.status === 503) res = await streamChat({sessionId: id, text: trimmed});
+      if (!res?.ok) return {ok: false, error: res?.error || failure};
+      onChange();
+      const session = await readSession(id);
+      return {ok: true, reply: res.reply ?? '', session, text: '已发往该事项会话。'};
+    } catch { return {ok: false, error: failure}; }
+  }
+
+  async function approveSession({id, approvalId, callId} = {}) {
+    const fallback = {ok: false, fallback: 'open_session', sessionId: id, error: '当前宿主需在完整会话中批准。'};
+    const currentRequest = async () => {
+      const selected = await scope(id).catch(() => null);
+      const needs = selected?.row.needs;
+      if (selected?.row.state !== 'needs_you' || needs?.kind !== 'approval' || getPrebakeMetadata(id)?.hidden ||
+        !await canRun() || !workspaceAccess.authorizeSync(selected.snapshot) ||
+        (approvalId != null && approvalId !== needs.id) || (callId != null && callId !== needs.callId)) return null;
+      return needs;
+    };
+    const needs = await currentRequest();
+    if (!needs) return stale();
+    if (!needs.id && !needs.callId) return fallback;
+    const signal = lifecycle ?? AbortSignal.timeout(8000);
+    const result = await gateway.control({sessionId: id, action: 'approve', approvalId: needs.id, callId: needs.callId, signal})
+      .catch(() => null);
+    if (!result?.ok) {
+      // The approvals service is host-wide. Only settle the same ledger request after the gateway attempt.
+      const current = await currentRequest();
+      if (!current?.id || current.id !== needs.id || current.callId !== needs.callId) return fallback;
+      const approvals = ctx.get('approvals', false);
+      const decide = approvals?.decide ?? approvals?.resolve ?? approvals?.respond;
+      if (typeof decide !== 'function') return fallback;
+      try {
+        const accepted = await decide.call(approvals, current.id, 'allow-once');
+        if (accepted !== true && accepted?.ok !== true) return fallback;
+      } catch { return fallback; }
+    }
+    await waitForLedger();
+    onChange();
+    return {ok: true, approvedSessionId: id, text: '已允许一次，事项继续推进。'};
   }
 
   async function artifactFor(agent, artifact) {
@@ -750,6 +806,6 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
   }
 
   const gateway = createNativeMuseGateway({ctx, lifecycle, canRun, foregroundSession, gatewaySession, createSession: createGatewaySession, ledger, streamChat});
-  return {snapshot, readSession, readForegroundMessages, act, desktopAct, desktopUndo, streamChat, artifactFor, gateway,
+  return {snapshot, readSession, replySession, approveSession, readForegroundMessages, act, desktopAct, desktopUndo, streamChat, artifactFor, gateway,
     isMobileAdmission: (id, messageId, requestId) => mobileAdmissions.get(messageId) === id || nativeRequests.get(requestId) === id};
 }

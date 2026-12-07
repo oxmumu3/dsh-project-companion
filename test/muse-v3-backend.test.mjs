@@ -137,11 +137,11 @@ test('createSuperAgentBridge handles absent/corrupt ledger as standalone and val
 test('createDailyDigest rhythm extensions configure desktopSummary and suppress tick during quietToday or silent_pull', async () => {
   const store = memoryKeyValueStore();
   let sendCalls = 0;
-  const at = new Date('2026-11-15T00:05:00.000Z'); // 08:05 Asia/Shanghai
+  const at = new Date(2026, 10, 15, 8, 5); // 08:05 on the desktop's local calendar
   const digest = createDailyDigest({
     store,
     readSource: async () => ({items: []}),
-    schedule: async () => ({dailyTime: '08:00', timeZone: 'Asia/Shanghai'}),
+    schedule: async () => ({dailyTime: '08:00'}),
     summarize: async () => ({output: {items: []}}),
     send: async () => { sendCalls += 1; return {status: 'reported_sent'}; },
     clock: () => at,
@@ -665,4 +665,25 @@ test('museIntelligence detects stale resolved project memories and controller su
   assert.equal(archivedCalls.length, 1);
   assert.deepEqual(archivedCalls[0], {projectRoot: '/tmp/ws-pay', memoryId: 'mem-stale-1'});
   assert.equal(arcRes.staleProjectMemories.length, 0);
+});
+
+test('desktop session actions read without a notification and forward only the requested mutation', async () => {
+  const calls = [];
+  const deps = {personalProfile: {snapshot: async () => ({})}, onChange: () => calls.push('notify')};
+  const controller = createMuseController({...deps,
+    readSession: id => ({id, messages: []}),
+    replySession: input => { calls.push(input); return {ok: true, reply: '收到'}; },
+    approveSession: input => { calls.push(input); return {ok: false, fallback: 'open_session', sessionId: input.id}; },
+  });
+  assert.deepEqual((await controller.act({action: 'session_read', id: 's'})).session, {id: 's', messages: []});
+  assert.deepEqual(calls, []);
+  assert.equal((await controller.act({action: 'session_reply', id: 's', text: '请继续'})).reply, '收到');
+  const failed = await controller.act({action: 'session_approve', id: 's', approvalId: 'a', callId: 'c'});
+  assert.equal(failed.fallback, 'open_session');
+  assert.deepEqual(calls, [{id: 's', text: '请继续'}, 'notify', {id: 's', approvalId: 'a', callId: 'c'}]);
+  const absent = createMuseController(deps);
+  assert.equal((await absent.act({action: 'session_read', id: 's'})).session, null);
+  for (const action of ['session_reply', 'session_approve']) {
+    assert.equal((await absent.act({action, id: 's'})).code, 'UNAVAILABLE');
+  }
 });

@@ -66,12 +66,13 @@ test('the accent and paired control pass 4.5:1 in the host light and dark palett
 });
 
 test('Today times are human text, never ISO strings', () => {
-  const now = new Date('2026-11-13T14:10:00+08:00');
-  assert.equal(atText('2026-11-13T14:09:30+08:00', now), '刚刚');
-  assert.equal(atText('2026-11-13T14:05:00+08:00', now), '5 分钟前');
-  assert.equal(atText('2026-11-13T09:05:00+08:00', now), '今天 09:05');
-  assert.equal(atText('2026-11-12T21:10:00+08:00', now), '昨天 21:10');
-  assert.doesNotMatch(atText('2026-11-01T09:05:00+08:00', now), /\d{4}-\d{2}-\d{2}T/);
+  const localInstant = text => new Date(text).toISOString();
+  const now = new Date('2026-11-13T14:10:00');
+  assert.equal(atText(localInstant('2026-11-13T14:09:30'), now), '刚刚');
+  assert.equal(atText(localInstant('2026-11-13T14:05:00'), now), '5 分钟前');
+  assert.equal(atText(localInstant('2026-11-13T09:05:00'), now), '今天 09:05');
+  assert.equal(atText(localInstant('2026-11-12T21:10:00'), now), '昨天 21:10');
+  assert.doesNotMatch(atText(localInstant('2026-11-01T09:05:00'), now), /\d{4}-\d{2}-\d{2}T/);
 });
 
 test('Today counts keep one sentence, Chinese punctuation and no spaces inside a count', () => {
