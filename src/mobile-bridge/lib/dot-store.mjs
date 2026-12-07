@@ -324,10 +324,16 @@ function publicReminder(item, now) {
     ? ['调发票', `帮我查找与「${title}」对应的发票。线索：${item.actionEvidence}`]
     : null;
   const { actionKind, actionEvidence, ...visible } = item;
+  const fallbackCategory = /(?:买|逛|超市|买菜|水果|买药|取件|快递|外卖|奶茶|咖啡|吃饭|喂|遛|接送)/u.test(title)
+    ? 'life'
+    : /(?:发票|报销|账单|水费|电费|税|合同|签字|缴费|续费)/u.test(title)
+      ? 'admin'
+      : /(?:代码|通道|守护|插件|工作台|Agent|视频|复盘|公众号|文章|短图文|上线|发布|提案|方案|PRD)/iu.test(title)
+        ? 'work'
+        : 'note';
   return {
     ...visible, overdue, timeLabel: overdue ? '昨日' : item.timeLabel,
-    iconCategory: ICON_CATEGORIES.has(item.iconCategory) ? item.iconCategory
-      : item.sourceLabel === '随记' ? 'note' : 'life',
+    iconCategory: ICON_CATEGORIES.has(item.iconCategory) ? item.iconCategory : fallbackCategory,
     actionLabel: action?.[0] ?? null, actionPrompt: action?.[1] ?? null,
   };
 }

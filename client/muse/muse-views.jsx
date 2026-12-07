@@ -7,10 +7,36 @@ import {groupSessionsByStatus, MEMORY_BUCKETS, TRAIT_PRESETS} from './muse-model
 export function createMuseViews(React) {
   const h = React.createElement;
 
+  function cleanPlainMarkdown(raw) {
+    let text = String(raw || '').replace(/\r\n/g, '\n').replace(/\n+/g, ' ');
+    text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '$1');
+    text = text.replace(/`([^`]+)`/g, '$1').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/__([^_]+)__/g, '$1').replace(/\*([^*\n]+)\*/g, '$1');
+    text = text.replace(/^#{1,6}\s*/g, '').replace(/\s+/g, ' ').trim();
+    return text;
+  }
+
+  function cleanRoutineSummary(routine) {
+    const raw = (routine?.summary && String(routine.summary).trim()) || String(routine?.instruction || '');
+    let text = cleanPlainMarkdown(raw);
+    const sched = String(routine?.scheduleLabel || '').trim();
+    if (sched && text.startsWith(sched)) {
+      text = text.slice(sched.length).replace(/^[\s·：:-]+/, '');
+    }
+    const cutMarkers = [': 1)', '：1)', ' 1) ', '。步骤', '步骤 1', '步骤1', '"/Users/', '/Users/', 'PATH=', 'python3 ', 'npm ', '; ', '不发任何消息'];
+    let cutAt = text.length;
+    for (const marker of cutMarkers) {
+      const idx = text.indexOf(marker);
+      if (idx >= 0 && idx < cutAt) cutAt = idx;
+    }
+    text = text.slice(0, cutAt).replace(/[：:，,;；。.\s]+$/u, '').trim();
+    if (!text || text.includes('/Users/') || text.includes('PATH=') || text.length > 48) return '';
+    return text;
+  }
+
   function MuseColophonFooter({tab}) {
     const stageClass = tab === 'today' ? 'muse-stage' : 'muse-stage-narrow';
     return h('footer', {className: `${stageClass} muse-colophon`, 'data-muse-colophon': true},
-      h('span', {className: 'muse-colophon-meta'}, 'DSH Dot v0.45.0 · MIT 开源'),
+      h('span', {className: 'muse-colophon-meta'}, 'DSH Dot v0.45.1 · MIT 开源'),
       h('nav', {className: 'muse-colophon-links', 'aria-label': '项目公开链接'},
         h('a', {className: 'muse-colophon-link', href: 'https://github.com/oxmumu3/dsh-project-companion', target: '_blank', rel: 'noopener noreferrer'}, 'GitHub 开源页'),
         h('span', {'aria-hidden': true}, '·'),
@@ -26,49 +52,37 @@ export function createMuseViews(React) {
       {id: 'memory', label: '记忆'},
       {id: 'connections', label: '连接'},
     ];
-    const modeLabel = model.mode === 'synergy' ? '协同 · SuperAgent' : '独立模式';
+    const wsCount = model.mountedWorkspaces?.length || model.today?.dots?.length || 0;
     const mobilePaired = model.mobile?.paired === true;
+    const statusText = wsCount > 0
+      ? `已连 · ${wsCount} 个已授权工作区`
+      : (mobilePaired ? '已连 · 本地工作台' : '本地工作台 · 连手机');
+
     return h('header', {className: 'muse-topbar'},
       h('div', {className: 'muse-topbar-inner'},
-        h('div', {className: 'muse-brand'},
-          h('span', {className: 'muse-brand-mark', 'aria-hidden': true},
-            h('span', {className: 'muse-brand-dot'}),
-            h('span', {className: 'muse-brand-spark'})),
-          h('span', {className: 'muse-brand-name'}, 'Dot'),
-          h('span', {className: 'muse-mode-label', 'data-muse-mode': model.mode}, modeLabel)),
-        h('nav', {className: 'muse-nav', 'aria-label': 'Dot 视图切换'},
-          ...tabs.map(item => h('button', {
-            key: item.id,
-            type: 'button',
-            className: `muse-nav-btn${tab === item.id ? ' active' : ''}`,
-            'data-muse-tab': item.id,
-            'aria-current': tab === item.id ? 'page' : undefined,
-            onClick: () => onTab?.(item.id),
-          }, item.label))),
+        h('div', {className: 'muse-topbar-start'},
+          h('div', {className: 'muse-brand'},
+            h('span', {className: 'muse-brand-wordmark'}, 'Dot', h('span', {className: 'muse-brand-dot-accent'}, '.'))),
+          h('nav', {className: 'muse-nav', 'aria-label': 'Dot 视图切换'},
+            ...tabs.map(item => h('button', {
+              key: item.id,
+              type: 'button',
+              className: `muse-nav-btn${tab === item.id ? ' active' : ''}`,
+              'data-muse-tab': item.id,
+              'aria-current': tab === item.id ? 'page' : undefined,
+              onClick: () => onTab?.(item.id),
+            }, item.label)))),
         h('div', {className: 'muse-topbar-right'},
           h('button', {
             type: 'button',
-            className: `muse-ghost-btn muse-mobile-pill ${mobilePaired ? 'is-paired' : 'is-unpaired'}`,
+            className: 'muse-topbar-status-btn',
             'data-muse-open-mobile-pair': true,
+            title: '管理手机配对与设备连接',
+            'aria-label': statusText,
             onClick: () => onOpenMobilePair?.(true),
           },
-            mobilePaired
-              ? h('span', {className: 'muse-status-dot ok'})
-              : h('span', {className: 'muse-session-dot is-ai-inline', 'aria-hidden': true}),
-            mobilePaired ? '手机已连' : '装进手机'),
-          h('button', {
-            type: 'button',
-            className: 'muse-ghost-btn',
-            'data-muse-preview-brief': true,
-            onClick: () => onOpenBrief?.(true),
-          }, '今日早报'),
-          h('button', {
-            type: 'button',
-            className: 'muse-ghost-btn',
-            onClick: () => onOpenSettings ? onOpenSettings() : onTab?.('connections'),
-          },
-            h('span', {className: `muse-status-dot ${model.wechatConnected ? 'ok' : 'warn'}`}),
-            model.wechatConnected ? '微信已连接' : '连接微信'))));
+            h('span', {className: `muse-status-dot ${wsCount > 0 || mobilePaired ? 'ok' : 'info'}`}),
+            h('span', {className: 'muse-topbar-status-text'}, statusText)))));
   }
 
   function MuseBriefDialog({open, model, onClose, onAsk}) {
@@ -490,7 +504,11 @@ export function createMuseViews(React) {
   }
 
   function SessionPrimaryAction({session, focus = false, busy, onMuseAct, onApproved, onOpenSession}) {
-    const props = {type: 'button', disabled: busy, className: 'muse-btn-primary muse-compact-button'};
+    const props = {
+      type: 'button',
+      disabled: busy,
+      className: focus ? 'muse-btn-link muse-focus-cta' : 'muse-btn-primary muse-compact-button',
+    };
     const adopt = session.status === 'prebake' && h('button', {...props, key: 'adopt',
       [focus ? 'data-muse-focus-adopt' : 'data-muse-session-adopt']: session.id,
       onClick: () => onMuseAct?.({action: 'dossier_act', id: session.id, operation: 'adopt_prebake'}),
@@ -523,7 +541,7 @@ export function createMuseViews(React) {
         h(SessionPrimaryAction, {session, focus: true, busy, onMuseAct, onOpenSession}),
         session.status === 'prebake' ? h(PrebakeDismiss, {session, busy, onMuseAct}) : session.pendingApproval ? null : h('button', {
           type: 'button',
-          className: 'muse-btn-outline muse-compact-button',
+          className: 'muse-btn-link muse-focus-cta',
           'data-muse-session-complete': session.id,
           disabled: busy,
           onClick: () => onMuseAct?.({action: 'dossier_act', id: session.id, operation: 'complete'}),
@@ -595,7 +613,9 @@ export function createMuseViews(React) {
     const action = row.actionLabel && row.actionPrompt && !(row.kind === 'reminder' && row.iconCategory === 'life');
     return h('div', {className: 'muse-day-entry', 'data-muse-timeline-row': row.id},
       h('div', {className: 'muse-day-grid'},
-        h('span', {className: `muse-day-time${row.overdue ? ' is-overdue' : ''}`}, row.timeLabel),
+        h('span', {className: `muse-day-time${row.overdue ? ' is-overdue' : ''}`},
+          row.overdue ? h('span', {className: 'muse-dot-overdue', 'aria-hidden': true}) : null,
+          row.timeLabel),
         h('svg', {viewBox: '0 0 14 14', width: 14, height: 14, 'aria-hidden': true,
           fill: 'none', stroke: 'currentColor', strokeWidth: 1.45, strokeLinejoin: 'round', strokeLinecap: 'round'},
         h('path', {d: icon})),
@@ -749,17 +769,23 @@ export function createMuseViews(React) {
     const hasAuthorizedWorkspaces = model.mountedWorkspaces.length > 0 || model.today.dots.length > 0;
     const showContextHint = Boolean(!showDay0 && !contextHintDismissed && hasAuthorizedWorkspaces);
 
+    const agendaCount = model.stage4Timeline ? model.stage4Timeline.length : (model.events.length + model.today.promises.length);
+    const totalFocusCount = model.carouselCards.length;
+    const headlineTitle = (model.proactiveSettings || model.prebakeCount || model.focus)
+      ? `${model.greetingPrefix}，先定这一件事。`
+      : model.greeting;
+
     return h('div', {className: 'muse-stage'},
       h('section', {className: 'muse-hero'},
         h('p', {className: 'muse-kicker'}, model.dateText),
-        h('h1', {className: 'muse-greeting'},
-          model.proactiveSettings || model.prebakeCount
-            ? [`${model.greetingPrefix}，`,
-              h('span', {key: 'prebakes', className: 'muse-today-prebakes'},
-                model.prebakeCount ? h('span', {className: 'muse-session-dot is-prebake', 'aria-hidden': true}) : null,
-                headlineCounts.join('，') || '今日清净。')]
-            : model.greeting),
-        h('p', {className: 'muse-subline'}, model.heroSubline)),
+        h('h1', {className: 'muse-greeting'}, headlineTitle),
+        h('p', {className: 'muse-subline'},
+          model.prebakeCount
+            ? [h('span', {key: 'dot', className: 'muse-session-dot is-prebake', 'aria-hidden': true}),
+              ` ${model.prebakeCount} 项预办 · ${agendaCount} 件今日事项`]
+            : (totalFocusCount > 0 || agendaCount > 0)
+              ? `${totalFocusCount} 项焦点 · ${agendaCount} 件今日事项`
+              : model.heroSubline)),
       model.paused
         ? h('div', {className: 'muse-notice-line', role: 'status'},
           h('span', null, '项目主动协调目前已暂停；你可以继续自己点开对话或恢复提醒。'),
@@ -865,13 +891,15 @@ export function createMuseViews(React) {
           model.proactiveSettings && model.carouselCards.length > 5
             ? h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onOpenTab?.('threads')},
               `全部 ${model.carouselCards.length} 件 ›`) : null),
-        h('aside', {className: 'muse-col-rail', 'aria-label': '今日日程与答应过的事'},
+        h('aside', {className: 'muse-col-rail', 'aria-label': '日程与随手办'},
           model.stage4Timeline ? h('div', {className: 'muse-rail-group'},
-            h('h3', {className: 'muse-rail-title'}, '日程与随手提醒'),
+            h('h3', {className: 'muse-rail-title'},
+              h('span', null, '日程与随手办'),
+              h('span', {className: 'muse-section-note'}, `${model.stage4Timeline.length} 项待处理`)),
             model.stage4Timeline.length ? model.stage4Timeline.map(row => h(Stage4TimelineRow, {
               key: `${row.kind}:${row.id}`, row, busy, onOpenSession: onViewDetails, onAsk: onCarryPrompt ?? onAsk,
             })) : h('p', {className: 'muse-rail-empty'},
-              model.today.sourcesPhase === 'reading' ? '正在核对日程…' : '今天没有待处理的日程或随手提醒。')) : h('div', {className: 'muse-rail-group'},
+              model.today.sourcesPhase === 'reading' ? '正在核对日程…' : '今天没有待处理的日程或随手办。')) : h('div', {className: 'muse-rail-group'},
             h('h3', {className: 'muse-rail-title'},
               h('span', null, '今日日程'),
               model.events.length ? h('span', {className: 'muse-section-note'}, `${model.events.length} 场`) : null),
@@ -883,20 +911,18 @@ export function createMuseViews(React) {
                 model.today.sourcesPhase === 'reading'
                   ? '正在轻声核对主日历…'
                   : '主日历今天空着，或者还没在「连接」页授权日历。')),
-          h('div', {className: 'muse-rail-group'},
+          model.today.promises.length > 0 ? h('div', {className: 'muse-rail-group'},
             h('h3', {className: 'muse-rail-title'},
               h('span', null, '答应过的事'),
-              model.today.promises.length ? h('span', {className: 'muse-section-note'}, `${model.today.promises.length} 项`) : null),
-            model.today.promises.length > 0
-              ? model.today.promises.map(row => h('div', {key: row.id, className: 'muse-hairline-row'},
-                h('div', {className: 'muse-hairline-main'},
-                  h('div', {className: 'muse-hairline-title'}, row.what),
-                  h('div', {className: 'muse-hairline-sub'}, `${row.whenText ? `${row.whenText} · ` : ''}${row.from || '来源'} · ${row.note}`)),
-                h('div', {className: 'muse-hairline-actions'},
-                  row.dispatch
-                    ? h('button', {type: 'button', className: 'muse-btn-link', disabled: busy, onClick: () => onAction?.({type: 'dispatch_promise', promiseId: row.id, what: row.what})}, '派去跟进')
-                    : h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onAsk?.(`帮我看一下「${row.what}」现在推进得怎样了。`)}, '查看'))))
-              : h('p', {className: 'muse-rail-empty'}, '没有积压在邮箱或清单里忘记回复的事。'))),
+              h('span', {className: 'muse-section-note'}, `${model.today.promises.length} 项`)),
+            model.today.promises.map(row => h('div', {key: row.id, className: 'muse-hairline-row'},
+              h('div', {className: 'muse-hairline-main'},
+                h('div', {className: 'muse-hairline-title'}, row.what),
+                h('div', {className: 'muse-hairline-sub'}, `${row.whenText ? `${row.whenText} · ` : ''}${row.from || '来源'} · ${row.note}`)),
+              h('div', {className: 'muse-hairline-actions'},
+                row.dispatch
+                  ? h('button', {type: 'button', className: 'muse-btn-link', disabled: busy, onClick: () => onAction?.({type: 'dispatch_promise', promiseId: row.id, what: row.what})}, '派去跟进')
+                  : h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onAsk?.(`帮我看一下「${row.what}」现在推进得怎样了。`)}, '查看'))))) : null),
         h('section', {className: 'muse-section muse-workspace-section', 'aria-label': '在推进的工作区'},
           h('div', {className: 'muse-section-head'},
             h('h3', {className: 'muse-section-title'}, model.mode === 'synergy' ? '在推进的项目与协同里程碑' : '在推进的本地工作区'),
@@ -926,7 +952,7 @@ export function createMuseViews(React) {
       },
       h('span', {className: 'muse-thread-title'}, session.title),
       h('span', {className: 'muse-session-meta'}, [`工作区 ${workspaceTitle}`, approvedOnce && '已允许一次', progressLabel].filter(Boolean).join(' · ')),
-      session.whyHere && !approvedOnce ? h('span', {className: 'muse-thread-body muse-session-summary'}, session.whyHere) : null),
+      session.whyHere && !approvedOnce ? h('span', {className: 'muse-thread-body muse-session-summary'}, cleanPlainMarkdown(session.whyHere)) : null),
       h('div', {className: 'muse-session-row-actions'},
         archived ? h('button', {type: 'button', className: 'muse-btn-link muse-compact-button', 'data-muse-session-reopen': id,
           disabled: busy, onClick: () => onMuseAct?.({action: 'dossier_act', id, operation: 'reopen'}),
@@ -936,7 +962,7 @@ export function createMuseViews(React) {
             : approvedOnce ? h('button', {key: 'receipt', type: 'button', className: 'muse-btn-link',
               'data-muse-approval-receipt': id, 'aria-expanded': isExpanded, onClick: toggle}, '查看会话 ›')
             : session.pendingApproval ? null : h('button', {key: 'complete', type: 'button',
-              className: 'muse-btn-outline muse-compact-button', 'data-muse-session-complete': id, disabled: busy,
+              className: 'muse-btn-link', 'data-muse-session-complete': id, disabled: busy,
               onClick: () => onMuseAct?.({action: 'dossier_act', id, operation: 'complete'}),
             }, '办结'),
         ]));
@@ -1037,7 +1063,8 @@ export function createMuseViews(React) {
     ].filter(item => counts[item.status]);
     return h('div', {className: 'muse-stage-narrow'},
       h('section', {className: 'muse-hero'},
-        h('h1', {className: 'muse-greeting'}, model.proactiveSettings ? 'Dot 在办，' : `眼下在办，${model.carouselCards.length} 个会话`),
+        h('p', {className: 'muse-kicker'}, '本地工作区'),
+        h('h1', {className: 'muse-greeting'}, model.proactiveSettings ? '在办事项' : `眼下在办，${model.carouselCards.length} 个会话`),
         model.proactiveSettings && summary.length
           ? h('p', {className: 'muse-session-meta muse-status-overview'},
             ...summary.map(item => h(SessionStatus, {key: item.status, session: {...item, statusLabel: `${counts[item.status]} ${item.label}`}})))
@@ -1121,10 +1148,12 @@ export function createMuseViews(React) {
     };
     return h('details', {className: 'muse-memory-evidence', 'data-muse-note-id': item.id},
       h('summary', {className: item.active === false ? 'muse-memory-paused' : undefined},
-        h('span', {className: 'muse-memory-text'}, item.text),
-        item.tagBadge ? h('span', {className: 'muse-memory-badge'},
-          h('span', {className: 'muse-session-dot is-ai-inline', 'aria-hidden': true}), item.tagBadge) : null,
-        item.active === false ? h('span', {className: 'muse-section-note'}, '已暂停') : null),
+        h('span', {className: 'muse-memory-summary-main'},
+          h('span', {className: 'muse-memory-text'}, item.text),
+          item.tagBadge ? h('span', {className: 'muse-memory-badge'},
+            h('span', {className: 'muse-session-dot is-ai-inline', 'aria-hidden': true}), item.tagBadge) : null,
+          item.active === false ? h('span', {className: 'muse-section-note'}, '已暂停') : null),
+        h('span', {className: 'muse-memory-proof-link'}, '查看记忆出处')),
       h('div', {className: 'muse-memory-proof'},
         item.quote ? h('blockquote', null, item.quote) : null,
         h('p', {className: 'muse-hairline-sub'},
@@ -1197,25 +1226,29 @@ export function createMuseViews(React) {
             ? group.items.map(item => h(MemoryEvidence, {key: item.id, item, busy, onMuseAct}))
             : h('p', {className: 'muse-rail-empty'}, '暂未记下。')))) : null,
       h('section', {key: 'routines', className: 'muse-section'},
-        h('h2', {className: 'muse-section-title'}, '动态例行与守候'),
+        h('h2', {className: 'muse-section-title'}, '例行守候'),
         model.routines.length
-          ? model.routines.map(routine => h('article', {key: routine.id, className: 'muse-hairline-row', 'data-muse-routine-id': routine.id},
-            h('div', {className: 'muse-hairline-main'},
-              h('h3', {className: 'muse-memory-text'}, routine.title),
-              h('p', {className: 'muse-hairline-sub'}, [routine.scheduleLabel, routine.instruction || routine.summary].filter(Boolean).join(' · ')),
-              routine.lastReceipt
-                ? h('p', {className: `muse-routine-receipt${routine.id === 'daily-digest' && digestCompleted ? ' is-done' : ''}`},
-                  routine.id === 'daily-digest' && digestCompleted ? `✓ ${routine.lastReceipt}` : routine.lastReceipt)
-                : null),
-            h('div', {className: 'muse-hairline-actions'},
-              h('button', {
-                type: 'button',
-                className: 'muse-btn-outline muse-compact-button',
-                'data-muse-routine-toggle': routine.id,
-                'aria-pressed': routine.active === true,
-                disabled: busy,
-                onClick: () => onMuseAct?.({action: 'routine_toggle', id: routine.id, active: !routine.active}),
-              }, routine.active ? '守候中' : '已暂停'))))
+          ? model.routines.map(routine => {
+            const cleanDesc = cleanRoutineSummary(routine);
+            const metaLine = [routine.scheduleLabel, cleanDesc].filter(Boolean).join(' · ');
+            return h('article', {key: routine.id, className: 'muse-hairline-row', 'data-muse-routine-id': routine.id},
+              h('div', {className: 'muse-hairline-main'},
+                h('h3', {className: 'muse-memory-text'}, routine.title),
+                metaLine ? h('p', {className: 'muse-hairline-sub'}, metaLine) : null,
+                routine.lastReceipt
+                  ? h('p', {className: `muse-routine-receipt${routine.id === 'daily-digest' && digestCompleted ? ' is-done' : ''}`},
+                    routine.id === 'daily-digest' && digestCompleted ? `✓ ${cleanPlainMarkdown(routine.lastReceipt)}` : cleanPlainMarkdown(routine.lastReceipt))
+                  : null),
+              h('div', {className: 'muse-hairline-actions'},
+                h('button', {
+                  type: 'button',
+                  className: 'muse-btn-link',
+                  'data-muse-routine-toggle': routine.id,
+                  'aria-pressed': routine.active === true,
+                  disabled: busy,
+                  onClick: () => onMuseAct?.({action: 'routine_toggle', id: routine.id, active: !routine.active}),
+                }, routine.active ? '暂停守候' : '已暂停 · 恢复')));
+          })
           : h('p', {className: 'muse-rail-empty'}, '还没有设定例行。')),
       existingRows.length || flomo?.enabled && flomo.connected || !model.stage4Memory
         ? h('section', {key: 'memory', className: 'muse-section'},
@@ -1274,12 +1307,11 @@ export function createMuseViews(React) {
       undoBanner ? h(MuseUndoBar, {undoBanner, onMuseAct, onDismissUndo}) : null,
       h('article', {className: 'muse-portrait-sheet'},
         h('header', {className: 'muse-sheet-header'},
-          h('h1', {className: 'muse-sheet-title'}, model.stage4Memory ? '关于你，' : model.memoryItems
-            ? `关于你，记着 ${model.memoryItems.length} 条记忆与 ${model.routines.length} 项例行`
-            : '关于你 · 个人记忆侧写'),
-          model.stage4Memory ? h('p', {className: 'muse-sheet-sub'},
-            `有了 ${model.memoryGroups.reduce((count, group) => count + group.items.length, 0)} 条活记忆与 ${model.routines.length} 项守候。`) : null,
-          !model.memoryItems ? h('p', {className: 'muse-sheet-sub'}, '随时改写或忘掉已经记下的偏好、节律与随记。') : null),
+          h('p', {className: 'muse-kicker'}, '个人工作区'),
+          h('h1', {className: 'muse-greeting'}, '关于你的记忆'),
+          model.stage4Memory ? h('p', {className: 'muse-subline'},
+            `${model.memoryGroups.reduce((count, group) => count + group.items.length, 0)} 条生效的记忆，${model.routines.length} 项守候。`) : null,
+          !model.memoryItems ? h('p', {className: 'muse-subline'}, '随时改写或忘掉已经记下的偏好、节律与随记。') : null),
         h('div', {className: 'muse-note-composer'},
           model.memoryItems ? h('select', {
             className: 'muse-inline-select',
@@ -1643,81 +1675,12 @@ export function createMuseViews(React) {
     return h('div', {className: 'muse-stage-narrow'},
       h('section', {className: 'muse-hero'},
         h('div', {className: 'muse-connector-heading'},
-          h('h1', {className: 'muse-greeting'}, model.proactiveSettings ? '连接边界，' : '连接'),
+          h('span', {className: 'muse-kicker'}, '本机与设备'),
           h('span', {className: 'muse-section-note muse-session-meta'},
             h('span', {className: `muse-session-dot ${macConnected ? 'is-done' : 'is-quiet'}`, 'aria-hidden': true}),
-            `Mac ${macConnected ? '已连接' : '未连接'} · 已开 ${model.connectorEnabledCount}/${model.connectorTotalCount} 项`)),
-        model.proactiveSettings ? h('p', {className: 'muse-subline'}, '只连你点头的来源，两边都能管。') : null),
-      model.proactiveSettings ? h('section', {className: 'muse-rhythm-sheet muse-proactive-settings', 'aria-label': '主动巡检'},
-        h('h2', {className: 'muse-sheet-title'}, '主动巡检'),
-        h('div', {className: 'muse-proactive-controls'},
-          h('label', null, '巡检频率',
-            h('select', {
-              className: 'muse-inline-select', 'data-muse-proactive-cadence': true,
-              value: model.proactiveSettings.cadence, disabled: busy,
-              onChange: event => onMuseAct?.({action: 'proactive_settings_update', cadence: event.target.value}),
-            },
-              h('option', {value: '10m'}, '每 10 分钟'),
-              h('option', {value: 'twice_daily'}, '早晚各一次'),
-              h('option', {value: 'off'}, '暂停主动巡检'))),
-          h('label', null,
-            h('input', {
-              type: 'checkbox', 'data-muse-proactive-prebake': true,
-              checked: model.proactiveSettings.autoPrebake === true, disabled: busy,
-              onChange: event => onMuseAct?.({action: 'proactive_settings_update', autoPrebake: event.target.checked}),
-            }), '自动预办')),
-        h('div', {className: 'muse-focus-actions'},
-          h('button', {
-            type: 'button', className: 'muse-btn-link', disabled: busy,
-            'data-muse-proactive-dream': true,
-            onClick: () => onMuseAct?.({action: 'proactive_dream_run', force: true}),
-          }, '现在复盘提醒分寸'),
-          model.lastDreamAt ? h('time', {className: 'muse-section-note', dateTime: model.lastDreamAt},
-            `最近复盘 ${new Date(model.lastDreamAt).toLocaleString('zh-CN', {dateStyle: 'short', timeStyle: 'short'})}`) : null)) : null,
-      h('article', {className: 'muse-rhythm-sheet', 'data-muse-rhythm-sheet': true},
-        h('header', {className: 'muse-sheet-header'},
-          h('h2', {className: 'muse-sheet-title'}, '守候与打扰分寸')),
-        h('div', {className: 'muse-madlib'},
-          '每天早上 ',
-          h('select', {
-            className: 'muse-inline-select',
-            'aria-label': '每日早报时间',
-            'data-muse-rhythm-time': true,
-            disabled: busy,
-            value: model.digest.dailyTime,
-            onChange: event => onMuseAct?.({action: 'rhythm_configure', dailyTime: event.target.value}),
-          }, ...times.map(t => h('option', {key: t, value: t}, t))),
-          '（', model.digest.timeZone, '），请以 ',
-          h('select', {
-            className: 'muse-inline-select',
-            'aria-label': '早报呈现方式',
-            'data-muse-rhythm-mode': true,
-            disabled: busy,
-            value: model.digest.deliveryMode,
-            onChange: event => onMuseAct?.({action: 'rhythm_configure', deliveryMode: event.target.value}),
-          }, ...deliveryModes.map(item => h('option', {key: item.value, value: item.value}, item.label))),
-          ' 的方式给我一份今日简报；除此之外，每天最多主动敲我 ',
-          h('select', {
-            className: 'muse-inline-select',
-            'aria-label': '每日最多提醒次数',
-            disabled: busy,
-            value: String(model.digest.maxDailyNudges),
-            onChange: event => onMuseAct?.({action: 'rhythm_configure', maxDailyNudges: Number(event.target.value)}),
-          }, ...nudgeCounts.map(item => h('option', {key: item.value, value: item.value}, item.label))),
-          '。'),
-        h('div', {className: 'muse-focus-actions'},
-          h('button', {
-            type: 'button',
-            className: model.digest.isQuietToday ? 'muse-btn-primary' : 'muse-btn-outline',
-            'data-muse-quiet-today': true,
-            disabled: busy,
-            onClick: () => onMuseAct?.({action: 'rhythm_configure', quietToday: !model.digest.isQuietToday}),
-          }, model.digest.isQuietToday ? '已开启：今天先别打扰我（点此恢复）' : '今天先别打扰我'),
-          h('button', {
-            type: 'button',
-            className: 'muse-btn-outline',
-            onClick: () => onOpenBrief?.(true),
-          }, '预览今天的早报'))),
+            `${macConnected ? '本机已连' : 'Mac 未连接'} · 已开 ${model.connectorEnabledCount}/${model.connectorTotalCount} 项`)),
+        h('h1', {className: 'muse-greeting'}, '连接边界'),
+        h('p', {className: 'muse-subline'}, '由你选择来源，资料保存在自己的设备上。')),
       ...model.connectorGroups.map(group => h('section', {
         key: group.id, className: 'muse-section', 'data-muse-connector-group': group.id,
       },
@@ -1726,18 +1689,18 @@ export function createMuseViews(React) {
         group.id === 'mac_base'
           ? h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onOpenWorkspacePicker?.()}, '管理关注工作区')
           : null),
-      group.id === 'iphone_system'
+      group.id === 'mac_base'
         ? h('div', {className: 'muse-source-row muse-mobile-pair-row', 'data-muse-mobile-connection-row': true},
           h('div', {className: 'muse-hairline-main'},
             h('div', {className: 'muse-hairline-title'}, paired ? `已配对 ${pairCount} 台手机` : '手机尚未配对'),
-            h('div', {className: 'muse-hairline-sub'}, '系统权限在手机端管理（iOS / Android），原始数据留在手机。')),
+            h('div', {className: 'muse-hairline-sub'}, '配对码由本机生成，系统权限在手机端管理。')),
           h('button', {
             type: 'button',
-            className: 'muse-btn-outline',
+            className: 'muse-btn-link',
             'data-muse-conn-mobile-pair': true,
             disabled: busy,
             onClick: () => onOpenMobilePair?.(true),
-          }, paired ? '添加新手机' : '下载并配对手机')) : null,
+          }, paired ? '添加新手机' : '配对手机')) : null,
       ...group.items
         .filter(row => !(group.id === 'external_apps' && hasMcpGoogleCard && row.id === 'google_suite'))
         .map(renderRow),
@@ -1746,7 +1709,95 @@ export function createMuseViews(React) {
         ? h('details', {className: 'muse-more-disclosure'},
           h('summary', null, '管理工作区目录与微信扫码'),
           renderConnectionsHost())
-        : null)));
+        : null)),
+      model.proactiveSettings ? h('section', {className: 'muse-section muse-proactive-settings', 'aria-label': '主动巡检'},
+        h('div', {className: 'muse-section-head'},
+          h('h2', {className: 'muse-section-title'}, '主动巡检')),
+        h('div', {className: 'muse-source-row'},
+          h('div', {className: 'muse-hairline-main'},
+            h('div', {className: 'muse-hairline-title'}, '巡检频率'),
+            h('div', {className: 'muse-hairline-sub'}, '按设定节奏轻量读取授权工作区变化。')),
+          h('select', {
+            className: 'muse-inline-select', 'aria-label': '巡检频率', 'data-muse-proactive-cadence': true,
+            value: model.proactiveSettings.cadence, disabled: busy,
+            onChange: event => onMuseAct?.({action: 'proactive_settings_update', cadence: event.target.value}),
+          },
+            h('option', {value: '10m'}, '每 10 分钟'),
+            h('option', {value: 'twice_daily'}, '早晚各一次'),
+            h('option', {value: 'off'}, '暂停主动巡检'))),
+        h('div', {className: 'muse-source-row'},
+          h('div', {className: 'muse-hairline-main'},
+            h('div', {className: 'muse-hairline-title'}, '高把握度自动预办'),
+            h('div', {className: 'muse-hairline-sub'}, '先查资料与草稿，发出前由你拍板。')),
+          h('label', {className: 'muse-hairline-actions'},
+            h('input', {
+              type: 'checkbox', 'data-muse-proactive-prebake': true,
+              checked: model.proactiveSettings.autoPrebake === true, disabled: busy,
+              onChange: event => onMuseAct?.({action: 'proactive_settings_update', autoPrebake: event.target.checked}),
+            }), h('span', {className: 'muse-section-note'}, model.proactiveSettings.autoPrebake ? '已开启' : '已关闭'))),
+        h('div', {className: 'muse-source-row'},
+          h('div', {className: 'muse-hairline-main'},
+            h('div', {className: 'muse-hairline-title'}, '分寸自检与复盘'),
+            model.lastDreamAt ? h('div', {className: 'muse-hairline-sub'},
+              `最近复盘 ${new Date(model.lastDreamAt).toLocaleString('zh-CN', {dateStyle: 'short', timeStyle: 'short'})}`) : null),
+          h('button', {
+            type: 'button', className: 'muse-btn-link', disabled: busy,
+            'data-muse-proactive-dream': true,
+            onClick: () => onMuseAct?.({action: 'proactive_dream_run', force: true}),
+          }, '现在复盘'))) : null,
+      h('section', {className: 'muse-section muse-rhythm-sheet', 'data-muse-rhythm-sheet': true},
+        h('div', {className: 'muse-section-head'},
+          h('h2', {className: 'muse-section-title'}, '晨间整理与提醒边界'),
+          h('button', {
+            type: 'button',
+            className: 'muse-btn-link',
+            'data-muse-preview-brief': true,
+            onClick: () => onOpenBrief?.(true),
+          }, '预览今天的早报')),
+        h('div', {className: 'muse-source-row'},
+          h('div', {className: 'muse-hairline-main'},
+            h('div', {className: 'muse-hairline-title'}, '每日早报时间'),
+            h('div', {className: 'muse-hairline-sub'}, `${model.digest.timeZone || '本地时区'} · 每日汇总日程与在办`)),
+          h('select', {
+            className: 'muse-inline-select',
+            'aria-label': '每日早报时间',
+            'data-muse-rhythm-time': true,
+            disabled: busy,
+            value: model.digest.dailyTime,
+            onChange: event => onMuseAct?.({action: 'rhythm_configure', dailyTime: event.target.value}),
+          }, ...times.map(t => h('option', {key: t, value: t}, t)))),
+        h('div', {className: 'muse-source-row'},
+          h('div', {className: 'muse-hairline-main'},
+            h('div', {className: 'muse-hairline-title'}, '早报呈现方式')),
+          h('select', {
+            className: 'muse-inline-select',
+            'aria-label': '早报呈现方式',
+            'data-muse-rhythm-mode': true,
+            disabled: busy,
+            value: model.digest.deliveryMode,
+            onChange: event => onMuseAct?.({action: 'rhythm_configure', deliveryMode: event.target.value}),
+          }, ...deliveryModes.map(item => h('option', {key: item.value, value: item.value}, item.label)))),
+        h('div', {className: 'muse-source-row'},
+          h('div', {className: 'muse-hairline-main'},
+            h('div', {className: 'muse-hairline-title'}, '每日轻提醒上限')),
+          h('select', {
+            className: 'muse-inline-select',
+            'aria-label': '每日最多提醒次数',
+            disabled: busy,
+            value: String(model.digest.maxDailyNudges),
+            onChange: event => onMuseAct?.({action: 'rhythm_configure', maxDailyNudges: Number(event.target.value)}),
+          }, ...nudgeCounts.map(item => h('option', {key: item.value, value: item.value}, item.label)))),
+        h('div', {className: 'muse-source-row'},
+          h('div', {className: 'muse-hairline-main'},
+            h('div', {className: 'muse-hairline-title'}, '今日静默开关'),
+            h('div', {className: 'muse-hairline-sub'}, model.digest.isQuietToday ? '今天保持安静，不主动打扰' : '按平时分寸轻敲提醒')),
+          h('button', {
+            type: 'button',
+            className: 'muse-btn-link',
+            'data-muse-quiet-today': true,
+            disabled: busy,
+            onClick: () => onMuseAct?.({action: 'rhythm_configure', quietToday: !model.digest.isQuietToday}),
+          }, model.digest.isQuietToday ? '已静音 · 恢复' : '今天先别打扰我'))));
   }
 
   function MuseCapsule({
@@ -1812,25 +1863,19 @@ export function createMuseViews(React) {
           const result = await onMuseAct?.({action: 'proactive_insight_act', id: liveInsight.id, operation: 'mark_read'});
           if (result?.ok) onCarryInsight?.(liveInsight.prompt);
         },
-      }, '带进对话 ›'),
+      }, '主对话 →'),
       h('button', {
         type: 'button', className: 'muse-btn-link muse-dismiss', disabled: busy,
         'aria-label': '忽略这条轻提醒', 'data-muse-insight-dismiss': liveInsight.id,
         onClick: () => onMuseAct?.({action: 'proactive_insight_act', id: liveInsight.id, operation: 'dismiss'}),
       }, '×')) : h('div', {className: 'muse-capsule', 'data-muse-capsule': true},
-        h('button', {
-          type: 'button',
-          className: 'muse-capsule-toggle',
-          'data-muse-capsule-toggle': true,
-          onClick: () => onToggleConversation?.(!conversationOpen),
-        }, conversationOpen ? '收起对话' : '对话'),
         h('input', {
           ref: inputRef,
           type: 'text',
           className: 'muse-capsule-input',
           'data-muse-capsule-input': true,
           value: draft || '',
-          placeholder: '直接说一句，或交代 Dot 一件事…',
+          placeholder: '跟 Dot 说一句…',
           onChange: event => onDraft?.(event.target.value),
           onCompositionStart: () => { composing.current = true; },
           onCompositionEnd: () => { composing.current = false; },
@@ -1843,29 +1888,39 @@ export function createMuseViews(React) {
           },
         }),
         (draft || '').trim()
-          ? h('button', {
+          ? [
+            h('button', {
+              key: 'note',
+              type: 'button',
+              className: 'muse-btn-link',
+              disabled: busy,
+              onClick: () => void quickNote(),
+            }, '记进记忆'),
+            mode === 'synergy'
+              ? h('button', {
+                key: 'board',
+                type: 'button',
+                className: 'muse-btn-link',
+                'data-muse-queue-pending': true,
+                disabled: busy,
+                onClick: () => void queueBoard(),
+              }, '入看板')
+              : null,
+            h('button', {
+              key: 'send',
+              type: 'button',
+              className: 'muse-capsule-send',
+              'data-muse-capsule-send': true,
+              disabled: busy || !(draft || '').trim(),
+              onClick: () => void submit(),
+            }, '发送'),
+          ]
+          : h('button', {
             type: 'button',
-            className: 'muse-btn-link',
-            disabled: busy,
-            onClick: () => void quickNote(),
-          }, '记进记忆')
-          : null,
-        mode === 'synergy' && (draft || '').trim()
-          ? h('button', {
-            type: 'button',
-            className: 'muse-btn-link',
-            'data-muse-queue-pending': true,
-            disabled: busy,
-            onClick: () => void queueBoard(),
-          }, '入看板')
-          : null,
-        h('button', {
-          type: 'button',
-          className: 'muse-capsule-send',
-          'data-muse-capsule-send': true,
-          disabled: busy || !(draft || '').trim(),
-          onClick: () => void submit(),
-        }, '发送')));
+            className: 'muse-capsule-toggle',
+            'data-muse-capsule-toggle': true,
+            onClick: () => onToggleConversation?.(!conversationOpen),
+          }, conversationOpen ? '收起对话' : '主对话 →')));
   }
 
   function MuseWorkbench({
