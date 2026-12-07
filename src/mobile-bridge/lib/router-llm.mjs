@@ -61,6 +61,47 @@ export function createMobileTextStream(onToken) {
   return { write, finish: () => write('', true) };
 }
 
+export const REASONING_EFFORT_LADDER = Object.freeze(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+
+/**
+ * Clamps a requested reasoning effort against a model's supported set.
+ * - Preserves explicit `none` whenever supported (never omits it to default-high).
+ * - Breaks equal-distance ties downward (e.g. unsupported `medium` clamps to `low`, not `high`).
+ */
+export function clampReasoningEffort(requested, supportedEfforts = null, { fallback = 'low' } = {}) {
+  const norm = (val) => {
+    const raw = String(val ?? '').trim().toLowerCase();
+    if (!raw || raw === 'auto') return '';
+    if (raw === 'off' || raw === 'disabled') return 'none';
+    return REASONING_EFFORT_LADDER.includes(raw) ? raw : '';
+  };
+  const req = norm(requested);
+  const supported = Array.isArray(supportedEfforts)
+    ? [...new Set(supportedEfforts.map(norm).filter(Boolean))]
+    : [];
+  if (supported.length === 0) {
+    return req || norm(fallback) || 'low';
+  }
+  const target = req || norm(fallback) || 'low';
+  if (supported.includes(target)) {
+    return target;
+  }
+  const targetIdx = REASONING_EFFORT_LADDER.indexOf(target);
+  let best = supported[0];
+  let bestDist = Infinity;
+  let bestIdx = REASONING_EFFORT_LADDER.indexOf(best);
+  for (const candidate of supported) {
+    const idx = REASONING_EFFORT_LADDER.indexOf(candidate);
+    const dist = Math.abs(idx - targetIdx);
+    if (dist < bestDist || (dist === bestDist && idx < bestIdx)) {
+      best = candidate;
+      bestDist = dist;
+      bestIdx = idx;
+    }
+  }
+  return best;
+}
+
 let utilityModelProvider = null;
 
 /**

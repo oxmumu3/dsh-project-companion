@@ -21,6 +21,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { rankHybridLexical } from './hybrid-search.mjs';
+import { isValidCalendarDate, normalizeCalendarDate, sliceUnicodeSafe } from './text-hygiene.mjs';
 
 export const ENTITY_TYPES = Object.freeze(['project', 'contact', 'client', 'topic', 'session']);
 export const TRACKED_LIST_KEYS = Object.freeze(['facts', 'openItems', 'decisions']);
@@ -191,7 +192,7 @@ function normalizeSources(sources) {
   for (const [id, label] of Object.entries(sources)) {
     if (!/^[A-Za-z0-9_.:/-]{1,80}$/u.test(id)) continue;
     const clean = squash(label);
-    if (clean) out[id] = clean.slice(0, 240);
+    if (clean) out[id] = sliceUnicodeSafe(clean, 240);
   }
   return out;
 }
@@ -579,9 +580,13 @@ export class EntityDossierWiki {
     const nextAliases = payload.aliases !== undefined ? normalizeAliases(payload.aliases) : (prior?.aliases ?? []);
     const nextTriggers = payload.triggers !== undefined ? normalizeTriggers(payload.triggers) : (prior?.triggers ?? []);
     const nextRelations = payload.relations !== undefined ? normalizeRelations(payload.relations) : (prior?.relations ?? []);
-    const nextDate = typeof payload.date === 'string' && /^\d{4}-\d{2}-\d{2}$/u.test(payload.date)
-      ? payload.date
-      : (prior?.date ?? (type === 'session' ? dayStr : null));
+    const validPayloadDate = typeof payload.date === 'string' && isValidCalendarDate(payload.date.trim())
+      ? payload.date.trim()
+      : null;
+    const validPriorDate = typeof prior?.date === 'string' && isValidCalendarDate(prior.date.trim())
+      ? prior.date.trim()
+      : null;
+    const nextDate = validPayloadDate ?? validPriorDate ?? (type === 'session' ? dayStr : null);
 
     const newLogEntries = !prior
       ? [`- ${dayStr} Created ${type}/${slug}.`]
@@ -641,10 +646,10 @@ export class EntityDossierWiki {
     const entries = [];
     const seen = new Set();
     const pushItem = (date, kind, summary, sourceRef = null) => {
-      const cleanDate = String(date || '').slice(0, 10);
-      const cleanSummary = squash(summary).slice(0, 220);
+      const cleanDate = normalizeCalendarDate(String(date || ''));
+      const cleanSummary = sliceUnicodeSafe(squash(summary), 220);
       if (!cleanDate || !cleanSummary) return;
-      const sig = `${cleanDate}|${kind}|${cleanSummary.slice(0, 80)}`;
+      const sig = `${cleanDate}|${kind}|${sliceUnicodeSafe(cleanSummary, 80)}`;
       if (seen.has(sig)) return;
       seen.add(sig);
       entries.push({ date: cleanDate, kind, summary: cleanSummary, ...(sourceRef ? { sourceRef } : {}) });

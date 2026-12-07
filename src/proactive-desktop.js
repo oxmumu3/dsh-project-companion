@@ -379,14 +379,17 @@ export function createProactiveDesktop({
             });
           }
           for (const row of calRows.slice(0, 20)) {
+            const resolvedStartAt = row.startAt ?? row.originalStartTime ?? row.originalStartAt ?? null;
             events.push({
               id: String(row.id),
               externalId: String(row.id),
               source: 'calendar',
-              kind: 'calendar',
-              state: stamp([row.status, row.startAt, row.endAt, row.title]),
-              text: redactReviewText(fields(row.title, row.startAt, row.endAt), 600),
-              startAt: row.startAt,
+              kind: row.status === 'cancelled' ? 'calendar_cancelled' : 'calendar',
+              status: typeof row.status === 'string' ? row.status : undefined,
+              state: stamp([row.status, resolvedStartAt, row.endAt, row.title]),
+              text: redactReviewText(fields(row.title, resolvedStartAt, row.endAt), 600),
+              startAt: resolvedStartAt,
+              ...(row.originalStartTime || row.originalStartAt ? { originalStartAt: row.originalStartTime ?? row.originalStartAt } : {}),
               endAt: row.endAt,
               allDay: row.allDay === true,
             });

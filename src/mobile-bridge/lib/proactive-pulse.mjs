@@ -5,11 +5,15 @@ import path from 'node:path';
 import { refreshRoutineRuntimeFields } from './routines-engine.mjs';
 import { readDeepSeekApiKey, stripForbiddenMarkdown, stripForbiddenTerms } from './router-llm.mjs';
 import {
-  createPulseWatermarks, GOOGLE_PULSE_SOURCES, normalizeProactiveSettings, pulseDay, pulseIsQuiet,
+  createPulseWatermarks, evaluateQuietGate, EVENT_SETTLE_MS, GOOGLE_PULSE_SOURCES,
+  nextQuietEndMs, normalizeProactiveSettings, pulseDay, pulseIsQuiet,
   pulsePollDue, PULSE_CHAT_IDLE_MS,
 } from './proactive-watermark.mjs';
 
-export { createBridgePulseReaders, DEFAULT_PROACTIVE_SETTINGS, GOOGLE_PULSE_SOURCES, normalizeProactiveSettings } from './proactive-watermark.mjs';
+export {
+  createBridgePulseReaders, DEFAULT_PROACTIVE_SETTINGS, evaluateQuietGate, EVENT_SETTLE_MS,
+  GOOGLE_PULSE_SOURCES, nextQuietEndMs, normalizeProactiveSettings,
+} from './proactive-watermark.mjs';
 
 const inFlightRoutinesByStore = new WeakMap();
 
@@ -449,7 +453,14 @@ export function createStage4ProactivePulse({
   const watermarks = createPulseWatermarks({ readers, ledger });
   let inFlight;
   let lastPoll;
-  const deferredQueue = [];
+  const MAX_DEFERRED_ITEMS = 12;
+  const hydratedDeferred = Array.isArray(ledger.deferred)
+    ? ledger.deferred
+      .filter(item => item && typeof item === 'object' && (item.message || item.insight))
+      .slice(-MAX_DEFERRED_ITEMS)
+    : [];
+  const deferredQueue = hydratedDeferred;
+  ledger.deferred = deferredQueue;
   const recentDeliveredOutreach = [];
 
   function pruneDeliveredOutreach(nowMs) {
@@ -500,25 +511,43 @@ export function createStage4ProactivePulse({
     }
   }
 
-  function queueDeferred(delivery, nowMs = clock().getTime()) {
-    if (!delivery) return;
-    if (delivery.message) {
-      if (isAlreadyDeliveredOutreach(delivery.message, nowMs)) return;
-      const dupIdx = deferredQueue.findIndex(item => item.message && isDuplicateOutreach(delivery.message, item.message));
+  function syncDeferredLedger() {
+    ledger.deferred = deferredQueue;
+  }
+
+  function queueDeferred(delivery, nowMs = clock().getTime(), { deliverAt = null, reason = 'deferred' } = {}) {
+    if (!delivery) return false;
+    const normalized = {
+      ...delivery,
+      urgent: Boolean(delivery.urgent),
+      deliverAt: Number.isFinite(deliverAt) ? deliverAt : (Number.isFinite(delivery.deliverAt) ? delivery.deliverAt : null),
+      queuedAt: delivery.queuedAt || new Date(nowMs).toISOString(),
+      reason: delivery.reason || reason,
+    };
+    if (normalized.message) {
+      if (isAlreadyDeliveredOutreach(normalized.message, nowMs)) return false;
+      const dupIdx = deferredQueue.findIndex(item => item.message && isDuplicateOutreach(normalized.message, item.message));
       if (dupIdx >= 0) {
-        if (deferredQueue[dupIdx].message.surface === 'whisper' && delivery.message.surface === 'card') {
-          deferredQueue[dupIdx] = delivery;
+        const prev = deferredQueue[dupIdx];
+        const upgradeSurface = prev.message.surface === 'whisper' && normalized.message.surface === 'card';
+        const upgradeUrgent = !prev.urgent && normalized.urgent;
+        if (upgradeSurface || upgradeUrgent) {
+          deferredQueue[dupIdx] = normalized;
+          syncDeferredLedger();
+          return true;
         }
-        return;
+        return false;
       }
     } else {
-      const dedupKey = delivery.insight?.id;
+      const dedupKey = normalized.insight?.id;
       if (dedupKey && deferredQueue.some(item => item.insight?.id === dedupKey)) {
-        return;
+        return false;
       }
     }
-    if (deferredQueue.length >= 6) deferredQueue.shift();
-    deferredQueue.push(delivery);
+    if (deferredQueue.length >= MAX_DEFERRED_ITEMS) deferredQueue.shift();
+    deferredQueue.push(normalized);
+    syncDeferredLedger();
+    return true;
   }
 
   function ensureDailyBudget(now) {
@@ -562,8 +591,12 @@ export function createStage4ProactivePulse({
     if (delivery.message && isAlreadyDeliveredOutreach(delivery.message, nowMs)) {
       return false;
     }
-    if ((!delivery.urgent && pulseIsQuiet(nowInstant, current.quietHours)) || chatActive(nowInstant)) {
-      queueDeferred(delivery, nowMs);
+    const isQuiet = !delivery.urgent && pulseIsQuiet(nowInstant, current.quietHours);
+    if (isQuiet || chatActive(nowInstant)) {
+      const deliverAt = isQuiet ? nextQuietEndMs(nowInstant, current.quietHours) : null;
+      if (queueDeferred(delivery, nowMs, { deliverAt, reason: isQuiet ? 'quiet_hours' : 'chat_active' })) {
+        await save?.();
+      }
       return false;
     }
     if (typeof deliverProactiveMessage === 'function') {
@@ -601,12 +634,17 @@ export function createStage4ProactivePulse({
         readSettings()?.cadence === 'off') return;
     const nowInstant = instant();
     const nowMs = nowInstant.getTime();
-    if (!delivery.urgent && pulseIsQuiet(nowInstant, normalizeProactiveSettings(readSettings()).quietHours)) {
-      queueDeferred(delivery, nowMs);
+    const currentQuiet = normalizeProactiveSettings(readSettings()).quietHours;
+    if (!delivery.urgent && pulseIsQuiet(nowInstant, currentQuiet)) {
+      if (queueDeferred(delivery, nowMs, { deliverAt: nextQuietEndMs(nowInstant, currentQuiet), reason: 'quiet_hours' })) {
+        await save?.();
+      }
       return;
     }
     if (chatActive(nowInstant)) {
-      queueDeferred(delivery, nowMs);
+      if (queueDeferred(delivery, nowMs, { deliverAt: null, reason: 'chat_active' })) {
+        await save?.();
+      }
       return;
     }
     if (typeof publishInsight === 'function') {
@@ -615,7 +653,9 @@ export function createStage4ProactivePulse({
         await save?.();
         events.push({ kind: 'live_insight', id: delivery.insight.id });
       } catch {
-        queueDeferred(delivery, nowMs);
+        if (queueDeferred(delivery, nowMs, { deliverAt: null, reason: 'retry' })) {
+          await save?.();
+        }
         return;
       }
     }
@@ -680,10 +720,17 @@ export function createStage4ProactivePulse({
     if (outcome.action !== 'notify' || !outcome.text) return true;
 
     const readerSources = [...new Set(rows.map(row => row.readerSource).filter(Boolean))];
-    const urgent = Boolean(outcome.urgent) || isHardConflict(rows, now, true);
+    const activeQuiet = normalizeProactiveSettings(readSettings()).quietHours;
+    const quietGate = evaluateQuietGate(rows, {
+      now: instant(),
+      quietHours: activeQuiet,
+      explicitUrgent: Boolean(outcome.urgent) || isHardConflict(rows, now, true),
+    });
+    const urgent = quietGate.urgent;
     await deliverChiefOutreach({
       readerSources,
       urgent,
+      ...(quietGate.gated ? { deliverAt: quietGate.deliverAt, reason: 'quiet_hours' } : {}),
       strong: outcome.strong !== false,
       message: {
         id: 'pro-' + proofHash([google ? 'google' : 'local', outcome.title || '', outcome.text.slice(0, 120), now.toISOString()]),
@@ -762,8 +809,19 @@ export function createStage4ProactivePulse({
     if (activeSettings.cadence === 'off') return true;
     const id = 'ins-' + proofHash([proposal.category, evidence.map(row => row.key).sort()]);
     const insight = makeInsight({ id, category: proposal.category, proposal, sources, now, google });
-    if (!urgent && pulseIsQuiet(instant(), activeSettings.quietHours)) {
-      queueDeferred({ insight, readerSources, strong: !google && proposal.strong === true, urgent });
+    const quietGate = evaluateQuietGate(evidence, {
+      now: instant(),
+      quietHours: activeSettings.quietHours,
+      explicitUrgent: urgent,
+    });
+    if (quietGate.gated) {
+      if (queueDeferred(
+        { insight, readerSources, strong: !google && proposal.strong === true, urgent: false },
+        instant().getTime(),
+        { deliverAt: quietGate.deliverAt, reason: 'quiet_hours' },
+      )) {
+        await save?.();
+      }
       return true;
     }
     const source = sources.find(item => item !== 'workspace') ?? sources[0];
@@ -823,7 +881,11 @@ export function createStage4ProactivePulse({
     const settings = normalizeProactiveSettings(readSettings());
     const events = [];
     if (settings.cadence === 'off') {
-      deferredQueue.length = 0;
+      if (deferredQueue.length > 0) {
+        deferredQueue.length = 0;
+        syncDeferredLedger();
+        await save?.();
+      }
       return { triggered: 0, events };
     }
     let dirty = ensureDailyBudget(now);
@@ -833,13 +895,34 @@ export function createStage4ProactivePulse({
       events.push({ kind: 'stale_expired', sources: expiredSources });
     }
     if (deferredQueue.length > 0 && !chatActive(now)) {
+      const drainNow = instant();
+      const drainNowMs = drainNow.getTime();
+      const activeQuiet = normalizeProactiveSettings(readSettings()).quietHours;
+      const isQuietNow = pulseIsQuiet(drainNow, activeQuiet);
       const pendingItems = deferredQueue.splice(0, deferredQueue.length);
+      const dueItems = [];
       for (const next of pendingItems) {
-        if (!next.urgent && pulseIsQuiet(instant(), normalizeProactiveSettings(readSettings()).quietHours)) {
+        const deliverAtMs = Number(next.deliverAt);
+        const reachedDeliverAt = !Number.isFinite(deliverAtMs) || deliverAtMs <= drainNowMs;
+        if (!reachedDeliverAt) {
           deferredQueue.push(next);
           continue;
         }
-        await notify(next, settings, instant, events);
+        if (!next.urgent && isQuietNow) {
+          deferredQueue.push(next);
+          continue;
+        }
+        dueItems.push(next);
+      }
+      if (dueItems.length > 0) {
+        // Urgent due wakes always deliver ahead of non-urgent due wakes without
+        // flushing overnight deferred items whose deliverAt has not yet arrived.
+        dueItems.sort((a, b) => Number(Boolean(b.urgent)) - Number(Boolean(a.urgent)));
+        syncDeferredLedger();
+        dirty = true;
+        for (const next of dueItems) {
+          await notify(next, settings, instant, events);
+        }
       }
     }
     const due = pulsePollDue(lastPoll, now, settings.cadence, force);

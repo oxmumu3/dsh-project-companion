@@ -7,6 +7,8 @@ import { readDomain, readOptional, record } from './dsh-storage.mjs';
 export const GOOGLE_PULSE_SOURCES = new Set(['google_suite', 'gmail', 'calendar', 'drive', 'docs', 'sheets', 'slides']);
 const LOCAL_PULSE_SOURCES = new Set(['flomo', 'dida', 'eventkit', 'workspace', 'desktop']);
 export const PULSE_DEBOUNCE_MS = 90_000;
+export const EVENT_SETTLE_MS = 60_000;
+export const MAX_SETTLE_WAIT_MS = 180_000;
 export const STALE_RETRY_MAX_MS = 24 * 60 * 60 * 1000;
 export const PULSE_CHAT_IDLE_MS = 180_000;
 
@@ -49,6 +51,74 @@ export function pulseIsQuiet(date, { start, end }) {
   return start > end ? time >= start || time < end : time >= start && time < end;
 }
 
+export function nextQuietEndMs(date, quietHours = DEFAULT_PROACTIVE_SETTINGS.quietHours) {
+  const now = date instanceof Date ? date : new Date(date);
+  const nowMs = now.getTime();
+  if (!Number.isFinite(nowMs)) return Date.now();
+  const { end } = normalizeProactiveSettings({ quietHours }).quietHours;
+  const [endH, endM] = end.split(':').map((n) => Number.parseInt(n, 10));
+  const candidate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), endH, endM, 0, 0);
+  if (candidate.getTime() <= nowMs) {
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, endH, endM, 0, 0).getTime();
+  }
+  return candidate.getTime();
+}
+
+function isCalendarCancellationEvent(event) {
+  if (!event || typeof event !== 'object') return false;
+  const kind = String(event.kind || '').toLowerCase();
+  const status = String(event.status || '').toLowerCase();
+  if (kind === 'calendar_cancelled') return true;
+  if ((kind === 'calendar' || event.source === 'calendar' || event.source === 'eventkit') && status === 'cancelled') {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Quiet-hours delivery gate:
+ * - Outside quiet hours: deliver immediately.
+ * - Inside quiet hours:
+ *   - Explicitly urgent events penetrate immediately.
+ *   - Timed calendar cancellations starting before quiet-hours end (falling back to originalStartAt)
+ *     penetrate immediately; all-day cancellations, undated cancellations, or cancellations starting
+ *     at/after quiet-hours end wait until morning.
+ *   - All other non-urgent events defer until nextQuietEndMs(now, quietHours).
+ */
+export function evaluateQuietGate(events = [], {
+  now = new Date(),
+  quietHours = DEFAULT_PROACTIVE_SETTINGS.quietHours,
+  explicitUrgent = false,
+} = {}) {
+  const nowDate = now instanceof Date ? now : new Date(now);
+  const nowMs = nowDate.getTime();
+  const normalizedQuiet = normalizeProactiveSettings({ quietHours }).quietHours;
+  const inQuiet = pulseIsQuiet(nowDate, normalizedQuiet);
+  if (!inQuiet) {
+    return { gated: false, urgent: Boolean(explicitUrgent), deliverAt: nowMs };
+  }
+  if (explicitUrgent) {
+    return { gated: false, urgent: true, deliverAt: nowMs };
+  }
+  const morningMs = nextQuietEndMs(nowDate, normalizedQuiet);
+  const rows = Array.isArray(events) ? events : (events ? [events] : []);
+  for (const ev of rows) {
+    if (!ev || typeof ev !== 'object') continue;
+    if (ev.urgent === true && !isCalendarCancellationEvent(ev)) {
+      return { gated: false, urgent: true, deliverAt: nowMs };
+    }
+    if (isCalendarCancellationEvent(ev)) {
+      if (ev.allDay === true) continue;
+      const startMs = time(ev.startAt ?? ev.originalStartAt ?? ev.originalStartTime);
+      if (!startMs) continue;
+      if (startMs >= nowMs - 15 * 60_000 && startMs < morningMs) {
+        return { gated: false, urgent: true, deliverAt: nowMs };
+      }
+    }
+  }
+  return { gated: true, urgent: false, deliverAt: morningMs };
+}
+
 export function pulsePollDue(lastPoll, now, cadence, force) {
   if (force) return true;
   if (cadence === 'twice_daily' && now.getHours() < 8) return false;
@@ -82,11 +152,17 @@ export function pulseEvent(source, value, now) {
   if (!GOOGLE_PULSE_SOURCES.has(source) &&
       (GOOGLE_PULSE_SOURCES.has(declaredSource) || GOOGLE_PULSE_SOURCES.has(aliases[declaredSource]))) return null;
   const origin = source === 'google_suite' && GOOGLE_PULSE_SOURCES.has(declaredSource) ? declaredSource : source;
+  const resolvedStartAt = time(value.startAt ?? value.originalStartTime ?? value.originalStartAt);
+  const originalStartAt = time(value.originalStartTime ?? value.originalStartAt);
+  const status = clean(value.status, 60);
   return {
     readerSource: source, source: origin, id, state, key: hash([origin, id, state, pulseDay(now)]),
     text: typeof value.text === 'string' ? value.text.trim().slice(0, 24_000) : '',
     kind: clean(value.kind, 100),
-    startAt: time(value.startAt),
+    ...(status ? { status } : {}),
+    ...(value.urgent === true ? { urgent: true } : {}),
+    startAt: resolvedStartAt,
+    ...(originalStartAt ? { originalStartAt } : {}),
     endAt: time(value.endAt),
     allDay: value.allDay === true,
     workspace: clean(value.workspace, 150),
@@ -152,12 +228,27 @@ export function createPulseWatermarks({ readers, ledger }) {
           saved[source] = cursor;
           dirty = true;
         } else if (pending.get(source)?.cursor.token !== cursor.token) {
+          const nowMs = now.getTime();
           const existing = pending.get(source);
+          const hadOtherPending = [...pending.keys()].some((key) => key !== source && sources.has(key));
+          const firstQueuedAt = existing?.firstQueuedAt ?? nowMs;
+          const baseWait = hadOtherPending && !existing ? EVENT_SETTLE_MS : PULSE_DEBOUNCE_MS;
+          const capAt = firstQueuedAt + MAX_SETTLE_WAIT_MS;
           pending.set(source, {
             cursor,
-            readyAt: now.getTime() + PULSE_DEBOUNCE_MS,
-            firstQueuedAt: existing?.firstQueuedAt ?? now.getTime(),
+            readyAt: Math.min(nowMs + baseWait, capAt),
+            firstQueuedAt,
           });
+          // Cross-source coalescing: when another source arrives while an earlier
+          // source is waiting, give the earlier source up to EVENT_SETTLE_MS (bounded
+          // by MAX_SETTLE_WAIT_MS) so related events land in one wake Run.
+          if (hadOtherPending && !existing) {
+            for (const [otherKey, otherEntry] of pending) {
+              if (otherKey === source || !sources.has(otherKey)) continue;
+              const otherCap = (otherEntry.firstQueuedAt ?? nowMs) + MAX_SETTLE_WAIT_MS;
+              otherEntry.readyAt = Math.min(Math.max(otherEntry.readyAt, nowMs + EVENT_SETTLE_MS), otherCap);
+            }
+          }
         }
       } catch {
         missing.add(source);
@@ -168,8 +259,9 @@ export function createPulseWatermarks({ readers, ledger }) {
 
   async function collect(now, sources) {
     const groups = [];
+    const nowMs = now.getTime();
     for (const [source, entry] of pending) {
-      if (!sources.has(source) || missing.has(source) || !await allowed(source)) continue;
+      if (!sources.has(source) || missing.has(source) || entry.readyAt > nowMs || !await allowed(source)) continue;
       try {
         const rows = await entries.get(source).readDelta({
           previous: saved[source]?.token ?? null,
@@ -191,8 +283,14 @@ export function createPulseWatermarks({ readers, ledger }) {
     allowed,
     poll,
     ready(now, sources) {
+      const nowMs = now.getTime();
       const active = [...pending].filter(([source]) => sources.has(source) && !missing.has(source));
-      return active.length > 0 && active.every(([, entry]) => entry.readyAt <= now.getTime());
+      if (active.length === 0) return false;
+      const allReady = active.every(([, entry]) => entry.readyAt <= nowMs);
+      if (allReady) return true;
+      // Anti-starvation: if any queued source has waited past MAX_SETTLE_WAIT_MS,
+      // do not let another continuously mutating source hold back delivery forever.
+      return active.some(([, entry]) => nowMs >= (entry.firstQueuedAt ?? nowMs) + MAX_SETTLE_WAIT_MS && entry.readyAt <= nowMs);
     },
     pendingIn(sources) { return [...pending.keys()].some(source => sources.has(source)); },
     get unavailable() { return [...missing]; },

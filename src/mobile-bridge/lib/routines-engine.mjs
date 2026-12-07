@@ -87,7 +87,76 @@ export function formatNextRunLabel(routine, now = new Date()) {
   return `${nextDate.getMonth() + 1}月${nextDate.getDate()}日 ${clock}`;
 }
 
-export function computeNextRunAt(routine, now = new Date()) {
+const WEEKDAY_SHORT_TO_ISO = {
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+  Sun: 7,
+};
+
+function readZonedParts(date, timeZone) {
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    weekday: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  });
+  const map = Object.fromEntries(fmt.formatToParts(date).map((p) => [p.type, p.value]));
+  const hourNum = Number.parseInt(map.hour, 10);
+  return {
+    year: Number.parseInt(map.year, 10),
+    month: Number.parseInt(map.month, 10),
+    day: Number.parseInt(map.day, 10),
+    isoWeekday: WEEKDAY_SHORT_TO_ISO[map.weekday] || 1,
+    hour: hourNum === 24 ? 0 : hourNum,
+    minute: Number.parseInt(map.minute, 10),
+    second: Number.parseInt(map.second, 10),
+  };
+}
+
+function addCalendarDays({ year, month, day }, deltaDays) {
+  const utc = new Date(Date.UTC(year, month - 1, day + deltaDays));
+  return {
+    year: utc.getUTCFullYear(),
+    month: utc.getUTCMonth() + 1,
+    day: utc.getUTCDate(),
+  };
+}
+
+/**
+ * Resolves a local wall-clock `(year, month, day, hour, minute)` in an explicit IANA
+ * `timeZone` to a UTC epoch timestamp, preserving wall-clock hours cleanly across DST
+ * fall-back and clamping nonexistent spring-forward gap times to the first valid instant after the gap.
+ */
+export function resolveZonedWallTimeMs({ year, month, day, hour, minute, timeZone }) {
+  const targetWallUtc = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  let guess = targetWallUtc;
+  for (let i = 0; i < 4; i += 1) {
+    const actual = readZonedParts(new Date(guess), timeZone);
+    const actualWallUtc = Date.UTC(actual.year, actual.month - 1, actual.day, actual.hour, actual.minute, 0, 0);
+    const diff = targetWallUtc - actualWallUtc;
+    if (diff === 0) return guess;
+    guess += diff;
+  }
+  // If the target wall time fell inside a spring-forward DST gap (e.g. 02:30 -> 03:30),
+  // ensure we land at or after the target wall time on that same local day.
+  const finalParts = readZonedParts(new Date(guess), timeZone);
+  const finalWallUtc = Date.UTC(finalParts.year, finalParts.month - 1, finalParts.day, finalParts.hour, finalParts.minute, 0, 0);
+  if (finalWallUtc < targetWallUtc) {
+    return guess + (targetWallUtc - finalWallUtc);
+  }
+  return guess;
+}
+
+export function computeNextRunAt(routine, now = new Date(), { timeZone = null } = {}) {
   if (!routine || routine.triggerKind === 'watch_mail' || routine.triggerKind === 'watch_workspace') {
     return null;
   }
@@ -95,24 +164,53 @@ export function computeNextRunAt(routine, now = new Date()) {
   const hour = Number.parseInt(hhStr, 10);
   const hh = Number.isNaN(hour) ? 9 : Math.min(23, Math.max(0, hour));
   const mm = Math.min(59, Math.max(0, Number(mmStr) || 0));
+  const tz = typeof (timeZone || routine.timeZone) === 'string' && (timeZone || routine.timeZone).trim()
+    ? String(timeZone || routine.timeZone).trim()
+    : null;
+
+  if (tz) {
+    try {
+      const nowParts = readZonedParts(now, tz);
+      if (routine.triggerKind === 'weekly') {
+        const targetIsoDay = Number(routine.weekday) || 5;
+        let deltaDays = (targetIsoDay - nowParts.isoWeekday + 7) % 7;
+        let targetDate = addCalendarDays(nowParts, deltaDays);
+        let candidateMs = resolveZonedWallTimeMs({ ...targetDate, hour: hh, minute: mm, timeZone: tz });
+        if (candidateMs <= now.getTime() + 30_000) {
+          targetDate = addCalendarDays(nowParts, deltaDays + 7);
+          candidateMs = resolveZonedWallTimeMs({ ...targetDate, hour: hh, minute: mm, timeZone: tz });
+        }
+        return candidateMs;
+      }
+      let targetDate = { year: nowParts.year, month: nowParts.month, day: nowParts.day };
+      let candidateMs = resolveZonedWallTimeMs({ ...targetDate, hour: hh, minute: mm, timeZone: tz });
+      if (candidateMs <= now.getTime() + 30_000) {
+        targetDate = addCalendarDays(nowParts, 1);
+        candidateMs = resolveZonedWallTimeMs({ ...targetDate, hour: hh, minute: mm, timeZone: tz });
+      }
+      return candidateMs;
+    } catch {
+      // Invalid IANA timeZone falls back to local system timezone.
+    }
+  }
 
   if (routine.triggerKind === 'weekly') {
     const targetIsoDay = Number(routine.weekday) || 5; // Default Friday
     const currentJsDay = now.getDay(); // 0 Sun .. 6 Sat
     const currentIsoDay = currentJsDay === 0 ? 7 : currentJsDay;
     let deltaDays = (targetIsoDay - currentIsoDay + 7) % 7;
-    const candidate = new Date(now.getFullYear(), now.getMonth(), now.getDate() + deltaDays, hh, mm, 0, 0);
+    let candidate = new Date(now.getFullYear(), now.getMonth(), now.getDate() + deltaDays, hh, mm, 0, 0);
     if (candidate.getTime() <= now.getTime() + 30_000) {
       deltaDays += 7;
-      candidate.setDate(now.getDate() + deltaDays);
+      candidate = new Date(now.getFullYear(), now.getMonth(), now.getDate() + deltaDays, hh, mm, 0, 0);
     }
     return candidate.getTime();
   }
 
-  // Daily
-  const candidate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm, 0, 0);
+  // Daily (construct freshly from Y/M/(D+1) to preserve local wall-clock across DST & month boundaries)
+  let candidate = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm, 0, 0);
   if (candidate.getTime() <= now.getTime() + 30_000) {
-    candidate.setDate(candidate.getDate() + 1);
+    candidate = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, hh, mm, 0, 0);
   }
   return candidate.getTime();
 }

@@ -1,5 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { count, isoDate, record, storageError } from './dsh-storage.mjs';
+import { detectCrossScriptDrift, isValidCalendarDate, sliceUnicodeSafe } from './text-hygiene.mjs';
+
+export { detectCrossScriptDrift, isValidCalendarDate, sliceUnicodeSafe } from './text-hygiene.mjs';
 
 export const STAGE4_MEMORY_BUCKETS = Object.freeze({ proactive_rules: 15, working_style: 15, active_focus: 12 });
 const MAX_BYTES = 4096;
@@ -13,7 +16,10 @@ const SOURCE_KINDS = ['chat', 'workspace', 'flomo', 'manual'];
 const quietTime = value => typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
 const nonempty = (value, limit) => typeof value === 'string' && Boolean(value.trim()) && value.length <= limit;
 const validId = value => nonempty(value, 64) && !/[\u0000-\u001f\u007f]/.test(value);
-const dateString = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/u.test(value) && isoDate(value) !== null;
+const dateString = value => {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/u.test(value)) return false;
+  return isValidCalendarDate(value.slice(0, 10)) && isoDate(value) !== null;
+};
 const exact = (value, keys) => record(value) && keys.every(key => Object.hasOwn(value, key)) && Object.keys(value).length === keys.length;
 const validBucket = value => typeof value === 'string' && Object.hasOwn(STAGE4_MEMORY_BUCKETS, value);
 const emptyMemory = () => ({ version: 1, items: [], clues: [], removedRules: [], lastDreamAt: null });
@@ -90,7 +96,7 @@ function prioritizeMemory(items, protectedId) {
   return items;
 }
 
-export function updateStage4Memory(memory, input = {}, { sourceCorpus, now = new Date() } = {}) {
+export function updateStage4Memory(memory, input = {}, { sourceCorpus, now = new Date(), rejectScriptDrift = false } = {}) {
   const current = normalizeStage4Memory(memory);
   const updatedAt = isoDate(now);
   const bucket = input.bucket ?? input.category;
@@ -122,9 +128,16 @@ export function updateStage4Memory(memory, input = {}, { sourceCorpus, now = new
   const useManualQuote = needsEvidence && sourceKind === 'manual';
   const quote = useManualQuote ? input.text ?? newText : input.quote ?? prior?.quote;
   const quoteSource = useManualQuote ? 'manual' : input.quoteSource ?? prior?.quoteSource;
+  const sourceRaw = useManualQuote ? input.text ?? newText : sourceTextFor(sourceCorpus, quoteSource);
   const quotedInVerified = needsEvidence
-    ? quotedIn(quote, useManualQuote ? input.text ?? newText : sourceTextFor(sourceCorpus, quoteSource)) : prior.quotedInVerified;
+    ? quotedIn(quote, sourceRaw) : prior.quotedInVerified;
   if (needsEvidence && !quotedInVerified) return { memory: current, item: null };
+  const scriptDrift = (needsEvidence && !useManualQuote && typeof sourceRaw === 'string')
+    ? detectCrossScriptDrift(sourceRaw, text)
+    : { drifted: false };
+  if (rejectScriptDrift && scriptDrift.drifted) {
+    return { memory: current, item: null, scriptDrift };
+  }
   const item = {
     id, bucket: bucket ?? prior?.bucket, text, active: input.active ?? prior?.active ?? true, sourceKind,
     provenance: input.provenance ?? prior?.provenance ?? (sourceKind === 'manual' ? '来自手动记录' : '来自原话记录'),
@@ -135,7 +148,11 @@ export function updateStage4Memory(memory, input = {}, { sourceCorpus, now = new
   const duplicate = !targetId && current.items.find(row => row.bucket === item.bucket && row.text === item.text);
   if (duplicate) return { memory: current, item: duplicate };
   const items = prioritizeMemory(prior ? current.items.map(row => row.id === id ? item : row) : [...current.items, item], id);
-  return { memory: { ...current, items, removedRules: current.removedRules.filter(removed => removed !== id) }, item };
+  return {
+    memory: { ...current, items, removedRules: current.removedRules.filter(removed => removed !== id) },
+    item,
+    ...(scriptDrift.drifted ? { scriptDrift } : {}),
+  };
 }
 
 export function projectStage4MemoryItems(memory, now = new Date()) {
@@ -248,14 +265,14 @@ export function runNightlyDreaming({ memory, observations = [], handoffs = [], w
     const key = topic.normalize('NFKC').trim().toLowerCase();
     const prev = focusUpdates.get(key);
     if (prev && Date.parse(prev.ts) > Date.parse(ts)) continue;
-    const text = `${topic}：${summary}`.slice(0, TEXT_LENGTH);
-    const quote = summary.slice(0, QUOTE_LENGTH);
-    const quoteSource = String(h.id || `handoff:${topic}`).slice(0, SOURCE_LENGTH);
+    const text = sliceUnicodeSafe(`${topic}：${summary}`, TEXT_LENGTH);
+    const quote = sliceUnicodeSafe(summary, QUOTE_LENGTH);
+    const quoteSource = sliceUnicodeSafe(String(h.id || `handoff:${topic}`), SOURCE_LENGTH);
     focusUpdates.set(key, {
       topic,
       ts,
       text,
-      provenance: `来自 ${h.agent || 'agent'} 跨端交接`.slice(0, TEXT_LENGTH),
+      provenance: sliceUnicodeSafe(`来自 ${h.agent || 'agent'} 跨端交接`, TEXT_LENGTH),
       quote,
       quoteSource,
       sourceText: `${h.title || ''}\n${summary}`,
@@ -277,10 +294,10 @@ export function runNightlyDreaming({ memory, observations = [], handoffs = [], w
     focusUpdates.set(key, {
       topic,
       ts,
-      text: text.slice(0, TEXT_LENGTH),
-      provenance: String(wp.provenance || `来自工作区 ${topic}`).slice(0, TEXT_LENGTH),
-      quote: quote.slice(0, QUOTE_LENGTH),
-      quoteSource: String(wp.quoteSource || `workspace:${topic}`).slice(0, SOURCE_LENGTH),
+      text: sliceUnicodeSafe(text, TEXT_LENGTH),
+      provenance: sliceUnicodeSafe(String(wp.provenance || `来自工作区 ${topic}`), TEXT_LENGTH),
+      quote: sliceUnicodeSafe(quote, QUOTE_LENGTH),
+      quoteSource: sliceUnicodeSafe(String(wp.quoteSource || `workspace:${topic}`), SOURCE_LENGTH),
       sourceText,
     });
   }

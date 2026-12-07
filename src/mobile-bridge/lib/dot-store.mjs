@@ -1366,6 +1366,20 @@ export class DotBridgeStore extends EventEmitter {
         }
       }
     }
+    let clearedDeferred = 0;
+    const deferred = this.state.proactiveLedger?.deferred;
+    if (Array.isArray(deferred) && deferred.length > 0) {
+      for (let i = deferred.length - 1; i >= 0; i -= 1) {
+        const entry = deferred[i];
+        const isGoogleEntry = entry?.message?.privacyScope === 'google_isolated'
+          || (Array.isArray(entry?.readerSources) && entry.readerSources.some((s) => GOOGLE_PULSE_SOURCES.has(s)))
+          || entry?.insight?.sourceRef === 'google_suite';
+        if (isGoogleEntry) {
+          deferred.splice(i, 1);
+          clearedDeferred += 1;
+        }
+      }
+    }
     this.#desktopGoogleCursorReady = null;
 
     const changed = removedTrackingItems > 0
@@ -1374,7 +1388,8 @@ export class DotBridgeStore extends EventEmitter {
       || removedPendingActions > 0
       || clearedLiveInsight
       || clearedPing
-      || clearedCursors > 0;
+      || clearedCursors > 0
+      || clearedDeferred > 0;
     if (save && changed) {
       this.#saveState();
     }

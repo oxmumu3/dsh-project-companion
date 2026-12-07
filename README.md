@@ -172,3 +172,9 @@ npm run verify    # 发布前自检
 ## 许可
 
 MIT。内置微信组件保留上游 MIT 许可与版权声明，见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [bridge-maintenance](bridge-maintenance/)。
+
+## Acknowledgments & Design Inspiration
+
+DSH Dot 的部分机制设计受到以下开源社区项目的思路启发（**零源码复制、完全独立洁净室实现**）：
+
+- [simplexai-labs/linger](https://github.com/simplexai-labs/linger)：零向量双路检索、实体档案引用守恒与触景生情联想、跨源事件聚合并发、静默过夜延期队列、静态 Prompt 前缀缓存分离与跨文字漂移检测等机制思路。

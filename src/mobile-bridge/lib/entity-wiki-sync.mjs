@@ -12,6 +12,7 @@
 
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { isNonRetryableConsolidationError, normalizeCalendarDate, sliceUnicodeSafe } from './text-hygiene.mjs';
 
 const FIXTURE_ROOT_RE = /\/output\/[^/]*fixtures\//i;
 const GOOGLE_SOURCES = new Set(['google_suite', 'gmail', 'calendar', 'drive', 'docs', 'sheets', 'slides']);
@@ -26,7 +27,7 @@ const KNOWN_WORKSPACE_ALIASES = new Map([
 ]);
 
 function squash(text, max = 360) {
-  return String(text ?? '').replace(/\s+/gu, ' ').trim().slice(0, max);
+  return sliceUnicodeSafe(String(text ?? '').replace(/\s+/gu, ' ').trim(), max);
 }
 
 function slugifyEntity(raw, prefix = 'ent') {
@@ -54,8 +55,8 @@ function safeRefId(prefix, raw) {
 }
 
 function isoDay(raw, fallbackDate) {
-  const ms = Date.parse(String(raw ?? ''));
-  if (Number.isFinite(ms)) return new Date(ms).toISOString().slice(0, 10);
+  const normalized = normalizeCalendarDate(String(raw ?? ''));
+  if (normalized) return normalized;
   return (fallbackDate instanceof Date ? fallbackDate : new Date(fallbackDate || Date.now())).toISOString().slice(0, 10);
 }
 
@@ -107,11 +108,29 @@ export function syncEntityWikiFromLocalState({
   now = new Date(),
 } = {}) {
   if (!entityWiki || typeof entityWiki.upsertPage !== 'function') {
-    return { created: 0, updated: 0, totalPages: 0 };
+    return { created: 0, updated: 0, totalPages: 0, skipped: [] };
   }
 
   let created = 0;
   let updated = 0;
+  const skipped = [];
+
+  const safeUpsert = (key, payload) => {
+    try {
+      const res = entityWiki.upsertPage(payload, { now });
+      if (res.created) created += 1;
+      else updated += 1;
+      return res;
+    } catch (err) {
+      skipped.push({
+        key,
+        code: String(err?.code || 'UPSERT_FAILED'),
+        error: sliceUnicodeSafe(String(err?.message || err), 180),
+        repeats: isNonRetryableConsolidationError(err),
+      });
+      return null;
+    }
+  };
 
   const safeWorkspaces = (Array.isArray(workspaces) ? workspaces : [])
     .filter((ws) => ws && typeof ws.root === 'string' && !FIXTURE_ROOT_RE.test(ws.root));
@@ -191,7 +210,7 @@ export function syncEntityWikiFromLocalState({
       continue;
     }
 
-    const res = entityWiki.upsertPage({
+    safeUpsert(key, {
       type: 'project',
       slug,
       title: label,
@@ -202,9 +221,7 @@ export function syncEntityWikiFromLocalState({
         : { text: `本地工作区「${label}」项目档案，持续聚合该工作区会话进展与待决事项。[[ref:${refId}]]`, reason: '自动冷启动工作区项目档案' },
       ...(factOps.length ? { facts: factOps } : {}),
       ...(openOps.length ? { openItems: openOps } : {}),
-    }, { now });
-    if (res.created) created += 1;
-    else updated += 1;
+    });
   }
 
   // 2. Sync non-Google dossiers -> `session/*` (with real `date` & workspace mention for Flashback)
@@ -251,7 +268,7 @@ export function syncEntityWikiFromLocalState({
     }
 
     const summaryText = `工作区「${wsLabel}」会话「${title}」（状态：${dossier.statusLabel || dossier.status}）。${summarySnippet ? `${summarySnippet} ` : ''}[[ref:${refId}]]`;
-    const res = entityWiki.upsertPage({
+    safeUpsert(key, {
       type: 'session',
       slug,
       title,
@@ -259,13 +276,11 @@ export function syncEntityWikiFromLocalState({
       sources: { [refId]: `本地工作会话 ${title} (${wsLabel})` },
       summary: prior
         ? { keep: true }
-        : { text: summaryText.slice(0, 2800), reason: '从本地非 Google 会话同步归档' },
+        : { text: sliceUnicodeSafe(summaryText, 2800), reason: '从本地非 Google 会话同步归档' },
       ...(factOps.length ? { facts: factOps } : {}),
       ...(openOps.length ? { openItems: openOps } : {}),
       ...(decisionOps.length ? { decisions: decisionOps } : {}),
-    }, { now });
-    if (res.created) created += 1;
-    else updated += 1;
+    });
   }
 
   // 3. Sync local `active_focus` memories + open local tracking items -> `topic/active-focus`
@@ -292,7 +307,7 @@ export function syncEntityWikiFromLocalState({
     if (!prior || factOps.length > 0 || openOps.length > 0) {
       const firstRef = Object.keys(sources)[0] || 'mem:active-focus';
       if (!sources[firstRef]) sources[firstRef] = '本地活体记忆与追踪账本';
-      const res = entityWiki.upsertPage({
+      safeUpsert(key, {
         type: 'topic',
         slug: 'active-focus',
         title: '近期主线与本地待跟进',
@@ -303,11 +318,9 @@ export function syncEntityWikiFromLocalState({
           : { text: `聚合本地活体记忆中的近期主线与未结本地追踪事项，供检索与触景生情联想。[[ref:${firstRef}]]`, reason: '自动同步近期主线与本地追踪项' },
         ...(factOps.length ? { facts: factOps } : {}),
         ...(openOps.length ? { openItems: openOps } : {}),
-      }, { now });
-      if (res.created) created += 1;
-      else updated += 1;
+      });
     }
   }
 
-  return { created, updated, totalPages: entityWiki.listPages().length };
+  return { created, updated, totalPages: entityWiki.listPages().length, skipped };
 }
