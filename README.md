@@ -178,3 +178,6 @@ MIT。内置微信组件保留上游 MIT 许可与版权声明，见 [THIRD_PART
 DSH Dot 的部分机制设计受到以下开源社区项目的思路启发（**零源码复制、完全独立洁净室实现**）：
 
 - [simplexai-labs/linger](https://github.com/simplexai-labs/linger)：零向量双路检索、实体档案引用守恒与触景生情联想、跨源事件聚合并发、静默过夜延期队列、静态 Prompt 前缀缓存分离与跨文字漂移检测，以及点击前遮挡检测、域名风控路由记忆、CJK 裸链标点截断、单轮重复回复守卫、远端白名单路由与仅限本机解锁后钥匙串等机制思路。
+- [open-spaced-repetition/ts-fsrs](https://github.com/open-spaced-repetition/ts-fsrs) & [open-spaced-repetition/swift-fsrs](https://github.com/open-spaced-repetition/swift-fsrs)（MIT）：启发了随身学习本（Study Deck）三档间隔重复（FSRS-5）卡片状态字段与默认权重参数体系。
+- [eudoxia0/hashcards](https://github.com/eudoxia0/hashcards)（Apache-2.0）：启发了基于内容哈希（Content-Hash ID）寻址闪卡以在 Markdown 重编译后无损继承复习进度的机制。
+- [st3v3nmw/obsidian-spaced-repetition](https://github.com/st3v3nmw/obsidian-spaced-repetition) & [nagisanzenin/engram](https://github.com/nagisanzenin/engram)（MIT）：分别启发了「单卡 + 整节笔记」双粒度复习及「学习抽考盲区与 Agent 记忆分离回流」的架构边界。

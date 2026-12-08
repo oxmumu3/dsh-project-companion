@@ -75,6 +75,14 @@ import {
   removeAttachmentFiles,
   resolveAttachmentForStreaming,
 } from './media-inbox.mjs';
+import { DotLibraryStore } from './library-store.mjs';
+import {
+  compileMarkdownToStudyDeck,
+  createStudyDecksStore,
+  renderStudyDeckPortableHtml,
+  STUDY_DECK_PRESETS,
+  summarizeStudyDeck,
+} from './study-decks.mjs';
 
 const UNDO_MS = 12_000;
 const MEMORY_UNDO_MS = 120_000;
@@ -147,7 +155,9 @@ export function buildButlerStaticGuide(ctl) {
     `- ${ctl} dossier list [--include-archived true] | complete --id <id> | reopen --id <id> | pause --id <id>`,
     `- ${ctl} doc --title "<文稿标题>" --markdown "<完整Markdown内容>" [--workspace "<工作区名>"]`,
     `- ${ctl} microcard list | propose --json-stdin | refresh --id <id> [--live true] | pin --id <id> --pinned true|false | remove --id <id>（propose 会自动生成待主人准奏的微卡片确认卡，绝不向手机发可执行代码）`,
+    `- ${ctl} deck list | compile --input <目录或MD路径> --title "<学习本标题>" [--preset general|paper|interview|language|exam|code] [--workspace "<工作区名>"] [--pin true|false] | pin --id <id> --pinned true|false | remove --id <id>（把本地多份 Markdown 一键编排为双端宣纸随身学习本，并与微卡片共享今日 <=2 置顶配额）`,
     `- ${ctl} sp health | today | tasks [--query "<词>"] [--project-id <id>] [--tag-id <id>] [--include-done true] | current | projects | tags | create --title "<任务>" [--due-day YYYY-MM-DD] [--project-id <id>] | done --id <id> | start --id <id> | archive --id <id> | delete --id <id>（Super Productivity 本机 REST API；归档/删除自动转 Sentinel 确认卡）`,
+    `- ${ctl} library list [--project "<空间>"] [--kind "<类型>"] [--query "<词>"] | get --id <id> | update --id <id> [--project "<项目空间>"] [--title "<标题>"] [--tags "标签1,标签2"] [--summary "<摘要>"] [--pinned true|false] | organize | remove --id <id>（读取、整理与按项目分拣用户手动收藏的资料空间）`,
   ].join('\n');
 }
 const ALLOWED_COMBO_STEP_TYPES = new Set(['calendar_create', 'alarm_create', 'timer_create', 'reminder_create', 'map_handoff', 'music_handoff', 'shortcut_run']);
@@ -730,6 +740,52 @@ export class DotBridgeStore extends EventEmitter {
       execFileImpl: execOverrides?.execFileImpl,
       fetchImpl,
     });
+    this.studyDecks = createStudyDecksStore({
+      stateDir,
+      getPinnedMicroCardCount: () => this.microCards.listPublicCards()
+        .filter((c) => c.status === 'active' && c.pinnedToToday)
+        .length,
+      maxPinnedToToday: MAX_PINNED_TO_TODAY,
+      onBlindSpot: ({ deck, card, note, reason }) => {
+        const promptQuote = sanitizeForMobileText(card?.prompt, '').slice(0, 200);
+        if (!promptQuote) return;
+        const summary = sanitizeForMobileText(
+          `学习盲区（${deck?.title || '学习本'}）：${promptQuote}${note ? `（${note}）` : ''}`,
+          '',
+          220,
+        );
+        this.#recordMemoryObservation({
+          kind: 'study_blind_spot',
+          patternKey: `study:${card.contentHash}`,
+          summary,
+          quote: promptQuote,
+          quoteSource: card.id,
+          sourceText: promptQuote,
+          reason: reason || 'blind_spot',
+        });
+        try {
+          const profile = this.sessionAdapter.readStage4Profile();
+          if (profile) {
+            const corpus = new Map([[card.id, promptQuote]]);
+            const res = this.upsertMemoryItem({
+              id: `mem-study-${card.contentHash}`,
+              bucket: 'active_focus',
+              text: summary,
+              quote: promptQuote,
+              quoteSource: card.id,
+              provenance: `来自随身学习本「${sanitizeForMobileText(deck?.title, '学习本', 40)}」`,
+              effect: '复习抽考盲区：对话与下次抽考优先强化',
+            }, { sourceCorpus: corpus, fromDialogue: true });
+            if (res?.ok) {
+              this.#mirrorToDotMemory(this.#stage4Memory());
+            }
+          }
+        } catch {
+          // Observation fallback above remains recorded even if 4KB budget is full.
+        }
+      },
+    });
+    this.libraryStore = new DotLibraryStore({ stateDir: this.stateDir });
     this.sessionAdapter = createDshSessionAdapter({
       dshHome,
       getWorkspaces: () => this.connectorLedger.authorizedWorkspaces(),
@@ -2686,11 +2742,18 @@ export class DotBridgeStore extends EventEmitter {
       wikiPages,
       recentOutputs,
     });
+    const scheduleItems = this.#scheduleItems();
     const proposals = this.getOnboardingProposals({
       activeDossiers,
-      scheduleItems: this.#scheduleItems(),
+      scheduleItems,
       connectors,
     });
+    const libraryContext = {
+      workspaces: authorizedWorkspaces,
+      wikiPages: wikiPages.filter((page) => page && page.type !== 'session' && !String(page.key || '').includes('google_isolated')),
+      dossiers: allSessionsRes.sessions.filter((d) => d && !d.archived && d.privacyScope !== 'google_isolated'),
+      scheduleItems,
+    };
     return cleanPublicValue({
       generatedAt: new Date().toISOString(),
       deviceName: sanitizeForMobileText(deviceName, 'Mac'),
@@ -2714,7 +2777,7 @@ export class DotBridgeStore extends EventEmitter {
       carouselCards,
       secondaryQueue: carouselCards.slice(1).map(({ id, title, summary, eyebrow, dossierId, category }) =>
         ({ id, title, summary, eyebrow, dossierId, category })),
-      scheduleItems: this.#scheduleItems(),
+      scheduleItems,
       dossiers,
       reminders: this.state.reminders.map((item) => publicReminder(item, new Date())),
       memoryItems,
@@ -2744,7 +2807,11 @@ export class DotBridgeStore extends EventEmitter {
       butlerSessionId: this.state.butlerSessionId || null,
       workstreams,
       recentOutputs,
+      savedLibraryCount: this.libraryStore.count(),
+      savedLibraryPreviewUrls: this.libraryStore.savedPreviewUrls(),
+      recentLibraryItems: this.libraryStore.listPublic({ limit: 12, context: libraryContext }).items,
       microCards: this.microCards.listPublicCards(),
+      studyDecks: this.studyDecks.listSummaries(),
       authorizedWorkspaces: authorizedWorkspaces
         .map((ws) => ({ id: ws.id, label: sanitizeForMobileText(ws.label || path.basename(ws.root), '工作区') })),
     });
@@ -2870,6 +2937,114 @@ export class DotBridgeStore extends EventEmitter {
     return detail ? cleanPublicValue(detail) : null;
   }
 
+  #libraryContext() {
+    const authorizedWorkspaces = this.connectorLedger.authorizedWorkspaces()
+      .filter((ws) => ws && typeof ws.root === 'string' && !isFixtureRoot(ws.root));
+    const wikiPages = this.entityWiki.listPages()
+      .filter((page) => page && page.type !== 'session' && !String(page.key || '').includes('google_isolated'));
+    const dossiers = this.listAllSessions().sessions
+      .filter((d) => d && !d.archived && d.privacyScope !== 'google_isolated');
+    const scheduleItems = this.#scheduleItems();
+    return { workspaces: authorizedWorkspaces, wikiPages, dossiers, scheduleItems };
+  }
+
+  listSavedLibrary({ kind = null, project = null, query = '', limit = 100 } = {}) {
+    return cleanPublicValue(this.libraryStore.listPublic({
+      kind,
+      project,
+      query,
+      limit,
+      context: this.#libraryContext(),
+    }));
+  }
+
+  getSavedLibraryItem(id, { includeLocalPath = false } = {}) {
+    const context = this.#libraryContext();
+    if (includeLocalPath) {
+      const item = this.libraryStore.getForButler(id, context);
+      if (!item) return null;
+      const { localFilePath, ...rest } = item;
+      const cleaned = cleanPublicValue(rest);
+      return localFilePath ? { ...cleaned, localFilePath } : cleaned;
+    }
+    const item = this.libraryStore.getPublic(id, context);
+    return item ? cleanPublicValue(item) : null;
+  }
+
+  saveToLibrary(payload = {}) {
+    const sourceMessageId = payload?.sourceMessageId ? String(payload.sourceMessageId).trim() : null;
+    let sourceMsg = null;
+    if (sourceMessageId) {
+      sourceMsg = this.state.messages.find((m) => m && m.id === sourceMessageId) || null;
+      if (!sourceMsg) {
+        for (const d of this.state.dossiers || []) {
+          const found = (d?.messages || []).find((m) => m && m.id === sourceMessageId);
+          if (found) {
+            sourceMsg = found;
+            break;
+          }
+        }
+      }
+      if (!sourceMsg && this.dshHome) {
+        const allSessions = this.listAllSessions().sessions;
+        for (const s of allSessions) {
+          if (s?.privacyScope === 'google_isolated' && (s.messages || []).some((m) => m?.id === sourceMessageId)) {
+            sourceMsg = { privacyScope: 'google_isolated' };
+            break;
+          }
+        }
+      }
+    }
+    if (sourceMsg?.privacyScope === 'google_isolated' || GOOGLE_PULSE_SOURCES.has(sourceMsg?.proactiveSource)) {
+      return { ok: false, status: 403, error: '受保护的邮件与日程附件暂不支持收入本地资料库' };
+    }
+    const sourceTitle = payload?.sourceTitle || sourceMsg?.proactiveTitle || '';
+    const sourceText = payload?.sourceText || sourceMsg?.text || '';
+    const res = this.libraryStore.saveItem({
+      attachment: payload?.attachment || null,
+      attachments: payload?.attachments || null,
+      title: payload?.title || '',
+      sourceMessageId,
+      sourceTitle,
+      sourceText,
+      projectTag: payload?.projectTag || '',
+      tags: payload?.tags || null,
+      summary: payload?.summary || '',
+      context: this.#libraryContext(),
+    });
+    if (res.ok) {
+      this.#emitChange();
+    }
+    return cleanPublicValue(res);
+  }
+
+  updateSavedLibraryItem(id, patch = {}) {
+    const res = this.libraryStore.updateItem(id, patch, this.#libraryContext());
+    if (res.ok) {
+      this.#emitChange();
+    }
+    return cleanPublicValue(res);
+  }
+
+  removeSavedLibraryItem(id) {
+    const res = this.libraryStore.removeItem(id);
+    if (res.ok) {
+      this.#emitChange();
+    }
+    return cleanPublicValue(res);
+  }
+
+  organizeSavedLibrary({ now = new Date(), emit = true } = {}) {
+    const res = this.libraryStore.organizeAll({
+      ...this.#libraryContext(),
+      now,
+    });
+    if (emit) {
+      this.#emitChange();
+    }
+    return cleanPublicValue(res);
+  }
+
   getDelegationLedgerSummary({ windowDays = 7 } = {}) {
     return this.delegationLedger.getSummary({ windowDays });
   }
@@ -2980,6 +3155,84 @@ export class DotBridgeStore extends EventEmitter {
     const snapshot = this.getSnapshot();
     this.#emitChange(snapshot);
     return { ok: true, widget, snapshot };
+  }
+
+  listStudyDecks() {
+    return cleanPublicValue(this.studyDecks.listSummaries());
+  }
+
+  getStudyDeck(id) {
+    const deck = this.studyDecks.getDeck(id);
+    return deck ? cleanPublicValue(deck) : null;
+  }
+
+  publishStudyDeck(rawDeck) {
+    const deck = this.studyDecks.upsertDeck(rawDeck);
+    const snapshot = this.getSnapshot();
+    this.#emitChange(snapshot);
+    return {
+      ok: true,
+      deck: cleanPublicValue(deck),
+      summary: cleanPublicValue(summarizeStudyDeck(deck)),
+      studyDecks: this.listStudyDecks(),
+      snapshot,
+    };
+  }
+
+  compileStudyDeck(args = {}) {
+    const compiled = compileMarkdownToStudyDeck({
+      inputPaths: args.inputPaths ?? (args.input ? [args.input] : []),
+      documents: args.documents,
+      title: args.title,
+      subtitle: args.subtitle,
+      workspaceTitle: args.workspaceTitle || args.workspace || '知识学习',
+      preset: args.preset || 'general',
+      deckId: args.id || args.deckId || null,
+      pinnedToToday: args.pinned === true || args.pinnedToToday === true,
+    });
+    return this.publishStudyDeck(compiled);
+  }
+
+  applyStudyDeckEvents(id, events = []) {
+    const res = this.studyDecks.applyEvents(id, events);
+    const snapshot = this.getSnapshot();
+    this.#emitChange(snapshot);
+    return {
+      ...res,
+      deck: cleanPublicValue(res.deck),
+      summary: cleanPublicValue(res.summary),
+      studyDecks: this.listStudyDecks(),
+      snapshot,
+    };
+  }
+
+  setStudyDeckPinned(id, pinned) {
+    const deck = this.studyDecks.setPinned(id, pinned);
+    const snapshot = this.getSnapshot();
+    this.#emitChange(snapshot);
+    return {
+      ok: true,
+      deck: cleanPublicValue(deck),
+      summary: cleanPublicValue(summarizeStudyDeck(deck)),
+      studyDecks: this.listStudyDecks(),
+      snapshot,
+    };
+  }
+
+  removeStudyDeck(id) {
+    const res = this.studyDecks.removeDeck(id);
+    const snapshot = this.getSnapshot();
+    this.#emitChange(snapshot);
+    return { ...res, studyDecks: this.listStudyDecks(), snapshot };
+  }
+
+  exportStudyDeckHtml(id) {
+    const deck = this.studyDecks.getDeck(id);
+    if (!deck) return null;
+    return {
+      deck: cleanPublicValue(deck),
+      html: renderStudyDeckPortableHtml(deck),
+    };
   }
 
   #undo(entry, duration = UNDO_MS) {
@@ -4642,6 +4895,41 @@ export class DotBridgeStore extends EventEmitter {
         return { ok: false, status: 400, error: `未知微卡片操作：${action}` };
       }
 
+      if (tool === 'study_deck') {
+        const action = String(args.action || 'list').trim();
+        if (action === 'list') {
+          return {
+            ok: true,
+            maxPinnedToToday: MAX_PINNED_TO_TODAY,
+            presets: Object.values(STUDY_DECK_PRESETS),
+            decks: this.listStudyDecks(),
+          };
+        }
+        if (action === 'get') {
+          const id = String(args.id || '').trim();
+          if (!id) return { ok: false, status: 400, error: '请提供 --id' };
+          const deck = this.getStudyDeck(id);
+          return deck ? { ok: true, deck } : { ok: false, status: 404, error: '未找到该学习本' };
+        }
+        if (action === 'publish') {
+          return this.publishStudyDeck(args.payload && typeof args.payload === 'object' ? args.payload : args);
+        }
+        if (action === 'compile') {
+          return this.compileStudyDeck(args);
+        }
+        if (action === 'pin') {
+          const id = String(args.id || '').trim();
+          if (!id) return { ok: false, status: 400, error: '请提供 --id' };
+          return this.setStudyDeckPinned(id, args.pinned !== false);
+        }
+        if (action === 'remove') {
+          const id = String(args.id || '').trim();
+          if (!id) return { ok: false, status: 400, error: '请提供 --id' };
+          return this.removeStudyDeck(id);
+        }
+        return { ok: false, status: 400, error: `未知学习本操作：${action}` };
+      }
+
       if (tool === 'super_productivity') {
         const action = String(args.action || 'today').trim().toLowerCase();
         if (action === 'health' || action === 'status') {
@@ -4720,6 +5008,54 @@ export class DotBridgeStore extends EventEmitter {
           return { ok: false, requiresApproval: true, actionId: widget.actionId, widget, message: `需主人准奏后${opLabel}任务「${taskTitle}」` };
         }
         return { ok: false, status: 400, error: `未知 Super Productivity 操作：${action}` };
+      }
+
+      if (tool === 'library') {
+        const action = String(args.action || 'list').trim().toLowerCase();
+        if (action === 'list') {
+          return this.listSavedLibrary({
+            kind: args.kind || null,
+            project: args.project || null,
+            query: args.query || '',
+            limit: args.limit || 100,
+          });
+        }
+        if (action === 'get') {
+          const id = String(args.id || '').trim();
+          if (!id) return { ok: false, status: 400, error: '请提供 --id' };
+          const item = this.getSavedLibraryItem(id, { includeLocalPath: true });
+          if (!item) return { ok: false, status: 404, error: '未找到该收藏资料' };
+          return { ok: true, item };
+        }
+        if (action === 'update') {
+          const id = String(args.id || '').trim();
+          if (!id) return { ok: false, status: 400, error: '请提供 --id' };
+          const patch = {};
+          if (args.title !== undefined) patch.title = args.title;
+          if (args.summary !== undefined) patch.summary = args.summary;
+          if (args.pinned !== undefined) patch.pinned = Boolean(args.pinned);
+          if (args.project !== undefined || args.projectTag !== undefined) {
+            patch.projectTag = String(args.project ?? args.projectTag ?? '');
+          }
+          if (args.projectLocked !== undefined) patch.projectLocked = Boolean(args.projectLocked);
+          if (Array.isArray(args.tags)) patch.tags = args.tags;
+          else if (typeof args.tags === 'string') {
+            patch.tags = args.tags.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+          }
+          return this.updateSavedLibraryItem(id, patch);
+        }
+        if (action === 'organize') {
+          return this.organizeSavedLibrary();
+        }
+        if (action === 'remove') {
+          if (effectiveScope.readOnly) {
+            return { ok: false, status: 403, error: '当前只读模式禁止移出收藏资料' };
+          }
+          const id = String(args.id || '').trim();
+          if (!id) return { ok: false, status: 400, error: '请提供 --id' };
+          return this.removeSavedLibraryItem(id);
+        }
+        return { ok: false, status: 400, error: `未知资料库操作：${action}` };
       }
 
       return { ok: false, status: 400, error: `未知 Butler 工具：${tool}` };
@@ -7014,6 +7350,7 @@ export class DotBridgeStore extends EventEmitter {
           this.#saveState();
         }
         try { this.entityWiki.archiveDormantPages({ maxIdleDays: 30, now }); } catch {}
+        try { this.organizeSavedLibrary({ now, emit: false }); } catch {}
       }
       return { ok: true, ran: result.ran, snapshot: this.getSnapshot() };
     } catch (err) {

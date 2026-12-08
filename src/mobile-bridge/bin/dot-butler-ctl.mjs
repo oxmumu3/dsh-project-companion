@@ -114,7 +114,7 @@ const CONFIRM_KIND_MAP = {
 function buildPayload(positionals, flags) {
   const domain = positionals[0];
   const sub = positionals[1];
-  if (!domain) throw new Error('Usage: dot-butler-ctl <status|reminder|memory|routine|confirm|delegate|dossier|doc|search|wiki|track|respond|verify-brief|worker|device|ledger> ...');
+  if (!domain) throw new Error('Usage: dot-butler-ctl <status|reminder|memory|routine|confirm|delegate|dossier|doc|search|wiki|track|respond|verify-brief|worker|device|library|ledger> ...');
 
   if (domain === 'status') {
     return { tool: 'status', args: {} };
@@ -480,6 +480,33 @@ function buildPayload(positionals, flags) {
     };
   }
 
+  if (domain === 'deck' || domain === 'study-deck' || domain === 'study_deck') {
+    const action = sub || flags.action || 'list';
+    if (action === 'publish') {
+      const rawJson = flags['json-stdin'] ? readStdin() : String(flags.json || '');
+      let payload = {};
+      try {
+        payload = rawJson.trim() ? JSON.parse(rawJson) : {};
+      } catch {
+        throw new Error('deck publish requires valid JSON via --json or --json-stdin');
+      }
+      return { tool: 'study_deck', args: { action: 'publish', payload } };
+    }
+    return {
+      tool: 'study_deck',
+      args: {
+        action,
+        ...(flags.id ? { id: String(flags.id) } : {}),
+        ...(flags.input ? { input: String(flags.input) } : {}),
+        ...(flags.title ? { title: String(flags.title) } : {}),
+        ...(flags.subtitle ? { subtitle: String(flags.subtitle) } : {}),
+        ...(flags.workspace ? { workspace: String(flags.workspace) } : {}),
+        ...(flags.preset ? { preset: String(flags.preset) } : {}),
+        ...(flags.pinned !== undefined ? { pinned: toBool(flags.pinned, true) } : {}),
+      },
+    };
+  }
+
   if (domain === 'sp' || domain === 'super-productivity') {
     const action = sub || flags.action || 'today';
     return {
@@ -498,6 +525,26 @@ function buildPayload(positionals, flags) {
         ...(flags['include-done'] !== undefined ? { includeDone: toBool(flags['include-done'], false) } : {}),
         ...(flags.done !== undefined ? { done: toBool(flags.done, true) } : {}),
         ...(flags.source ? { source: String(flags.source) } : {}),
+      },
+    };
+  }
+
+  if (domain === 'library') {
+    const action = sub || flags.action || 'list';
+    return {
+      tool: 'library',
+      args: {
+        action,
+        ...(flags.id ? { id: String(flags.id) } : {}),
+        ...(flags.project ? { project: String(flags.project) } : {}),
+        ...(flags.kind ? { kind: String(flags.kind) } : {}),
+        ...((flags.query || flags.q) ? { query: String(flags.query || flags.q) } : {}),
+        ...(flags.limit ? { limit: Number(flags.limit) } : {}),
+        ...(flags.title ? { title: String(flags.title) } : {}),
+        ...(flags.summary ? { summary: String(flags.summary) } : {}),
+        ...(flags.tags ? { tags: String(flags.tags) } : {}),
+        ...(flags.pinned !== undefined ? { pinned: toBool(flags.pinned, true) } : {}),
+        ...(flags.lock !== undefined ? { projectLocked: toBool(flags.lock, true) } : {}),
       },
     };
   }

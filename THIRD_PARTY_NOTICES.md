@@ -50,3 +50,7 @@ Retain these notices and the full corresponding licenses when redistributing the
 - `assets/news-feeds.json` records 92 public feed/homepage URL facts matching `vigorX777/ai-daily-digest` at commit `1f484a3f2f101cb0f1a94a35b1a1befe0f672b82` and the user's prior source pool. See `docs/news-feed-provenance.md` for exact source links and verification.
 - Upstream has no LICENSE file at that snapshot. We do not claim its code is MIT and do not redistribute its parser, ranking, summary, configuration or provider pipeline. Our bounded transport/parser/model/service implementation is independent.
 - Publisher articles and RSS content remain their respective authors' material. They are fetched at runtime for bounded summaries and links, never bundled as an article archive. This project's MIT license does not license third-party articles or imply endorsement.
+
+## Study Deck clean-room design inspiration (no third-party code copied)
+
+- The Study Deck FSRS-5 scheduler (`src/mobile-bridge/lib/study-decks.mjs`) and content-hash card addressing are 100% clean-room implementations inspired by the MIT-licensed [open-spaced-repetition/ts-fsrs](https://github.com/open-spaced-repetition/ts-fsrs) / [swift-fsrs](https://github.com/open-spaced-repetition/swift-fsrs) specifications and Apache-2.0 [eudoxia0/hashcards](https://github.com/eudoxia0/hashcards), with zero upstream source files copied or vendored.

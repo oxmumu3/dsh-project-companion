@@ -1,6 +1,6 @@
 {
   "name": "@oxmumu3/dsh-project-companion",
-  "version": "0.45.6",
+  "version": "0.45.7",
   "description": "DSH Dot: WeChat personal agent, project memory and proactive follow-up for DeepSeek Harness",
   "author": "牛村木木山",
   "license": "MIT",
@@ -18,7 +18,8 @@
     "dot-mobile-bridge": "src/mobile-bridge/bin/dot-mobile-bridge.mjs",
     "dot-butler-ctl": "src/mobile-bridge/bin/dot-butler-ctl.mjs",
     "dot-iphone-mcp": "src/mobile-bridge/bin/dot-iphone-mcp.mjs",
-    "dot-send": "src/mobile-bridge/bin/dot-send.mjs"
+    "dot-send": "src/mobile-bridge/bin/dot-send.mjs",
+    "dot-study-deck": "src/mobile-bridge/bin/dot-study-deck.mjs"
   },
   "files": [
     "dist/",
