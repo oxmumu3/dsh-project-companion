@@ -210,13 +210,37 @@ test('Stage 28: Remote allowlist, HTTP CRUD, idempotent events, hash-preserving 
     assert.equal(recompRes.json?.deck?.cards?.[0]?.fsrs?.lapses, 2, 'contentHash should preserve FSRS lapses across recompile');
     assert.equal(recompRes.json?.deck?.sections?.[0]?.completed, true, 'existing section completed state preserved');
 
+    // 3b. Publish large >300KB deck payload (regression test for real multi-file directories)
+    const bigSections = Array.from({ length: 12 }, (_, idx) => ({
+      id: `big-${idx + 1}`,
+      title: `大型章节 ${idx + 1}`,
+      summary: '长文学习测试',
+      bullets: ['验证 16MB Study Deck 上传上限'],
+      markdown: `# 大型章节 ${idx + 1}\n\n` + '这是一段用于验证 Study Deck 超过 256KB 限制的正文内容。'.repeat(700),
+    }));
+    const bigRes = await httpRequest(port, 'POST', '/api/study-decks', {
+      headers,
+      body: {
+        deck: {
+          id: 'deck-remote-test',
+          title: 'HTTP 与系统架构学习本 v2-big',
+          sections: bigSections,
+          cards: [
+            { id: 'c1-renamed', tag: 'KV', prompt: '为什么不能动态增删 tools 数组？', answer: '新版更详细解释。', sourceSectionId: 'big-1' },
+          ],
+        },
+      },
+    });
+    assert.equal(bigRes.status, 200);
+    assert.equal(bigRes.json?.ok, true);
+
     // 4. Export portable HTML via remote-allowed endpoint with sandbox CSP
     const htmlRes = await httpRequest(port, 'GET', '/api/study-decks/deck-remote-test/export-html', {
       headers: { ...headers, 'cf-ray': 'test-ray-28' },
     });
     assert.equal(htmlRes.status, 200);
     assert.equal(htmlRes.headers['content-security-policy'], 'sandbox allow-scripts allow-forms');
-    assert.ok(htmlRes.text.includes('HTTP 与系统架构学习本 v2'));
+    assert.ok(htmlRes.text.includes('HTTP 与系统架构学习本 v2-big'));
 
     // 5. Delete cleanup
     const delRes = await httpRequest(port, 'DELETE', '/api/study-decks/deck-remote-test', { headers });

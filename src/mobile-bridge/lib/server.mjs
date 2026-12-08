@@ -1000,7 +1000,7 @@ export function createDotMobileServer({
 
       if (req.method === 'POST' && pathname === '/api/study-decks') {
         try {
-          const body = await readJsonBody(req);
+          const body = await readJsonBody(req, 16 * 1024 * 1024);
           const out = body?.input || body?.inputPaths || body?.documents
             ? store.compileStudyDeck(body)
             : store.publishStudyDeck(body?.deck && typeof body.deck === 'object' ? body.deck : body);
@@ -1034,7 +1034,7 @@ export function createDotMobileServer({
         try {
           const deckId = decodeURIComponent(studyDeckActionMatch[1]);
           const act = studyDeckActionMatch[2];
-          const body = await readJsonBody(req);
+          const body = await readJsonBody(req, 1024 * 1024);
           const out = act === 'events'
             ? store.applyStudyDeckEvents(deckId, Array.isArray(body?.events) ? body.events : [])
             : store.setStudyDeckPinned(deckId, body?.pinned !== false);
