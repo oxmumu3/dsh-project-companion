@@ -462,9 +462,8 @@ export function buildMuseViewModel({
     if (!row.dispatch) continue;
     const key = `promise:${row.id}`;
     const serverDraft = promiseDrafts[row.id];
-    const draftSlip = clean(serverDraft?.text)
-      ? serverDraft.text
-      : `【拟办草稿】围绕「${row.what}」${row.whenText ? `（期限参考：${row.whenText}）` : ''}\n• 推进要点：先梳理相关背景与待确认事项，整理成可直接外发或执行的要点。\n• 表达口径：先给结论与时间节点，由你核对后再推进。`;
+    const draftSlip = clean(serverDraft?.text) || null;
+    const hasDraft = Boolean(draftSlip);
     candidates.push({
       key,
       kind: 'promise',
@@ -472,15 +471,22 @@ export function buildMuseViewModel({
       sourceLabel: `${row.from || '来源待办'} · 答应过的事`,
       timeText: row.whenText || '',
       title: row.what,
-      body: row.note || 'Dot 已顺手替你预拟好这版草稿，你可以直接按这版推进，或点开「改两句」微调。',
+      body: row.note || (hasDraft
+        ? '已备好这版草稿，你可以直接按这版推进，或点开「改两句」微调。'
+        : '点下方让 Dot 准备草稿，或带去对话细聊下一步。'),
       draftSlip,
-      draftKind: serverDraft?.kind || 'smart',
+      draftKind: serverDraft?.kind || null,
       promiseId: row.id,
-      editableDraft: true,
-      primaryLabel: '按这版草稿去办',
-      primaryAction: {type: 'dispatch_promise', promiseId: row.id, what: row.what, draftText: draftSlip},
+      editableDraft: hasDraft,
+      primaryLabel: hasDraft ? '按这版草稿去办' : '让 Dot 准备草稿',
+      primaryAction: {type: 'dispatch_promise', promiseId: row.id, what: row.what, ...(hasDraft ? {draftText: draftSlip} : {})},
       secondaryLabel: '带去对话细聊',
-      secondaryAction: {type: 'ask', prompt: `关于这件我答应过的事「${row.what}」，先参考这版草稿帮我润色或安排下一步：\n${draftSlip}`},
+      secondaryAction: {
+        type: 'ask',
+        prompt: hasDraft
+          ? `关于这件我答应过的事「${row.what}」，先参考这版草稿帮我润色或安排下一步：\n${draftSlip}`
+          : `关于这件我答应过的事「${row.what}」${row.whenText ? `（期限参考：${row.whenText}）` : ''}，帮我准备一份草稿或安排下一步。`,
+      },
       askPrompt: `帮我完善「${row.what}」的回复草稿或推进计划。`,
     });
   }
@@ -532,7 +538,7 @@ export function buildMuseViewModel({
       sourceLabel: '初次见面 · 私人幕僚',
       timeText: '',
       title: '把常用工作区或日历接进来，明天一早你只用看这里',
-      body: '没有装 SuperAgent 时，Dot 也能自己帮你盯着本地 DeepSeek 项目进度；如果接上了邮件、日历或滴答清单，今天答应过的事会自动收拢到右边栏。',
+      body: 'Dot 会帮你盯着本地项目进度；接上邮件、日历或滴答清单后，今天答应过的事会自动汇总到这里。',
       primaryLabel: '去选关注的工作区',
       primaryAction: {type: 'open_workspace_picker'},
       secondaryLabel: '预览一份早报长什么样',
@@ -550,7 +556,7 @@ export function buildMuseViewModel({
         : '暂时没有卡住或催着你拍板的事',
       body: digest.isQuietToday
         ? '你今天开启了「今早先别敲我」，Dot 保持安静；有需要随时在下方输入框说一句。'
-        : '你可以顺口记下一句行程或偏好，或者打开右侧的工作区继续昨天做到一半的代码。',
+        : '你可以顺口记下一句行程或偏好，或者打开下方的工作区继续之前做到一半的事项。',
       primaryLabel: '顺口记下一句话',
       primaryAction: {type: 'focus_capsule', prefill: '帮我记住：'},
       secondaryLabel: '预览今天的第一份早报',
@@ -803,8 +809,8 @@ export function buildMuseViewModel({
   const heroSubline = mode === 'synergy'
     ? `SuperAgent 协同中 · ${superagent.counts.inReview} 项待验收 / ${superagent.counts.inProgress} 项推进中${watchedCount ? ` · 关注 ${watchedCount} 个工作区` : ''}`
     : watchedCount
-      ? `独立模式 · 已关注 ${watchedCount} 个本地工作区，不依赖 SuperAgent 也能汇总项目进展`
-      : '独立模式 · 授权几个常用文件夹或连接日历后，Dot 会每天替你收拢要点';
+      ? `已关注 ${watchedCount} 个本地工作区，项目进展会汇总到这里`
+      : '授权几个常用文件夹或连接日历后，Dot 会每天替你收拢要点';
 
   return {
     today,

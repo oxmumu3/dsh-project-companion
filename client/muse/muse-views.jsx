@@ -311,7 +311,7 @@ export function createMuseViews(React) {
                   h('span', null, '我手机已装好 DSH Dot'))),
               h('section', {className: 'muse-pair-step-col', 'aria-label': '第二步：扫码或输码连上电脑'},
                 h('div', {className: 'muse-pair-step-head'},
-                  h('h3', {className: 'muse-pair-step-title'}, '② 打开手机 App，扫此码 10 秒连上')),
+                  h('h3', {className: 'muse-pair-step-title'}, '② 用手机扫码或输码连接')),
                 h('div', {className: 'muse-pair-layout'},
                   h('div', {className: 'muse-pair-qr-col'},
                     h('div', {className: 'muse-pair-qr-box', 'data-muse-mobile-qr': true},
@@ -323,7 +323,7 @@ export function createMuseViews(React) {
                       },
                         h('rect', {width: '100%', height: '100%', fill: 'white'}),
                         h('path', {d: pair.qrPathD || '', stroke: 'transparent', fill: '#111111'}))),
-                    h('p', {className: 'muse-pair-qr-caption'}, '在手机点「扫码」对准这里')),
+                    h('p', {className: 'muse-pair-qr-caption'}, '在手机点「扫码」对准二维码，或输入右侧 6 位数字')),
                   h('div', {className: 'muse-pair-code-col'},
                     h('div', {className: 'muse-pair-code-meta'},
                       h('span', {className: 'muse-pair-eyebrow'}, '6 位动态配对码'),
@@ -360,13 +360,10 @@ export function createMuseViews(React) {
                           ? '出门 5G 加密隧道已就绪'
                           : pair.tailscaleUrl
                             ? '已识别 Tailscale 跨网直连（公网隧道备援准备中）'
-                            : '出门 5G 加密隧道后台准备中（同 Wi-Fi 可先扫码）')),
-                    h('ol', {className: 'muse-pair-steps'},
-                      h('li', null, '在手机（iOS / Android）打开 DSH Dot，点「扫码」对准左侧二维码，或手动输入上方 6 位数字。'),
-                      h('li', null, '不用注册账号、不用打开终端；配对后同 Wi-Fi 与出门 5G 会自动无感重连。'))))))
+                            : '出门 5G 加密隧道后台准备中（同 Wi-Fi 可先扫码）'))))))
             : h('p', {className: 'muse-pair-loading'}, '暂时没能读取到配对码，请点右侧按钮重试。')),
       h('footer', {className: 'muse-dialog-foot'},
-        h('span', {className: 'muse-section-note'}, pair?.paired ? `已有 ${pair.pairedCount || 1} 台手机配对过` : '仅在主动确认时开放本机只读投影'),
+        h('span', {className: 'muse-section-note'}, pair?.paired ? `已有 ${pair.pairedCount || 1} 台手机配对过` : '仅在你确认配对后同步本机状态'),
         h('button', {
           type: 'button',
           className: 'muse-btn-primary',
@@ -409,7 +406,7 @@ export function createMuseViews(React) {
         ? h('div', {className: 'muse-draft-slip', ...(isFront ? {'data-muse-draft-slip': focus.kind} : {})},
           focus.editableDraft
             ? h('div', {className: 'muse-draft-slip-head'},
-              h('span', {className: 'muse-section-note'}, focus.draftKind === 'edited' ? '已按你的修改保存' : 'Dot 替你预拟好了草稿'),
+              h('span', {className: 'muse-section-note'}, focus.draftKind === 'edited' ? '已按你的修改保存' : '已由 Dot 准备草稿'),
               !editingDraft
                 ? h('div', {className: 'muse-hairline-actions'},
                   h('button', {
@@ -1248,7 +1245,7 @@ export function createMuseViews(React) {
     const totalFocusCount = Math.max(focusDeck.length, model.carouselCards.length);
     const timedAgenda = model.stage4Agenda ? model.stage4Agenda.timed : (model.stage4Timeline ?? []);
     const untimedAgenda = model.stage4Agenda ? model.stage4Agenda.untimed : [];
-    const headlineTitle = (model.proactiveSettings || model.prebakeCount || model.focus || focusDeck.length > 0)
+    const headlineTitle = (model.prebakeCount > 0 || model.today.urgent.length > 0)
       ? `${model.greetingPrefix}，先定这一件事。`
       : model.greeting;
 
@@ -1309,7 +1306,6 @@ export function createMuseViews(React) {
             ? h('section', {className: 'muse-mobile-hero', 'data-muse-mobile-hero': true, 'aria-label': '把 Dot 装进手机'},
               h('div', {className: 'muse-mobile-hero-copy'},
                 h('div', {className: 'muse-mobile-hero-kicker'},
-                  h('span', {className: 'muse-session-dot is-ai-inline', 'aria-hidden': true}),
                   h('span', null, showDay0 ? '步骤 2 / 2 · 随身端' : '把 Dot 装进手机')),
                 h('h2', {className: 'muse-mobile-hero-title'}, '出门在外，手机也能随时盯住桌面进度'),
                 h('p', {className: 'muse-mobile-hero-sub'}, '支持 iOS App Store 与 Android 直装 APK · 局域网与出门 5G 加密直连，无需注册账号。')),
@@ -1428,7 +1424,7 @@ export function createMuseViews(React) {
                   ? h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onOpenProject?.(row.projectId)}, '打开项目')
                   : null,
                 h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onAsk?.(row.askPrompt)}, '问 Dot'))))
-            : h('p', {className: 'muse-rail-empty'}, '还没有勾选要跟踪的工作区文件夹。点右上角「选关注文件夹」，即使不装 SuperAgent，Dot 也会把代码会话进度抽象到这里。'))));
+            : h('p', {className: 'muse-rail-empty'}, '还没有勾选要跟踪的工作区文件夹。点右上角「选关注文件夹」，Dot 会把项目会话进度汇总到这里。'))));
   }
 
   function SessionRow({session, busy, isExpanded, onToggle, onApproved, onOpenSession, onMuseAct}) {
@@ -1606,9 +1602,9 @@ export function createMuseViews(React) {
 
     return h('div', {className: 'muse-stage-narrow'},
       h('section', {className: 'muse-hero'},
-        h('p', {className: 'muse-kicker'}, 'Across Sources · 跨来源时间脉络'),
+        h('p', {className: 'muse-kicker'}, '跨来源时间脉络'),
         h('h1', {className: 'muse-greeting'}, '近期事情是怎么连起来的'),
-        h('p', {className: 'muse-subline'}, '把日历、答应过的事、工作区会话与你的随口便签按同一条时间线摊开，不靠堆弹窗。')),
+        h('p', {className: 'muse-subline'}, '把日历、答应过的事、工作区会话与你的随口便签按同一条时间线摊开。')),
       h('div', {className: 'muse-filter-bar', role: 'tablist', 'aria-label': '脉络筛选'},
         ...filters.map(item => h('button', {
           key: item.id,
@@ -1872,7 +1868,7 @@ export function createMuseViews(React) {
         ...model.traitGroups.map(group => h('section', {key: group.category, className: 'muse-trait-group'},
           h('div', {style: {display: 'flex', justifyContent: 'space-between', alignItems: 'baseline'}},
             h('h3', {className: 'muse-trait-group-title'}, `${group.label} · ${group.hint}`),
-            h('button', {type: 'button', className: 'muse-btn-link', onClick: () => startEdit(group.category)}, '点一下就能改')),
+            h('button', {type: 'button', className: 'muse-btn-link', onClick: () => startEdit(group.category)}, '新增')),
           group.items.length > 0
             ? group.items.map(item => h('div', {key: item.id, className: 'muse-trait-row'},
               h('div', null,
@@ -2020,7 +2016,7 @@ export function createMuseViews(React) {
           h('div', {className: 'muse-hairline-main'},
             h('div', {className: 'muse-hairline-title'}, 'Google Workspace'),
             h('p', {className: 'muse-hairline-sub'},
-              h('span', null, '基于 Google 官方 MCP · 多账号隔离 · 读取自动同步，写入需你确认 · '),
+              h('span', null, '连接 Gmail、日历与 Drive · 多账号隔离 · 读取自动同步，写入需你确认 · '),
               h('a', {href: 'https://dot.finvo.ai/mcp-privacy.html', target: '_blank', rel: 'noopener noreferrer'}, '隐私与数据隔离说明'))),
           h('button', {
             type: 'button',
@@ -2031,7 +2027,7 @@ export function createMuseViews(React) {
           }, ctaLabel)),
         mcpAccounts.length === 0 && legacyGoogleConfigured
           ? h('p', {className: 'muse-notice-line info muse-gws-legacy-note', 'data-muse-google-mcp-legacy-hint': true},
-            '检测到旧版只读连接，点右上角「连接 Google 账号」即可升级到官方 Google Workspace MCP。')
+            '检测到旧版只读连接，点右上角「连接 Google 账号」即可升级到新版多账号连接。')
           : null,
         googleMcpAuth?.phase === 'waiting' && googleMcpAuth.url
           ? h('p', {className: 'muse-notice-line info', role: 'status', 'data-muse-google-mcp-waiting': true},
@@ -2049,7 +2045,7 @@ export function createMuseViews(React) {
               h('div', {className: 'muse-gws-account-head'},
                 h('div', {className: 'muse-gws-identity'},
                   h('span', {className: 'muse-hairline-title'}, account.email),
-                  h('span', {className: 'muse-gws-badge'}, '已连接')),
+                  account.needsReauth ? h('span', {className: 'muse-gws-badge'}, '待重新授权') : null),
                 h('div', {className: 'muse-hairline-actions'},
                   h('button', {
                     type: 'button',
@@ -2356,10 +2352,10 @@ export function createMuseViews(React) {
       conversationOpen
         ? h('section', {className: 'muse-drawer-sheet', 'data-muse-conversation-sheet': true, 'aria-label': '与 Dot 对话'},
           h('header', {className: 'muse-drawer-head'},
-            h('span', null, '与 Dot 的原生会话 · 上下文保留在本机工作台'),
-            h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onToggleConversation?.(false)}, '收起抽屉')),
+            h('span', null, '与 Dot 对话 · 上下文保留在本机工作台'),
+            h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onToggleConversation?.(false)}, '收起')),
           h('div', {className: 'muse-drawer-body'},
-            renderConversation ? renderConversation() : h('p', {style: {padding: 16}}, '正在准备原生会话…')))
+            renderConversation ? renderConversation() : h('p', {style: {padding: 16}}, '正在准备对话…')))
         : null,
       liveInsight && !conversationOpen && !(draft || '').trim() ? h('section', {
         className: 'muse-whisper-tray', 'data-muse-live-insight': liveInsight.id, 'aria-label': '参谋轻提醒',
