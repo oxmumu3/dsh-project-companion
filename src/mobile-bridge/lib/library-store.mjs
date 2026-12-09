@@ -8,7 +8,7 @@ import { resolveAttachmentForStreaming } from './media-inbox.mjs';
 export const AUTO_OFFLINE_MAX_BYTES = 20 * 1024 * 1024;
 const MAX_EXTRACT_READ_BYTES = 256 * 1024;
 const MAX_VERSIONS_PER_ITEM = 10;
-const MAX_GALLERY_ATTACHMENTS = 12;
+const MAX_GALLERY_ATTACHMENTS = 20;
 const UNCLASSIFIED_PROJECT = '未归类';
 
 const TEXT_EXTENSIONS = new Set([

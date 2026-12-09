@@ -2,6 +2,65 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { MAX_INBOX_ATTACHMENTS } from '../lib/media-inbox.mjs';
+
+const SUPPORTED_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'heic']);
+const naturalCompare = new Intl.Collator('zh-Hans-u-kn-true', { numeric: true, sensitivity: 'base' }).compare;
+
+function isSupportedImageName(fileName) {
+  const ext = path.extname(String(fileName || '')).slice(1).toLowerCase();
+  return SUPPORTED_IMAGE_EXTS.has(ext);
+}
+
+function collectImagePaths(rawArgs, { forceNaturalSort = false } = {}) {
+  const seen = new Set();
+  const resolved = [];
+  let singleDirName = '';
+
+  for (const raw of rawArgs) {
+    const abs = path.resolve(raw);
+    if (!fs.existsSync(abs)) {
+      throw new Error(`图片路径不存在: ${raw}`);
+    }
+    const stat = fs.statSync(abs);
+    if (stat.isDirectory()) {
+      if (rawArgs.length === 1) singleDirName = path.basename(abs);
+      const entries = fs.readdirSync(abs, { withFileTypes: true })
+        .filter((entry) => !entry.name.startsWith('.') && isSupportedImageName(entry.name))
+        .map((entry) => entry.name)
+        .sort(naturalCompare);
+      for (const name of entries) {
+        const full = path.join(abs, name);
+        const fstat = fs.statSync(full);
+        if (fstat.isFile() && !seen.has(full)) {
+          seen.add(full);
+          resolved.push(full);
+        }
+      }
+    } else if (stat.isFile()) {
+      if (!isSupportedImageName(abs)) {
+        throw new Error(`不支持的图片格式: ${path.basename(abs)}（支持 png/jpg/jpeg/webp/gif/heic）`);
+      }
+      if (!seen.has(abs)) {
+        seen.add(abs);
+        resolved.push(abs);
+      }
+    } else {
+      throw new Error(`仅支持图片文件或目录: ${raw}`);
+    }
+  }
+
+  if (forceNaturalSort) {
+    resolved.sort((a, b) => naturalCompare(path.basename(a), path.basename(b)));
+  }
+  if (resolved.length === 0) {
+    throw new Error('未找到可发送的图片文件');
+  }
+  if (resolved.length > MAX_INBOX_ATTACHMENTS) {
+    throw new Error(`单组最多支持 ${MAX_INBOX_ATTACHMENTS} 张图片（当前 ${resolved.length} 张），请分批发送或筛选后再推`);
+  }
+  return { paths: resolved, singleDirName };
+}
 
 function getStateDir() {
   return process.env.DOT_BRIDGE_STATE_DIR
@@ -49,7 +108,8 @@ function usage(code = 0) {
 
 用法:
   dot-send send [标题] <正文>            推送文字通知（默认不走微信兜底）
-  dot-send image <图片路径> [说明]       推送图片（支持原图查看、缩放、存相册）
+  dot-send image <图片路径> [说明]       推送单张图片（支持原图查看、缩放、存相册）
+  dot-send images <路径/目录...>         整组推送多张图片（最多 20 张，1 条聚合卡片，手机端可按原序全存相册）
   dot-send video <视频路径> [说明]       推送视频（支持 Range 流式播放、存相册/文件）
   dot-send audio <音频路径> [说明]       推送音频（支持端内播放、存文件/分享）
   dot-send file  <文件路径> [说明]       推送 PDF / Office / ZIP 等任意文件
@@ -60,6 +120,7 @@ function usage(code = 0) {
 选项:
   --title <标题>           指定通知/新报标题
   --text <正文>            指定正文内容
+  --sort                   整组图片按文件名自然顺序重排（目录扫描默认已开启）
   --urgent                 高优即时推送（跳过 30s 合并窗口）
   --whisper                轻提醒样式（仅在无未读重卡时亮底栏流光）
   --wechat-fallback        手机长期断联时允许回落微信兜底（默认关闭）
@@ -72,7 +133,7 @@ function usage(code = 0) {
   process.exit(code);
 }
 
-const BOOLEAN_FLAGS = new Set(['urgent', 'whisper', 'wechat-fallback', 'dry-run', 'json', 'help']);
+const BOOLEAN_FLAGS = new Set(['urgent', 'whisper', 'wechat-fallback', 'dry-run', 'json', 'sort', 'help']);
 
 function parseArgs(argv) {
   const positionals = [];
@@ -170,6 +231,59 @@ async function main() {
     }
     if (!title) title = 'Mac 来信';
     if (!text) throw new Error('dot-send send 需要提供正文内容');
+  } else if (['images', 'gallery', 'photos'].includes(cmd)) {
+    if (rest.length === 0) throw new Error(`dot-send ${cmd} 需要至少指定 1 个图片路径或目录`);
+    const { paths, singleDirName } = collectImagePaths(rest, { forceNaturalSort: Boolean(flags.sort) });
+    for (const absFile of paths) {
+      files.push({
+        filePath: absFile,
+        displayName: path.basename(absFile),
+        kind: 'image',
+        sourceTag,
+      });
+    }
+    if (files.length >= 2) {
+      if (!title) title = (singleDirName || `一组 ${files.length} 张图片`).slice(0, 32);
+      if (!text) text = `已发送一组 ${files.length} 张图片（01→${String(files.length).padStart(2, '0')}），可在手机端按原序一键存相册。`;
+    } else {
+      const onlyFile = path.basename(files[0].filePath);
+      if (!title) title = onlyFile.slice(0, 32);
+      if (!text) text = `已发送图片：${onlyFile}`;
+    }
+  } else if (cmd === 'image' && rest.length >= 2 && fs.existsSync(path.resolve(rest[1]))) {
+    const pathArgs = [];
+    const noteArgs = [];
+    let collectingPaths = true;
+    for (const arg of rest) {
+      const abs = path.resolve(arg);
+      if (collectingPaths && fs.existsSync(abs)) {
+        const st = fs.statSync(abs);
+        if (st.isDirectory() || (st.isFile() && isSupportedImageName(abs))) {
+          pathArgs.push(arg);
+          continue;
+        }
+      }
+      collectingPaths = false;
+      noteArgs.push(arg);
+    }
+    const { paths, singleDirName } = collectImagePaths(pathArgs, { forceNaturalSort: Boolean(flags.sort) });
+    for (const absFile of paths) {
+      files.push({
+        filePath: absFile,
+        displayName: path.basename(absFile),
+        kind: 'image',
+        sourceTag,
+      });
+    }
+    const note = noteArgs.join(' ').trim();
+    if (files.length >= 2) {
+      if (!title) title = (singleDirName || `一组 ${files.length} 张图片`).slice(0, 32);
+      if (!text) text = note || `已发送一组 ${files.length} 张图片（01→${String(files.length).padStart(2, '0')}），可在手机端按原序一键存相册。`;
+    } else {
+      const onlyFile = path.basename(files[0].filePath);
+      if (!title) title = onlyFile.slice(0, 32);
+      if (!text) text = note || `已发送附件：${onlyFile}`;
+    }
   } else if (['image', 'video', 'audio', 'file', 'html'].includes(cmd)) {
     const fileArg = rest[0];
     if (!fileArg) throw new Error(`dot-send ${cmd} 需要指定文件路径`);
@@ -203,7 +317,7 @@ async function main() {
       sourceTag,
     });
   } else {
-    throw new Error(`未知子命令: ${cmd}（支持 send / image / video / audio / file / html / article / status）`);
+    throw new Error(`未知子命令: ${cmd}（支持 send / image / images / video / audio / file / html / article / status）`);
   }
 
   const out = await callBridge(cfg, '/api/inbox/push', 'POST', {

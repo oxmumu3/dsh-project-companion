@@ -6,6 +6,7 @@ import { publishPrivateFile, readOptional, within } from './dsh-storage.mjs';
 
 export const MAX_INBOX_ATTACHMENT_BYTES = 200 * 1024 * 1024;
 export const MAX_UPLOAD_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+export const MAX_INBOX_ATTACHMENTS = 20;
 export const ATTACHMENT_FILE_RE = /^att-[A-Za-z0-9_-]+\.([a-z0-9]{1,12})$/i;
 
 const EXT_MEDIA_MAP = new Map([

@@ -71,6 +71,7 @@ import {
   ingestLocalAttachment,
   ingestUploadedAttachmentBuffer,
   ingestUploadedAttachmentStream,
+  MAX_INBOX_ATTACHMENTS,
   MAX_UPLOAD_ATTACHMENT_BYTES,
   removeAttachmentFiles,
   resolveAttachmentForStreaming,
@@ -2125,15 +2126,17 @@ export class DotBridgeStore extends EventEmitter {
     const cleanAttachments = Array.isArray(attachments)
       ? attachments
           .filter((att) => att && typeof att === 'object' && typeof att.previewUrl === 'string' && att.previewUrl.startsWith('/api/attachments/'))
-          .slice(0, 6)
+          .slice(0, MAX_INBOX_ATTACHMENTS)
           .map((att) => {
             const { absPath: _absPath, ...pub } = att;
             return cleanPublicValue(pub);
           })
       : [];
-    const fallbackAttachmentText = cleanAttachments.length
-      ? `已送达 ${cleanAttachments.length} 个附件：${cleanAttachments.map((a) => a.displayName || a.fileName || a.id).join('、')}`
-      : '';
+    const fallbackAttachmentText = cleanAttachments.length > 1 && cleanAttachments.every((a) => a.kind === 'image')
+      ? `已送达一组 ${cleanAttachments.length} 张图片`
+      : (cleanAttachments.length
+        ? `已送达 ${cleanAttachments.length} 个附件：${cleanAttachments.map((a) => a.displayName || a.fileName || a.id).join('、')}`
+        : '');
     const cleanText = sanitizeForMobileMarkdown(text || fallbackAttachmentText) || fallbackAttachmentText;
     if (!cleanText) return { ok: false, skipped: 'empty' };
     const cleanTitle = sanitizeForMobileText(title, '参谋新报').slice(0, 32);
@@ -2292,7 +2295,7 @@ export class DotBridgeStore extends EventEmitter {
     source = 'dot-send',
     dryRun = false,
   } = {}) {
-    const rawFiles = Array.isArray(files) ? files.slice(0, 6) : [];
+    const rawFiles = Array.isArray(files) ? files.slice(0, MAX_INBOX_ATTACHMENTS) : [];
     const ingested = [];
     try {
       for (const item of rawFiles) {
