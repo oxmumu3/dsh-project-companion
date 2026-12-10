@@ -480,33 +480,6 @@ function buildPayload(positionals, flags) {
     };
   }
 
-  if (domain === 'deck' || domain === 'study-deck' || domain === 'study_deck') {
-    const action = sub || flags.action || 'list';
-    if (action === 'publish') {
-      const rawJson = flags['json-stdin'] ? readStdin() : String(flags.json || '');
-      let payload = {};
-      try {
-        payload = rawJson.trim() ? JSON.parse(rawJson) : {};
-      } catch {
-        throw new Error('deck publish requires valid JSON via --json or --json-stdin');
-      }
-      return { tool: 'study_deck', args: { action: 'publish', payload } };
-    }
-    return {
-      tool: 'study_deck',
-      args: {
-        action,
-        ...(flags.id ? { id: String(flags.id) } : {}),
-        ...(flags.input ? { input: String(flags.input) } : {}),
-        ...(flags.title ? { title: String(flags.title) } : {}),
-        ...(flags.subtitle ? { subtitle: String(flags.subtitle) } : {}),
-        ...(flags.workspace ? { workspace: String(flags.workspace) } : {}),
-        ...(flags.preset ? { preset: String(flags.preset) } : {}),
-        ...(flags.pinned !== undefined ? { pinned: toBool(flags.pinned, true) } : {}),
-      },
-    };
-  }
-
   if (domain === 'sp' || domain === 'super-productivity') {
     const action = sub || flags.action || 'today';
     return {

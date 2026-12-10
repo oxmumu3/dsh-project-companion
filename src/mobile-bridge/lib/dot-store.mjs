@@ -77,13 +77,6 @@ import {
   resolveAttachmentForStreaming,
 } from './media-inbox.mjs';
 import { DotLibraryStore } from './library-store.mjs';
-import {
-  compileMarkdownToStudyDeck,
-  createStudyDecksStore,
-  renderStudyDeckPortableHtml,
-  STUDY_DECK_PRESETS,
-  summarizeStudyDeck,
-} from './study-decks.mjs';
 
 const UNDO_MS = 12_000;
 const MEMORY_UNDO_MS = 120_000;
@@ -740,51 +733,6 @@ export class DotBridgeStore extends EventEmitter {
       getAuthorizedWorkspaces: () => this.connectorLedger.authorizedWorkspaces(),
       execFileImpl: execOverrides?.execFileImpl,
       fetchImpl,
-    });
-    this.studyDecks = createStudyDecksStore({
-      stateDir,
-      getPinnedMicroCardCount: () => this.microCards.listPublicCards()
-        .filter((c) => c.status === 'active' && c.pinnedToToday)
-        .length,
-      maxPinnedToToday: MAX_PINNED_TO_TODAY,
-      onBlindSpot: ({ deck, card, note, reason }) => {
-        const promptQuote = sanitizeForMobileText(card?.prompt, '').slice(0, 200);
-        if (!promptQuote) return;
-        const summary = sanitizeForMobileText(
-          `学习盲区（${deck?.title || '学习本'}）：${promptQuote}${note ? `（${note}）` : ''}`,
-          '',
-          220,
-        );
-        this.#recordMemoryObservation({
-          kind: 'study_blind_spot',
-          patternKey: `study:${card.contentHash}`,
-          summary,
-          quote: promptQuote,
-          quoteSource: card.id,
-          sourceText: promptQuote,
-          reason: reason || 'blind_spot',
-        });
-        try {
-          const profile = this.sessionAdapter.readStage4Profile();
-          if (profile) {
-            const corpus = new Map([[card.id, promptQuote]]);
-            const res = this.upsertMemoryItem({
-              id: `mem-study-${card.contentHash}`,
-              bucket: 'active_focus',
-              text: summary,
-              quote: promptQuote,
-              quoteSource: card.id,
-              provenance: `来自随身学习本「${sanitizeForMobileText(deck?.title, '学习本', 40)}」`,
-              effect: '复习抽考盲区：对话与下次抽考优先强化',
-            }, { sourceCorpus: corpus, fromDialogue: true });
-            if (res?.ok) {
-              this.#mirrorToDotMemory(this.#stage4Memory());
-            }
-          }
-        } catch {
-          // Observation fallback above remains recorded even if 4KB budget is full.
-        }
-      },
     });
     this.libraryStore = new DotLibraryStore({ stateDir: this.stateDir });
     this.sessionAdapter = createDshSessionAdapter({
@@ -2814,7 +2762,6 @@ export class DotBridgeStore extends EventEmitter {
       savedLibraryPreviewUrls: this.libraryStore.savedPreviewUrls(),
       recentLibraryItems: this.libraryStore.listPublic({ limit: 12, context: libraryContext }).items,
       microCards: this.microCards.listPublicCards(),
-      studyDecks: this.studyDecks.listSummaries(),
       authorizedWorkspaces: authorizedWorkspaces
         .map((ws) => ({ id: ws.id, label: sanitizeForMobileText(ws.label || path.basename(ws.root), '工作区') })),
     });
@@ -3158,84 +3105,6 @@ export class DotBridgeStore extends EventEmitter {
     const snapshot = this.getSnapshot();
     this.#emitChange(snapshot);
     return { ok: true, widget, snapshot };
-  }
-
-  listStudyDecks() {
-    return cleanPublicValue(this.studyDecks.listSummaries());
-  }
-
-  getStudyDeck(id) {
-    const deck = this.studyDecks.getDeck(id);
-    return deck ? cleanPublicValue(deck) : null;
-  }
-
-  publishStudyDeck(rawDeck) {
-    const deck = this.studyDecks.upsertDeck(rawDeck);
-    const snapshot = this.getSnapshot();
-    this.#emitChange(snapshot);
-    return {
-      ok: true,
-      deck: cleanPublicValue(deck),
-      summary: cleanPublicValue(summarizeStudyDeck(deck)),
-      studyDecks: this.listStudyDecks(),
-      snapshot,
-    };
-  }
-
-  compileStudyDeck(args = {}) {
-    const compiled = compileMarkdownToStudyDeck({
-      inputPaths: args.inputPaths ?? (args.input ? [args.input] : []),
-      documents: args.documents,
-      title: args.title,
-      subtitle: args.subtitle,
-      workspaceTitle: args.workspaceTitle || args.workspace || '知识学习',
-      preset: args.preset || 'general',
-      deckId: args.id || args.deckId || null,
-      pinnedToToday: args.pinned === true || args.pinnedToToday === true,
-    });
-    return this.publishStudyDeck(compiled);
-  }
-
-  applyStudyDeckEvents(id, events = []) {
-    const res = this.studyDecks.applyEvents(id, events);
-    const snapshot = this.getSnapshot();
-    this.#emitChange(snapshot);
-    return {
-      ...res,
-      deck: cleanPublicValue(res.deck),
-      summary: cleanPublicValue(res.summary),
-      studyDecks: this.listStudyDecks(),
-      snapshot,
-    };
-  }
-
-  setStudyDeckPinned(id, pinned) {
-    const deck = this.studyDecks.setPinned(id, pinned);
-    const snapshot = this.getSnapshot();
-    this.#emitChange(snapshot);
-    return {
-      ok: true,
-      deck: cleanPublicValue(deck),
-      summary: cleanPublicValue(summarizeStudyDeck(deck)),
-      studyDecks: this.listStudyDecks(),
-      snapshot,
-    };
-  }
-
-  removeStudyDeck(id) {
-    const res = this.studyDecks.removeDeck(id);
-    const snapshot = this.getSnapshot();
-    this.#emitChange(snapshot);
-    return { ...res, studyDecks: this.listStudyDecks(), snapshot };
-  }
-
-  exportStudyDeckHtml(id) {
-    const deck = this.studyDecks.getDeck(id);
-    if (!deck) return null;
-    return {
-      deck: cleanPublicValue(deck),
-      html: renderStudyDeckPortableHtml(deck),
-    };
   }
 
   #undo(entry, duration = UNDO_MS) {
@@ -4896,41 +4765,6 @@ export class DotBridgeStore extends EventEmitter {
           return this.removeMicroCard(id);
         }
         return { ok: false, status: 400, error: `未知微卡片操作：${action}` };
-      }
-
-      if (tool === 'study_deck') {
-        const action = String(args.action || 'list').trim();
-        if (action === 'list') {
-          return {
-            ok: true,
-            maxPinnedToToday: MAX_PINNED_TO_TODAY,
-            presets: Object.values(STUDY_DECK_PRESETS),
-            decks: this.listStudyDecks(),
-          };
-        }
-        if (action === 'get') {
-          const id = String(args.id || '').trim();
-          if (!id) return { ok: false, status: 400, error: '请提供 --id' };
-          const deck = this.getStudyDeck(id);
-          return deck ? { ok: true, deck } : { ok: false, status: 404, error: '未找到该学习本' };
-        }
-        if (action === 'publish') {
-          return this.publishStudyDeck(args.payload && typeof args.payload === 'object' ? args.payload : args);
-        }
-        if (action === 'compile') {
-          return this.compileStudyDeck(args);
-        }
-        if (action === 'pin') {
-          const id = String(args.id || '').trim();
-          if (!id) return { ok: false, status: 400, error: '请提供 --id' };
-          return this.setStudyDeckPinned(id, args.pinned !== false);
-        }
-        if (action === 'remove') {
-          const id = String(args.id || '').trim();
-          if (!id) return { ok: false, status: 400, error: '请提供 --id' };
-          return this.removeStudyDeck(id);
-        }
-        return { ok: false, status: 400, error: `未知学习本操作：${action}` };
       }
 
       if (tool === 'super_productivity') {

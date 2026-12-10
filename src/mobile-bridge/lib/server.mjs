@@ -112,7 +112,6 @@ const REMOTE_MOBILE_EXACT_ROUTES = Object.freeze({
     '/api/outputs/archive',
     '/api/library',
     '/api/micro-cards',
-    '/api/study-decks',
     '/api/diagnostics/delegation-ledger',
     '/api/connectors',
     '/api/connectors/super-productivity',
@@ -128,7 +127,6 @@ const REMOTE_MOBILE_EXACT_ROUTES = Object.freeze({
     '/api/library/save',
     '/api/library/organize',
     '/api/micro-cards/propose',
-    '/api/study-decks',
     '/api/sessions',
     '/api/schedule/create',
     '/api/connectors/toggle',
@@ -170,9 +168,6 @@ const REMOTE_MOBILE_PATTERN_ROUTES = Object.freeze([
   { methods: new Set(['POST']), pattern: /^\/api\/cross-agent\/sessions\/[^/]+\/(dismiss|handoff)$/ },
   { methods: new Set(['POST']), pattern: /^\/api\/micro-cards\/[^/]+\/(refresh|pin|approve|status|share-wechat)$/ },
   { methods: new Set(['DELETE']), pattern: /^\/api\/micro-cards\/[^/]+$/ },
-  { methods: new Set(['GET', 'DELETE']), pattern: /^\/api\/study-decks\/[^/]+$/ },
-  { methods: new Set(['POST']), pattern: /^\/api\/study-decks\/[^/]+\/(events|pin)$/ },
-  { methods: new Set(['GET']), pattern: /^\/api\/study-decks\/[^/]+\/export-html$/ },
   { methods: new Set(['POST']), pattern: /^\/api\/sessions\/[^/]+\/(control|questions\/answer)$/ },
   { methods: new Set(['POST']), pattern: /^\/api\/dossiers\/[^/]+\/(steer|act)$/ },
   { methods: new Set(['POST']), pattern: /^\/api\/actions\/[^/]+\/confirm$/ },
@@ -989,77 +984,6 @@ export function createDotMobileServer({
       if (req.method === 'DELETE' && microCardDeleteMatch) {
         const cardId = decodeURIComponent(microCardDeleteMatch[1]);
         const out = store.removeMicroCard(cardId);
-        sendJson(res, out.ok ? 200 : 404, out);
-        return;
-      }
-
-      if (req.method === 'GET' && pathname === '/api/study-decks') {
-        sendJson(res, 200, { ok: true, maxPinnedToToday: 2, decks: store.listStudyDecks() });
-        return;
-      }
-
-      if (req.method === 'POST' && pathname === '/api/study-decks') {
-        try {
-          const body = await readJsonBody(req, 16 * 1024 * 1024);
-          const out = body?.input || body?.inputPaths || body?.documents
-            ? store.compileStudyDeck(body)
-            : store.publishStudyDeck(body?.deck && typeof body.deck === 'object' ? body.deck : body);
-          sendJson(res, 200, out);
-        } catch (err) {
-          sendJson(res, 400, { ok: false, error: sanitizeForMobileText(err?.message, '学习本参数无效') });
-        }
-        return;
-      }
-
-      const studyDeckExportMatch = pathname.match(/^\/api\/study-decks\/([^/]+)\/export-html$/);
-      if (req.method === 'GET' && studyDeckExportMatch) {
-        const deckId = decodeURIComponent(studyDeckExportMatch[1]);
-        const exported = store.exportStudyDeckHtml(deckId);
-        if (!exported) {
-          sendJson(res, 404, { ok: false, error: '未找到该学习本' });
-          return;
-        }
-        res.writeHead(200, {
-          'Content-Type': 'text/html; charset=utf-8',
-          'X-Content-Type-Options': 'nosniff',
-          'Content-Security-Policy': 'sandbox allow-scripts allow-forms',
-          'Cache-Control': 'private, no-store',
-        });
-        res.end(exported.html);
-        return;
-      }
-
-      const studyDeckActionMatch = pathname.match(/^\/api\/study-decks\/([^/]+)\/(events|pin)$/);
-      if (req.method === 'POST' && studyDeckActionMatch) {
-        try {
-          const deckId = decodeURIComponent(studyDeckActionMatch[1]);
-          const act = studyDeckActionMatch[2];
-          const body = await readJsonBody(req, 1024 * 1024);
-          const out = act === 'events'
-            ? store.applyStudyDeckEvents(deckId, Array.isArray(body?.events) ? body.events : [])
-            : store.setStudyDeckPinned(deckId, body?.pinned !== false);
-          sendJson(res, 200, out);
-        } catch (err) {
-          const msg = sanitizeForMobileText(err?.message, '学习本操作失败');
-          sendJson(res, msg.includes('未找到') ? 404 : 400, { ok: false, error: msg });
-        }
-        return;
-      }
-
-      const studyDeckItemMatch = pathname.match(/^\/api\/study-decks\/([^/]+)$/);
-      if (req.method === 'GET' && studyDeckItemMatch) {
-        const deckId = decodeURIComponent(studyDeckItemMatch[1]);
-        const deck = store.getStudyDeck(deckId);
-        if (!deck) {
-          sendJson(res, 404, { ok: false, error: '未找到该学习本' });
-          return;
-        }
-        sendJson(res, 200, { ok: true, deck });
-        return;
-      }
-      if (req.method === 'DELETE' && studyDeckItemMatch) {
-        const deckId = decodeURIComponent(studyDeckItemMatch[1]);
-        const out = store.removeStudyDeck(deckId);
         sendJson(res, out.ok ? 200 : 404, out);
         return;
       }
