@@ -7,7 +7,7 @@
 - **Color Budget**: `< 3%` chromatic ink; wisteria conic shimmer (`--dot-flow`) reserved **only** for active AI thinking/proactive items.
 
 ## 2. Locked Tokens (`No Raw Hex Outside Token Files`)
-- **Token Sources**: `client/app.jsx` (root `--dot-*` -> `--dsw-alias-*` mapping), `client/muse/muse.css` (`--dot-flow-*` stops & component variables).
+- **Token Sources**: `client/dsh-ui/tokens.css` (bridged `--dui-*` + `--dot-qr-surface` / `--dot-qr-ink`), `client/app.jsx` (root `--dot-*` -> `--dsw-alias-*` mapping), `client/muse/muse.css` (`--dot-flow-*` stops & component variables).
 - **Core Variables**: `--dot-paper`, `--dot-card`, `--dot-surface-soft`, `--dot-ink`, `--dot-ink-2`, `--dot-muted`, `--dot-line`, `--dot-line-strong`, `--dot-hover`, `--dot-tint`, `--dot-blue`, `--dot-success`, `--dot-warn`, `--dot-error`, `--dot-proactive`, `--dot-proactive-ring`, `--dot-session-{wait,run,done,quiet}`.
 - **Contrast Rule**: Light/Dark parity handled exclusively via `--dsw-alias-*` CSS tokens; do not hardcode raw hex in JSX/CSS outside `tokenFiles`.
 
@@ -18,6 +18,7 @@
 ## 4. Existing Component Inventory (`Reuse First — Do Not Reinvent`)
 | Surface / Role | Existing Component (`Symbol`) | Source File | Allowed Extension |
 | :--- | :--- | :--- | :--- |
+| **Host Token Bridge & Dialog** | `--dui-*` tokens, `DshDialog` (`createDshDialog`) | `client/dsh-ui/tokens.css`, `client/dsh-ui/Dialog.jsx` | Adopted from `oxmumu3/dsh-ui` (replaces private host `Modal`) |
 | **Topbar & Nav Tabs** | `MuseTopbar` (`.muse-topbar`) | `client/muse/muse-views.jsx` | Existing nav slots only |
 | **Today 3D Carousel** | `MuseFocusCarousel` (`.muse-carousel*`) | `client/muse/muse-views.jsx` | Card data binding only |
 | **Micro Cards & Modal** | `MuseMicroCardFace`, `MuseMicroCardDialog` | `client/muse/muse-views.jsx` | Declarative 4-primitive blocks |
@@ -33,7 +34,7 @@
 {
   "version": 1,
   "project": "dsh-dot-desktop",
-  "tokenFiles": ["client/app.jsx", "client/muse/muse.css"],
+  "tokenFiles": ["client/dsh-ui/tokens.css", "client/app.jsx", "client/muse/muse.css"],
   "forbidRawHex": {
     "enabled": true,
     "severity": "Medium",

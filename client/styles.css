@@ -21,7 +21,7 @@
   --sans:var(--dsw-font-family,-apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif);
   --r-sm:var(--dsw-radius-sm);--r-md:var(--dsw-radius-md);--r-xl:var(--dsw-radius-xl);
   --ease:cubic-bezier(.2,.8,.2,1);--dock:400px;
-  position:relative;min-height:100%;background:var(--bg);color:var(--ink);font:14px/22px var(--sans);
+  position:relative;width:100%;container-type:inline-size;min-height:100%;background:var(--bg);color:var(--ink);font:14px/22px var(--sans);
   -webkit-font-smoothing:antialiased;
 }
 .dotv2 *,.dotv2 *::before,.dotv2 *::after{box-sizing:border-box}
@@ -30,9 +30,9 @@
 .dotv2 button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;text-align:inherit}
 .dotv2 :focus-visible{outline:2px solid var(--run);outline-offset:2px;border-radius:4px}
 
-.d{display:inline-block;flex:none;width:12px;height:12px;border-radius:50%;background:var(--ink);position:relative}
+.d{display:inline-block;flex:none;width:12px;height:12px;border-radius:50%;corner-shape:round;background:var(--ink);position:relative}
 .d.run{background:var(--run)}
-.d.run::after{content:"";position:absolute;inset:0;border-radius:50%;border:1.5px solid var(--run);animation:dv2-breathe 2.2s var(--ease) infinite}
+.d.run::after{content:"";position:absolute;inset:0;border-radius:50%;corner-shape:round;border:1.5px solid var(--run);animation:dv2-breathe 2.2s var(--ease) infinite}
 .d.wait{background:var(--wait);box-shadow:0 0 0 4px color-mix(in srgb,var(--wait) 24%,transparent)}
 .d.stuck{background:transparent;border:2px solid var(--stuck)}
 .d.quiet{background:transparent;border:1.5px solid var(--ink4)}
@@ -60,7 +60,7 @@
 .dotv2 .ask:focus-within{border-color:var(--ink);box-shadow:0 0 0 4px var(--hover)}
 .dotv2 .ask input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:var(--ink);font:16px/24px var(--sans)}
 .dotv2 .ask input::placeholder{color:var(--ink3)}
-.dotv2 .send{display:flex;align-items:center;justify-content:center;flex:none;width:40px;height:40px;border-radius:50%;background:var(--primary);color:var(--on-primary);font-size:18px;transition:transform .2s var(--ease)}
+.dotv2 .send{display:flex;align-items:center;justify-content:center;flex:none;width:40px;height:40px;border-radius:50%;corner-shape:round;background:var(--primary);color:var(--on-primary);font-size:18px;transition:transform .2s var(--ease)}
 .dotv2 .send:hover{transform:scale(1.06)}
 .dotv2 .starters{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
 .dotv2 .starters button{height:34px;padding:0 14px;border:1px solid var(--line);border-radius:17px;color:var(--ink2);font-size:13px}
@@ -126,7 +126,7 @@
 .dotv2 :is(.cell b,.row b,.focus h3,.focus .meta span,.promise b,.promise .link span){overflow-wrap:anywhere;word-break:break-word}
 .dotv2 .promise .link{flex-wrap:wrap}
 
-@media(max-width:900px){
+@container(max-width:900px){
   .dotv2 .stage{padding:28px 20px 72px}
   .dotv2 .hero{grid-template-columns:1fr;gap:26px}
   .dotv2 .line{font-size:29px}
@@ -140,7 +140,7 @@
    child on a zero-min-width track, wrap the sentence clauses, and fit the dot
    matrix and the composer without horizontal clipping. Desktop above 600 px is
    intentionally untouched. */
-@media(max-width:600px){
+@container(max-width:600px){
   .dotv2 .stage{padding:24px 20px 64px}
   .dotv2 .hero{grid-template-columns:minmax(0,1fr);gap:22px;min-width:0}
   .dotv2 .hero>*{min-width:0}
@@ -179,7 +179,7 @@
 .dotv2-dock{position:fixed;top:0;right:0;bottom:0;z-index:30;display:flex;flex-direction:column;width:min(400px,100vw);background:var(--dsw-alias-bg-layer-2);border-left:1px solid var(--dsw-alias-border-l2);box-shadow:-24px 0 60px -34px color-mix(in srgb,var(--dsw-alias-label-primary) 38%,transparent)}
 .dotv2-dock__head{display:flex;align-items:center;gap:10px;padding:16px 18px 12px;border-bottom:1px solid var(--dsw-alias-border-l4);font-weight:600}
 .dotv2-dock__head>span{flex:1;min-width:0}
-.dotv2-dock__close,.dotv2-dock__link{display:inline-flex;align-items:center;justify-content:center;min-width:32px;min-height:32px;border-radius:50%;color:var(--dsw-alias-label-tertiary);font-size:15px;text-decoration:none}
+.dotv2-dock__close,.dotv2-dock__link{display:inline-flex;align-items:center;justify-content:center;min-width:32px;min-height:32px;border-radius:50%;corner-shape:round;color:var(--dsw-alias-label-tertiary);font-size:15px;text-decoration:none}
 .dotv2-dock__link{text-decoration:underline;text-underline-offset:3px;border-radius:6px;min-width:0;padding:0 4px;font-size:12.5px}
 .dotv2-dock__close:hover,.dotv2-dock__link:hover{background:var(--dsw-alias-interactive-bg-hover)}
 .dotv2-dock__body{display:flex;flex:1;min-height:0;flex-direction:column;overflow:hidden}
@@ -211,11 +211,11 @@
 .dotv2-overlay__error{margin:10px 0 0;color:var(--dsw-alias-state-error-primary);font-size:12px;line-height:1.55}
 .dotv2-overlay .ask{display:flex;gap:8px;margin-top:12px}
 .dotv2-overlay .ask input{flex:1;min-width:0;height:36px;padding:0 12px;border:1px solid var(--dsw-alias-border-l2);border-radius:18px;background:transparent;color:inherit;font:inherit}
-.dotv2-overlay .ask .send{width:36px;height:36px;border-radius:50%;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-primary-inverted);font-size:16px;cursor:pointer}
+.dotv2-overlay .ask .send{width:36px;height:36px;border-radius:50%;corner-shape:round;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-primary-inverted);font-size:16px;cursor:pointer}
 .dotv2-overlay__acts{display:flex;gap:14px;margin-top:12px;font-size:12.5px}
 .dotv2-overlay__acts button{color:var(--dsw-alias-label-secondary);text-decoration:underline;text-underline-offset:3px;background:none;border:0;padding:0;cursor:pointer;font:inherit}
-@media(max-width:900px){.pc_dot.pc_dot_has_dock .pc_dot_inner{padding-right:32px}.dotv2-dock{width:min(400px,100vw)}}
-@media(max-width:700px){.pc_dot.pc_dot_has_dock .pc_dot_inner{padding-right:16px}.dotv2-overlay{right:12px;bottom:16px}.dotv2-overlay__panel{width:calc(100vw - 24px)}}
+@container(max-width:900px){.pc_dot.pc_dot_has_dock .pc_dot_inner{padding-right:32px}.dotv2-dock{width:min(400px,100vw)}}
+@container(max-width:700px){.pc_dot.pc_dot_has_dock .pc_dot_inner{padding-right:16px}.dotv2-overlay{right:12px;bottom:16px}.dotv2-overlay__panel{width:calc(100vw - 24px)}}
 @media(prefers-reduced-motion:reduce){.dotv2-overlay__panel,.dotv2-dock{animation:none!important;transition:none!important}}
 
 /* Today-first header: tabs are the first layer, actions sit on the same row. */
@@ -237,5 +237,5 @@
 .dotv2 .pc_dot_inline_wechat .pc_dot_inline_code p{color:var(--ink2)}
 .dotv2 .pc_dot_inline_wechat .pc_dot_inline_code button{min-height:44px;padding:7px 10px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink)}
 .dotv2 .pc_dot_inline_wechat .pc_dot_inline_code img{background:var(--dot-qr-surface)}
-@media(max-width:760px){.dotv2 .pc_dot_inline_wechat .pc_dot_pair_copy{padding:16px}}
-@media(max-width:400px){.dotv2 .pc_dot_inline_wechat .pc_dot_pair_copy{padding:14px 12px}}
+@container(max-width:760px){.dotv2 .pc_dot_inline_wechat .pc_dot_pair_copy{padding:16px}}
+@container(max-width:400px){.dotv2 .pc_dot_inline_wechat .pc_dot_pair_copy{padding:14px 12px}}

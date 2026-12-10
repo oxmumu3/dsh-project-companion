@@ -1,0 +1,139 @@
+/**
+ * DSH Dot host token bridge + QR parity + Native <dialog> styles
+ * Source-copied & adapted from oxmumu3/dsh-ui (tokens/dsh-tokens.css, styles/dsh-ui.css)
+ */
+:root {
+  color-scheme: light dark;
+}
+
+:root,
+.dui-root,
+.pc_dot,
+.pc_dot_muse,
+.muse-dialog,
+.pc_dot_modal,
+.pc_setup,
+.pc_setup_modal,
+.pc_scope_backdrop,
+.pc_goal_sheet_backdrop,
+.dot_overlay,
+.dot_overlay_panel,
+.dotv2 {
+  --dui-font-sans: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif);
+  --dui-text-body: var(--dsh-content-font-size, 14px);
+  --dui-hairline: var(--dsh-hairline-width, 1px);
+  --dui-radius-xs: var(--dsw-radius-xs, 4px);
+  --dui-radius-sm: var(--dsw-radius-sm, 8px);
+  --dui-radius-md: var(--dsw-radius-md, 12px);
+  --dui-radius-lg: var(--dsw-radius-lg, 16px);
+  --dui-frame-leading: var(--dsh-frame-leading-clearance, 0px);
+  --dui-frame-top: var(--dsh-frame-top-clearance, 0px);
+  --dui-frame-overlay-top: var(--dsh-frame-overlay-top, 20px);
+
+  --dui-bg: var(--dsw-alias-bg-base, #ffffff);
+  --dui-surface: var(--dsw-alias-card-fill, #fafafa);
+  --dui-surface-subtle: var(--dsw-alias-bg-module-platform, #f5f6f7);
+  --dui-overlay: var(--dsw-alias-button-elevated-fill, #ffffff);
+  --dui-mask: var(--dsw-alias-bg-mask-1, rgba(15, 17, 21, 0.24));
+  --dui-ink: var(--dsw-alias-label-primary, #0f1115);
+  --dui-ink-2: var(--dsw-alias-label-secondary, #525860);
+  --dui-ink-3: var(--dsw-alias-label-tertiary, #61666b);
+  --dui-border: var(--dsw-alias-border-l2, rgba(15, 17, 21, 0.10));
+  --dui-border-strong: var(--dsw-alias-border-l3, rgba(15, 17, 21, 0.16));
+  --dui-primary: var(--dsw-alias-button-primary-fill, #0f1115);
+  --dui-on-primary: var(--dsw-alias-label-primary-inverted, #ffffff);
+  --dui-accent: var(--dsw-alias-state-business-primary, #2d60d1);
+  --dui-interactive-hover: var(--dsw-alias-interactive-bg-hover, rgba(38, 49, 72, 0.06));
+  --dui-focus-ring: var(--dsw-focus-ring-color, var(--dui-accent));
+
+  /* High-contrast scannable QR surface parity across Light & Dark host themes */
+  --dot-qr-surface: #ffffff;
+  --dot-qr-ink: #111111;
+}
+
+body[data-ds-dark-theme] :is(.dui-root, .pc_dot, .pc_dot_muse, .muse-dialog, .pc_dot_modal, .pc_setup, .pc_setup_modal, .pc_scope_backdrop, .pc_goal_sheet_backdrop, .dot_overlay, .dot_overlay_panel, .dotv2),
+:root[data-theme="dark"] :is(.dui-root, .pc_dot, .pc_dot_muse, .muse-dialog, .pc_dot_modal, .pc_setup, .pc_setup_modal, .pc_scope_backdrop, .pc_goal_sheet_backdrop, .dot_overlay, .dot_overlay_panel, .dotv2) {
+  --dui-bg: var(--dsw-alias-bg-base, #151517);
+  --dui-surface: var(--dsw-alias-card-fill, #212123);
+  --dui-surface-subtle: var(--dsw-alias-bg-module-platform, #2c2c2e);
+  --dui-overlay: var(--dsw-alias-button-elevated-fill, #232324);
+  --dui-mask: var(--dsw-alias-bg-mask-1, rgba(0, 0, 0, 0.56));
+  --dui-ink: var(--dsw-alias-label-primary, #f9fafb);
+  --dui-ink-2: var(--dsw-alias-label-secondary, #b8bfc9);
+  --dui-ink-3: var(--dsw-alias-label-tertiary, #9ca3af);
+  --dui-border: var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
+  --dui-border-strong: var(--dsw-alias-border-l3, rgba(255, 255, 255, 0.20));
+  --dui-primary: var(--dsw-alias-button-primary-fill, #f9fafb);
+  --dui-on-primary: var(--dsw-alias-label-primary-inverted, #0f1115);
+  --dui-accent: var(--dsw-alias-state-business-primary, #7aaaff);
+  --dui-interactive-hover: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08));
+}
+
+@media (prefers-color-scheme: dark) {
+  :is(.dui-root, .pc_dot, .pc_dot_muse, .muse-dialog, .pc_dot_modal, .pc_setup, .pc_setup_modal, .pc_scope_backdrop, .pc_goal_sheet_backdrop, .dot_overlay, .dot_overlay_panel, .dotv2) {
+    --dui-bg: var(--dsw-alias-bg-base, #151517);
+    --dui-surface: var(--dsw-alias-card-fill, #212123);
+    --dui-surface-subtle: var(--dsw-alias-bg-module-platform, #2c2c2e);
+    --dui-overlay: var(--dsw-alias-button-elevated-fill, #232324);
+    --dui-mask: var(--dsw-alias-bg-mask-1, rgba(0, 0, 0, 0.56));
+    --dui-ink: var(--dsw-alias-label-primary, #f9fafb);
+    --dui-ink-2: var(--dsw-alias-label-secondary, #b8bfc9);
+    --dui-ink-3: var(--dsw-alias-label-tertiary, #9ca3af);
+    --dui-border: var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
+    --dui-border-strong: var(--dsw-alias-border-l3, rgba(255, 255, 255, 0.20));
+    --dui-primary: var(--dsw-alias-button-primary-fill, #f9fafb);
+    --dui-on-primary: var(--dsw-alias-label-primary-inverted, #0f1115);
+    --dui-accent: var(--dsw-alias-state-business-primary, #7aaaff);
+    --dui-interactive-hover: var(--dsw-alias-interactive-bg-hover, rgba(255, 255, 255, 0.08));
+  }
+}
+
+.dui-dialog {
+  border: var(--dui-hairline) solid var(--dui-border-strong);
+  border-radius: var(--dui-radius-lg);
+  background: var(--dot-paper, var(--dui-overlay));
+  color: var(--dot-ink, var(--dui-ink));
+  max-width: min(640px, calc(100vw - 24px));
+  max-height: 90vh;
+  padding: 0;
+  margin: auto;
+  overflow: auto;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.22);
+}
+
+.dui-dialog::backdrop {
+  background: var(--dui-mask);
+  backdrop-filter: blur(4px);
+}
+
+.dui-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 24px 12px;
+  border-bottom: var(--dui-hairline) solid var(--dui-border);
+}
+
+.dui-dialog-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.dui-dialog-close {
+  border: 1px solid var(--dui-border);
+  border-radius: 999px;
+  corner-shape: round;
+  background: transparent;
+  color: var(--dui-ink-2);
+  padding: 5px 12px;
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.dui-dialog-close:hover {
+  background: var(--dui-interactive-hover);
+  color: var(--dui-ink);
+}

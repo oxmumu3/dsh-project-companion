@@ -294,8 +294,8 @@ export function createMuseViews(React) {
                         role: 'img',
                         'aria-label': platform === 'ios' ? 'iPhone App Store 下载二维码' : 'Android 直装 APK 下载二维码',
                       },
-                        h('rect', {width: '100%', height: '100%', fill: 'white'}),
-                        h('path', {d: downloadQr.qrPathD, stroke: 'transparent', fill: '#111111'})))
+                        h('rect', {width: '100%', height: '100%', fill: 'var(--dot-qr-surface)'}),
+                        h('path', {d: downloadQr.qrPathD, stroke: 'transparent', fill: 'var(--dot-qr-ink)'})))
                     : h('p', {className: 'muse-pair-qr-caption'}, downloadUrl),
                   h('p', {className: 'muse-pair-qr-caption'},
                     platform === 'ios'
@@ -321,8 +321,8 @@ export function createMuseViews(React) {
                         role: 'img',
                         'aria-label': '手机 DSH Dot 扫码配对二维码',
                       },
-                        h('rect', {width: '100%', height: '100%', fill: 'white'}),
-                        h('path', {d: pair.qrPathD || '', stroke: 'transparent', fill: '#111111'}))),
+                        h('rect', {width: '100%', height: '100%', fill: 'var(--dot-qr-surface)'}),
+                        h('path', {d: pair.qrPathD || '', stroke: 'transparent', fill: 'var(--dot-qr-ink)'}))),
                     h('p', {className: 'muse-pair-qr-caption'}, '在手机点「扫码」对准二维码，或输入右侧 6 位数字')),
                   h('div', {className: 'muse-pair-code-col'},
                     h('div', {className: 'muse-pair-code-meta'},
