@@ -236,6 +236,6 @@
 .dotv2 .pc_dot_inline_wechat .pc_dot_inline_code{background:var(--bg);border-left-color:var(--line);color:var(--ink)}
 .dotv2 .pc_dot_inline_wechat .pc_dot_inline_code p{color:var(--ink2)}
 .dotv2 .pc_dot_inline_wechat .pc_dot_inline_code button{min-height:44px;padding:7px 10px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink)}
-.dotv2 .pc_dot_inline_wechat .pc_dot_inline_code img{background:#fff}
+.dotv2 .pc_dot_inline_wechat .pc_dot_inline_code img{background:var(--dot-qr-surface)}
 @media(max-width:760px){.dotv2 .pc_dot_inline_wechat .pc_dot_pair_copy{padding:16px}}
 @media(max-width:400px){.dotv2 .pc_dot_inline_wechat .pc_dot_pair_copy{padding:14px 12px}}
