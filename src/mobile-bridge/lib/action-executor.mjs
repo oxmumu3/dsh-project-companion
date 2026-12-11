@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { toChannelPlainText } from './channel-pipeline.mjs';
 import { forwardSummaryToWeChat } from './notify.mjs';
 import { stripForbiddenTerms } from './router-llm.mjs';
 import { classifyActionRisk, scanSensitiveOutboundPayload } from './sentinel-guard.mjs';
@@ -39,7 +40,7 @@ export function buildActionConfirmWidget(pendingAction) {
  */
 export async function executeMacPendingAction(
   pendingAction,
-  { sendWeChatImpl = forwardSummaryToWeChat, execFileImpl = null, dispatchDesktopImpl = null } = {}
+  { sendWeChatImpl = forwardSummaryToWeChat, execFileImpl = null, dispatchDesktopImpl = null, outboundDeliveryGuard = null } = {}
 ) {
   if (!pendingAction || typeof pendingAction !== 'object') {
     return { ok: false, error: '未找到待执行动作记录' };
@@ -109,12 +110,25 @@ export async function executeMacPendingAction(
   }
 
   if (type === 'wechat_send') {
-    const title = String(payload.title || pendingAction.title || 'Dot 手机摘要').trim();
-    const body = String(payload.body || '').trim();
+    const title = toChannelPlainText(String(payload.title || pendingAction.title || 'Dot 手机摘要').trim(), { includeLinkUrls: false })
+      || 'Dot 手机摘要';
+    const body = toChannelPlainText(String(payload.body || '').trim(), { includeLinkUrls: true });
     if (!body) {
       return { ok: false, error: '待发微信内容为空' };
     }
-    const res = await sendWeChatImpl({ title, body });
+    const dispatch = () => sendWeChatImpl({ title, body });
+    const res = outboundDeliveryGuard && pendingAction.id
+      ? await outboundDeliveryGuard.deliver({
+          deliveryKey: `sentinel:wechat:${pendingAction.id}`,
+          maxAttempts: 2,
+          backoffMs: 300,
+          sendFn: async () => {
+            const out = await dispatch();
+            if (out && typeof out === 'object') return out;
+            return { ok: false, outcome: 'uncertain', retrySafe: false, error: 'wechat_send_unknown' };
+          },
+        })
+      : await dispatch();
     if (!res?.ok) {
       return { ok: false, error: stripForbiddenTerms(res?.error || '微信推送失败') };
     }

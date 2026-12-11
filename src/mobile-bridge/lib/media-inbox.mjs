@@ -8,6 +8,68 @@ export const MAX_INBOX_ATTACHMENT_BYTES = 200 * 1024 * 1024;
 export const MAX_UPLOAD_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 export const MAX_INBOX_ATTACHMENTS = 20;
 export const ATTACHMENT_FILE_RE = /^att-[A-Za-z0-9_-]+\.([a-z0-9]{1,12})$/i;
+const LOCAL_READ_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * Opens a regular non-symlink file using O_NOFOLLOW and verifies post-open
+ * (dev, ino, nlink, size) against lstat to prevent TOCTOU swaps.
+ */
+export function openVerifiedRegularFileSync(
+  filePath,
+  { withinDir = null, maxBytes = MAX_INBOX_ATTACHMENT_BYTES, requireSingleLink = false } = {},
+) {
+  const target = path.resolve(String(filePath || ''));
+  const lstat = fs.lstatSync(target);
+  if (lstat.isSymbolicLink() || !lstat.isFile()) {
+    const err = new Error(`仅支持普通文件作为附件（拒绝符号链接或目录）: ${path.basename(target)}`);
+    err.code = 'UNSAFE_ATTACHMENT';
+    throw err;
+  }
+  if (requireSingleLink && lstat.nlink !== 1) {
+    const err = new Error(`附件硬链接计数异常: ${path.basename(target)}`);
+    err.code = 'UNSAFE_ATTACHMENT';
+    throw err;
+  }
+  let realFile = target;
+  if (withinDir) {
+    const realDir = fs.realpathSync(withinDir);
+    realFile = fs.realpathSync(target);
+    if (!within(realDir, realFile)) {
+      const err = new Error(`附件位置超出授权目录范围: ${path.basename(target)}`);
+      err.code = 'UNSAFE_ATTACHMENT';
+      throw err;
+    }
+  }
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  const fd = fs.openSync(target, openFlags);
+  try {
+    const fstat = fs.fstatSync(fd);
+    if (
+      !fstat.isFile()
+      || fstat.dev !== lstat.dev
+      || fstat.ino !== lstat.ino
+      || (requireSingleLink && fstat.nlink !== 1)
+    ) {
+      const err = new Error(`附件读取校验失败（文件发生变化）: ${path.basename(target)}`);
+      err.code = 'UNSAFE_ATTACHMENT';
+      throw err;
+    }
+    if (fstat.size <= 0) {
+      const err = new Error(`附件文件为空: ${path.basename(target)}`);
+      err.code = 'EMPTY_ATTACHMENT';
+      throw err;
+    }
+    if (fstat.size > maxBytes) {
+      const err = new Error(`单个附件需小于 ${Math.round(maxBytes / (1024 * 1024))}MB（当前 ${Math.round(fstat.size / (1024 * 1024))}MB）`);
+      err.code = 'ATTACHMENT_TOO_LARGE';
+      throw err;
+    }
+    return { fd, stat: fstat, realPath: realFile };
+  } catch (err) {
+    try { fs.closeSync(fd); } catch {}
+    throw err;
+  }
+}
 
 const EXT_MEDIA_MAP = new Map([
   // Images
@@ -153,18 +215,15 @@ export function ingestLocalAttachment({
   const rawPath = String(filePath || '').trim();
   if (!rawPath) throw new Error('附件文件路径不能为空');
   const resolvedSource = path.resolve(rawPath);
-  if (!fs.existsSync(resolvedSource)) {
-    throw new Error(`附件文件不存在: ${path.basename(resolvedSource)}`);
-  }
-  const stat = fs.statSync(resolvedSource);
-  if (!stat.isFile()) {
-    throw new Error(`仅支持普通文件作为附件: ${path.basename(resolvedSource)}`);
-  }
-  if (stat.size <= 0) {
-    throw new Error(`附件文件为空: ${path.basename(resolvedSource)}`);
-  }
-  if (stat.size > MAX_INBOX_ATTACHMENT_BYTES) {
-    throw new Error(`单个附件需小于 200MB（当前 ${Math.round(stat.size / (1024 * 1024))}MB）`);
+
+  let opened;
+  try {
+    opened = openVerifiedRegularFileSync(resolvedSource, { maxBytes: MAX_INBOX_ATTACHMENT_BYTES });
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      throw new Error(`附件文件不存在: ${path.basename(resolvedSource)}`);
+    }
+    throw err;
   }
 
   const classified = classifyMediaFile(displayName || resolvedSource, kind, mimeType);
@@ -176,11 +235,35 @@ export function ingestLocalAttachment({
 
   const absPath = path.join(attachmentsDir, fileName);
   const tmpPath = path.join(attachmentsDir, `.tmp-${crypto.randomUUID()}.${classified.ext}`);
+  let copiedBytes = 0;
+  let outFd;
   try {
-    fs.copyFileSync(resolvedSource, tmpPath);
-    fs.chmodSync(tmpPath, 0o600);
+    outFd = fs.openSync(tmpPath, 'wx', 0o600);
+    const chunkBuf = Buffer.allocUnsafe(Math.min(LOCAL_READ_CHUNK_BYTES, MAX_INBOX_ATTACHMENT_BYTES));
+    for (;;) {
+      const bytesRead = fs.readSync(opened.fd, chunkBuf, 0, chunkBuf.length, null);
+      if (bytesRead <= 0) break;
+      copiedBytes += bytesRead;
+      if (copiedBytes > MAX_INBOX_ATTACHMENT_BYTES) {
+        throw new Error(`单个附件需小于 200MB（当前 ${Math.round(copiedBytes / (1024 * 1024))}MB）`);
+      }
+      let offset = 0;
+      while (offset < bytesRead) {
+        offset += fs.writeSync(outFd, chunkBuf, offset, bytesRead - offset);
+      }
+    }
+    if (copiedBytes <= 0) {
+      throw new Error(`附件文件为空: ${path.basename(resolvedSource)}`);
+    }
+    fs.fchmodSync(outFd, 0o600);
+    fs.closeSync(outFd);
+    outFd = undefined;
     fs.renameSync(tmpPath, absPath);
   } finally {
+    if (outFd !== undefined) {
+      try { fs.closeSync(outFd); } catch {}
+    }
+    try { fs.closeSync(opened.fd); } catch {}
     fs.rmSync(tmpPath, { force: true });
   }
 
@@ -196,7 +279,7 @@ export function ingestLocalAttachment({
     mimeType: classified.mimeType,
     fileName,
     displayName: safeDisplayName,
-    sizeBytes: stat.size,
+    sizeBytes: copiedBytes,
     ...(cleanDuration ? { durationSec: cleanDuration } : {}),
     ...(cleanSourceTag ? { sourceTag: cleanSourceTag } : {}),
     createdAt,
@@ -209,7 +292,7 @@ export function ingestLocalAttachment({
     mimeType: classified.mimeType,
     fileName,
     displayName: safeDisplayName,
-    sizeBytes: stat.size,
+    sizeBytes: copiedBytes,
     previewUrl: `/api/attachments/${fileName}`,
     downloadUrl: `/api/attachments/${fileName}?download=1`,
     ...(cleanDuration ? { durationSec: cleanDuration } : {}),
@@ -464,6 +547,7 @@ export function resolveAttachmentForStreaming(stateDir, rawFileName) {
 
   return {
     absPath: realFile,
+    attachmentsDir: realDir,
     fileName,
     displayName: sanitizeDisplayName(meta?.displayName || fileName, ext),
     mimeType: typeof meta?.mimeType === 'string' && meta.mimeType.trim() ? meta.mimeType.trim() : fallback.mimeType,
@@ -529,7 +613,20 @@ export function streamAttachmentResponse(req, res, fileInfo, { forceDownload = f
     return;
   }
 
-  const totalSize = Number(fileInfo.sizeBytes);
+  let opened;
+  try {
+    opened = openVerifiedRegularFileSync(fileInfo.absPath, {
+      withinDir: fileInfo.attachmentsDir || path.dirname(fileInfo.absPath),
+      maxBytes: MAX_INBOX_ATTACHMENT_BYTES,
+      requireSingleLink: true,
+    });
+  } catch {
+    res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ ok: false, error: '未找到该附件' }));
+    return;
+  }
+
+  const totalSize = Number(opened.stat.size);
   const parsedRange = parseByteRange(req.headers?.range, totalSize);
   const baseHeaders = {
     'Content-Type': fileInfo.mimeType,
@@ -541,6 +638,7 @@ export function streamAttachmentResponse(req, res, fileInfo, { forceDownload = f
   };
 
   if (parsedRange?.unsatisfiable) {
+    try { fs.closeSync(opened.fd); } catch {}
     res.writeHead(416, {
       ...baseHeaders,
       'Content-Range': `bytes */${totalSize}`,
@@ -562,18 +660,23 @@ export function streamAttachmentResponse(req, res, fileInfo, { forceDownload = f
   });
 
   if (String(req.method || 'GET').toUpperCase() === 'HEAD' || chunkLen === 0) {
+    try { fs.closeSync(opened.fd); } catch {}
     res.end();
     return;
   }
 
-  const stream = fs.createReadStream(fileInfo.absPath, { start, end });
+  const stream = fs.createReadStream('', { fd: opened.fd, start, end, autoClose: true });
   stream.on('error', () => {
+    try { stream.destroy(); } catch {}
     if (!res.headersSent) {
       res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ ok: false, error: '读取附件失败' }));
     } else {
       res.destroy();
     }
+  });
+  res.on('close', () => {
+    if (!stream.destroyed) stream.destroy();
   });
   stream.pipe(res);
 }

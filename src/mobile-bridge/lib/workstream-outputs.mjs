@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { renderWikiReadingMarkdown } from './entity-dossier-wiki.mjs';
 import { GOOGLE_PULSE_SOURCES } from './proactive-watermark.mjs';
 import { stripForbiddenMarkdown, stripForbiddenTerms } from './router-llm.mjs';
 
@@ -34,32 +35,12 @@ function makeExcerpt(markdown, maxLen = 140) {
 }
 
 function renderWikiMarkdown(page) {
-  const lines = [`# ${cleanText(page.title, page.key)}`];
-  if (cleanText(page.summary)) {
-    lines.push('', '## 当前脉络', '', cleanMarkdown(page.summary));
-  }
-  if (Array.isArray(page.openItems) && page.openItems.length > 0) {
-    lines.push('', '## 待决与推进中', '');
-    for (const item of page.openItems) {
-      const txt = cleanText(item?.text);
-      if (txt) lines.push(`- ${txt}`);
-    }
-  }
-  if (Array.isArray(page.decisions) && page.decisions.length > 0) {
-    lines.push('', '## 已定决策', '');
-    for (const item of page.decisions) {
-      const txt = cleanText(item?.text);
-      if (txt) lines.push(`- ${txt}`);
-    }
-  }
-  if (Array.isArray(page.facts) && page.facts.length > 0) {
-    lines.push('', '## 关键事实', '');
-    for (const item of page.facts) {
-      const txt = cleanText(item?.text);
-      if (txt) lines.push(`- ${txt}`);
-    }
-  }
-  return lines.join('\n').trim();
+  return cleanMarkdown(renderWikiReadingMarkdown(page, {
+    maxOpenItems: 5,
+    maxDecisions: 5,
+    maxFacts: 12,
+    includeChangeLog: false,
+  }));
 }
 
 function isProtectedDossier(dossier) {
@@ -163,11 +144,12 @@ function collectRawOutputs({ dossiers = [], messages = [], wikiPages = [], soloD
     const md = renderWikiMarkdown(page);
     if (!md) continue;
     const title = cleanText(page.title || page.slug || page.key, '实体档案');
+    const cleanSummary = cleanText(String(page.summary || '').replace(/\[\[ref:[^\]]+\]\]/gu, ''), '');
     entries.push({
       id: `out-wiki-${String(page.key || '').replace('/', '-')}`,
       kind: 'wiki',
       title,
-      summary: cleanText(page.summary, '') || makeExcerpt(md, 100),
+      summary: (cleanSummary && cleanSummary !== 'None observed.' ? cleanSummary : '') || makeExcerpt(md, 100),
       excerpt: makeExcerpt(md, 140),
       workspaceTitle: title,
       sourceId: page.key,

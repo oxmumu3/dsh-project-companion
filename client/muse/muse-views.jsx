@@ -253,7 +253,7 @@ export function createMuseViews(React) {
       h('header', {className: 'muse-dialog-head'},
         h('div', null,
           h('h2', {className: 'muse-dialog-title'}, '把 Dot 装进手机（iOS / Android）'),
-          h('p', {className: 'muse-sheet-sub'}, pair?.deviceName ? `${pair.deviceName} · 局域网 / 出门 5G 加密直连` : '无需账号 · 支持 iOS 与 Android')),
+          h('p', {className: 'muse-sheet-sub'}, pair?.deviceName ? `${pair.deviceName} · 同一 Wi-Fi 与离开 Wi-Fi 自动切换直连` : '无需账号 · 支持 iOS 与 Android')),
         h('button', {
           type: 'button',
           className: 'muse-btn-outline',
@@ -348,19 +348,16 @@ export function createMuseViews(React) {
                     h('div', {className: 'muse-pair-routes'},
                       h('span', {className: 'muse-pair-route-item'},
                         h('span', {className: `muse-status-dot ${pair.bridgeActive ? 'ok' : 'info'}`}),
-                        pair.bridgeActive ? '局域网直连已就绪' : '正在准备局域网直连'),
-                      pair.tailscaleUrl
-                        ? h('span', {className: 'muse-pair-route-item'},
-                          h('span', {className: 'muse-status-dot ok'}),
-                          'Tailscale 私有直连已就绪')
-                        : null,
+                        pair.bridgeActive ? '同一 Wi-Fi · 局域网直连已就绪' : '同一 Wi-Fi · 正在准备局域网直连'),
                       h('span', {className: 'muse-pair-route-item'},
-                        h('span', {className: `muse-status-dot ${pair.tunnelReady ? 'ok' : 'info'}`}),
-                        pair.tunnelReady
-                          ? '出门 5G 加密隧道已就绪'
+                        h('span', {className: `muse-status-dot ${(pair.tunnelReady || pair.tailscaleUrl) ? 'ok' : 'info'}`}),
+                        pair.tunnelReady && pair.tailscaleUrl
+                          ? '离开 Wi-Fi · Tailscale 直连与加密隧道已就绪'
                           : pair.tailscaleUrl
-                            ? '已识别 Tailscale 跨网直连（公网隧道备援准备中）'
-                            : '出门 5G 加密隧道后台准备中（同 Wi-Fi 可先扫码）'))))))
+                            ? '离开 Wi-Fi · Tailscale 私有直连已就绪'
+                            : pair.tunnelReady
+                              ? '离开 Wi-Fi · 加密隧道已就绪'
+                              : '离开 Wi-Fi · 加密隧道准备中（同 Wi-Fi 可先扫码）'))))))
             : h('p', {className: 'muse-pair-loading'}, '暂时没能读取到配对码，请点右侧按钮重试。')),
       h('footer', {className: 'muse-dialog-foot'},
         h('span', {className: 'muse-section-note'}, pair?.paired ? `已有 ${pair.pairedCount || 1} 台手机配对过` : '仅在你确认配对后同步本机状态'),
@@ -1308,7 +1305,7 @@ export function createMuseViews(React) {
                 h('div', {className: 'muse-mobile-hero-kicker'},
                   h('span', null, showDay0 ? '步骤 2 / 2 · 随身端' : '把 Dot 装进手机')),
                 h('h2', {className: 'muse-mobile-hero-title'}, '出门在外，手机也能随时盯住桌面进度'),
-                h('p', {className: 'muse-mobile-hero-sub'}, '支持 iOS App Store 与 Android 直装 APK · 局域网与出门 5G 加密直连，无需注册账号。')),
+                h('p', {className: 'muse-mobile-hero-sub'}, '支持 iOS App Store 与 Android 直装 APK · 同一 Wi-Fi 直连与离开 Wi-Fi 加密隧道自动切换，无需注册账号。')),
               h('div', {className: 'muse-mobile-hero-actions'},
                 h('button', {
                   type: 'button',
@@ -2202,7 +2199,9 @@ export function createMuseViews(React) {
         ? h('div', {className: 'muse-source-row muse-mobile-pair-row', 'data-muse-mobile-connection-row': true},
           h('div', {className: 'muse-hairline-main'},
             h('div', {className: 'muse-hairline-title'}, paired ? `已配对 ${pairCount} 台手机` : '手机尚未配对'),
-            h('div', {className: 'muse-hairline-sub'}, '配对码由本机生成，系统权限在手机端管理。')),
+            h('div', {className: 'muse-hairline-sub'}, paired
+              ? `${model.mobile?.bridgeActive ? '同一 Wi-Fi：直连就绪' : '同一 Wi-Fi：准备中'} · ${model.mobile?.tailscaleUrl ? '离开 Wi-Fi：Tailscale 直连就绪' : (model.mobile?.tunnelReady ? '离开 Wi-Fi：加密隧道就绪' : '离开 Wi-Fi：加密隧道准备中')} · 系统权限在手机端管理`
+              : '配对码由本机生成，支持同一 Wi-Fi 直连与离开 Wi-Fi 加密隧道。')),
           h('button', {
             type: 'button',
             className: 'muse-btn-link',

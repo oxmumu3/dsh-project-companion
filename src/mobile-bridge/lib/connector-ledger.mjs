@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { sanitizeRemoteAuthUrl } from './channel-pipeline.mjs';
 import { readSuperProductivityConfigSync } from './super-productivity.mjs';
 import {
   count, isoDate, readDomain, readOptional, readOwnedJson, record, storageError, watchStorage,
@@ -134,6 +135,22 @@ function externalApp(id, title, subtitle, boundaryNote, sources) {
   };
 }
 
+export function sanitizeConnectorAuthMetadata(connector) {
+  if (!connector || typeof connector !== 'object') return connector;
+  let next = connector;
+  for (const field of ['authUrl', 'callbackUrl', 'redirectUri']) {
+    if (typeof next[field] === 'string' && next[field].trim()) {
+      const checked = sanitizeRemoteAuthUrl(next[field]);
+      if (!checked.safe) {
+        if (next === connector) next = { ...connector };
+        next[field] = null;
+        if (!next.authHint && checked.hint) next.authHint = checked.hint;
+      }
+    }
+  }
+  return next;
+}
+
 export function createConnectorLedger({
   dshHome, clock = () => new Date(), bridgeConnected = true, defaultContextMode = 'full_local', wechatAuthRoot = null, superProductivityStateDir = null, superProductivityProbe = null,
 } = {}) {
@@ -261,7 +278,7 @@ export function createConnectorLedger({
     const mountedWorkspaces = [...new Set(authorizedWorkspaces().map(grant => grant.label))];
     const online = typeof bridgeConnected === 'function' ? bridgeConnected() === true : bridgeConnected === true;
     const spConnector = readSuperProductivityState();
-    const connectors = [
+    const rawConnectors = [
       { id: 'mac_bridge', group: 'mac_base', title: 'Mac 守护桥', subtitle: '同步会话与进度', boundaryNote: '通过已配对的电脑连接',
         connected: online, enabled: online, statusText: online ? '在线' : '离线', canToggle: false },
       { id: 'workspace_grants', group: 'mac_base', title: 'Mac 工作区目录读取范围',
@@ -275,6 +292,7 @@ export function createConnectorLedger({
       { id: 'wechat', group: 'external_apps', title: '微信通知', subtitle: '接收已开启的提醒', boundaryNote: '沿用 Mac 上的微信绑定',
         connected: wechat, enabled: wechat && wechatEnabled, statusText: !wechat ? '待绑定' : wechatEnabled ? '已绑定' : '已暂停', canToggle: wechat },
     ];
+    const connectors = rawConnectors.map(sanitizeConnectorAuthMetadata);
     return { connectors, enabledCount: connectors.filter(row => row.enabled).length, totalCount: connectors.length, contextMode, mountedWorkspaces };
   }
   function toggle({ id, enabled, contextMode } = {}) {

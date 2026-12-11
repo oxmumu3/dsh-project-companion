@@ -19,22 +19,38 @@ export function resolveWeChatBinary() {
   return null;
 }
 
-export async function forwardSummaryToWeChat({ title, body, dryRun = false }) {
+export async function forwardSummaryToWeChat({ title, body, dryRun = false, execImpl = null, resolveBinImpl = null } = {}) {
   if (dryRun || process.env.DOT_MOBILE_DISABLE_WECHAT === '1') {
-    return { ok: true, simulated: true };
+    return { ok: true, outcome: 'simulated', simulated: true };
   }
-  const bin = resolveWeChatBinary();
+  const bin = typeof resolveBinImpl === 'function' ? resolveBinImpl() : resolveWeChatBinary();
   if (!bin) {
-    return { ok: false, error: 'dsh-wechat 未安装或未绑定' };
+    return { ok: false, outcome: 'not_running', retrySafe: true, error: 'dsh-wechat 未安装或未绑定' };
   }
+  const runner = execImpl || execFileAsync;
   try {
     const isJs = bin.endsWith('.mjs') || bin.endsWith('.js');
     const cmd = isJs ? process.execPath : bin;
     const args = isJs ? [bin, 'send', String(title), String(body)] : ['send', String(title), String(body)];
-    const { stdout } = await execFileAsync(cmd, args, { timeout: 12_000 });
-    return { ok: true, output: String(stdout || '').trim() };
+    const { stdout } = await runner(cmd, args, { timeout: 12_000 });
+    return { ok: true, outcome: 'sent', output: String(stdout || '').trim() };
   } catch (err) {
-    return { ok: false, error: err?.message || '微信投递失败' };
+    const message = err?.message || '微信投递失败';
+    if (err?.code === 'ENOENT' || err?.code === 'EACCES') {
+      return { ok: false, outcome: 'not_running', retrySafe: true, error: message };
+    }
+    if (err?.killed === true || Boolean(err?.signal) || err?.code === 'ETIMEDOUT') {
+      return { ok: false, outcome: 'uncertain', retrySafe: false, error: message };
+    }
+    if (typeof err?.retrySafe === 'boolean') {
+      return {
+        ok: false,
+        outcome: err.outcome || (err.retrySafe ? 'permanent_failed' : 'uncertain'),
+        retrySafe: err.retrySafe,
+        error: message,
+      };
+    }
+    return { ok: false, outcome: 'uncertain', retrySafe: false, error: message };
   }
 }
 

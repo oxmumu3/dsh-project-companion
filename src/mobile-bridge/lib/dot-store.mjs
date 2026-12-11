@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteJson, ensureSecureDir } from './config.mjs';
 import { buildActionConfirmWidget, executeMacPendingAction } from './action-executor.mjs';
+import { OutboundDeliveryGuard, toChannelPlainText } from './channel-pipeline.mjs';
 import { forwardSummaryToWeChat } from './notify.mjs';
 import { runInteractiveAgentTurn } from './agent-loop.mjs';
 import { runWorkspaceContext, isPastTimedScheduleItem } from './context-linker.mjs';
@@ -15,10 +16,10 @@ import { createDshSessionAdapter } from './dsh-session-adapter.mjs';
 import { publishPrivateFile, readOptional, readOwnedFile } from './dsh-storage.mjs';
 import {
   configuredPaidGemini, createBridgePulseReaders, createLocalPulseClassifier, createStage4ProactivePulse,
-  normalizeProactiveSettings, runProactivePulseTick,
+  FOREGROUND_QUIET_WINDOW_MS, normalizeProactiveSettings, runProactivePulseTick,
 } from './proactive-pulse.mjs';
 import { GOOGLE_PULSE_SOURCES, pulseIsQuiet } from './proactive-watermark.mjs';
-import { compactHistoryEvents } from './compact-history.mjs';
+import { buildCompactionRetentionDirective, compactHistoryEvents } from './compact-history.mjs';
 import {
   buildFirstUserTurnMemoryEnvelope, normalizeStage4Memory, projectStage4MemoryItems, quotedIn, runNightlyDreaming, updateStage4Memory,
 } from './living-memory.mjs';
@@ -706,6 +707,7 @@ export class DotBridgeStore extends EventEmitter {
       ? Math.max(0, Number(proactive.replyPushDelayMs))
       : 30_000;
     this.entityWiki = new EntityDossierWiki(path.join(stateDir, 'entity-wiki'));
+    this.#outboundDeliveryGuard = new OutboundDeliveryGuard(stateDir);
     this.flashback = new FlashbackEngine(this.entityWiki, path.join(stateDir, 'flashback-history.json'));
     this.trackingItems = new TrackingItemsStore(path.join(stateDir, 'tracking-items.json'));
     this.delegationLedger = createDelegationLedger(path.join(stateDir, 'delegation-ledger.json'));
@@ -816,6 +818,7 @@ export class DotBridgeStore extends EventEmitter {
       push: proactive.push ?? ((insight) => this.#pushOfflineWeChat({
         title: insight?.title,
         body: insight?.prompt || insight?.eyebrow,
+        deliveryKey: insight?.id ? `pulse:${insight.id}` : null,
       })),
       save: () => this.#saveState(),
     });
@@ -1113,6 +1116,8 @@ export class DotBridgeStore extends EventEmitter {
   #seenPendingInputKeys = new Set();
   #activeButlerScope = null;
   #activeChatRun = null;
+  #lastForegroundActivityMs = 0;
+  #outboundDeliveryGuard = null;
   #resolvedPaidGemini = null;
   #desktopGoogleCursorReady = null;
   #advisorTasks = new Map();
@@ -1822,7 +1827,7 @@ export class DotBridgeStore extends EventEmitter {
     return resolveAttachmentForStreaming(this.stateDir, fileName);
   }
 
-  async #pushOfflineWeChat({ title, body } = {}) {
+  async #pushOfflineWeChat({ title, body, deliveryKey = null } = {}) {
     if (this.hasActiveMobileClients?.() !== false) return { ok: false, skipped: 'mobile_online' };
     const wechat = this.getConnectors().connectors.find((item) => item.id === 'wechat');
     if (!wechat?.connected || !wechat?.enabled) return { ok: false, skipped: 'wechat_disabled' };
@@ -1834,12 +1839,25 @@ export class DotBridgeStore extends EventEmitter {
     if (typeof sendImpl !== 'function' && !isRealHost) {
       return { ok: false, skipped: 'test_isolation' };
     }
-    const cleanTitle = sanitizeForMobileText(title, 'Dot 工作进展').slice(0, 48);
-    const cleanBody = sanitizeForMobileText(body, '请在手机端查看完整结果').slice(0, 600);
+    const cleanTitle = toChannelPlainText(sanitizeForMobileText(title, 'Dot 工作进展'), { includeLinkUrls: false }).slice(0, 48);
+    const cleanBody = toChannelPlainText(sanitizeForMobileText(body, '请在手机端查看完整结果'), { includeLinkUrls: true }).slice(0, 600);
+    const sender = sendImpl || forwardSummaryToWeChat;
+    if (deliveryKey && this.#outboundDeliveryGuard) {
+      return this.#outboundDeliveryGuard.deliver({
+        deliveryKey,
+        maxAttempts: 2,
+        backoffMs: 300,
+        sendFn: async () => {
+          const out = await sender({ title: cleanTitle, body: cleanBody });
+          if (out && typeof out === 'object') return out;
+          return { ok: false, outcome: 'uncertain', retrySafe: false, error: 'wechat_send_unknown' };
+        },
+      });
+    }
     try {
-      return await (sendImpl || forwardSummaryToWeChat)({ title: cleanTitle, body: cleanBody });
+      return await sender({ title: cleanTitle, body: cleanBody });
     } catch {
-      return { ok: false, skipped: 'send_failed' };
+      return { ok: false, outcome: 'uncertain', retrySafe: false, skipped: 'send_failed' };
     }
   }
 
@@ -2225,7 +2243,11 @@ export class DotBridgeStore extends EventEmitter {
         },
       });
       if (!skipWeChatFallback) {
-        void this.#pushOfflineWeChat({ title: safePushTitle, body: safePushBody });
+        void this.#pushOfflineWeChat({
+          title: safePushTitle,
+          body: safePushBody,
+          deliveryKey: `proactive:${messageId}`,
+        });
       }
     }
     void this.#pushWidgetKitIfConfigured();
@@ -3403,7 +3425,15 @@ export class DotBridgeStore extends EventEmitter {
     return this.actOnDossier({ dossierId: id, action, draftText: draftSlip });
   }
 
+  #touchForegroundActivity(nowMs = Date.now()) {
+    const ts = Number(nowMs);
+    if (Number.isFinite(ts) && ts > 0) {
+      this.#lastForegroundActivityMs = ts;
+    }
+  }
+
   async actOnDossier({ dossierId, action, instruction, draftText } = {}) {
+    this.#touchForegroundActivity();
     const previous = this.#readSession(dossierId);
     if (!previous) throw new Error('未找到该在办事项');
     if (action === 'dismiss_prebake' || action === 'adopt_prebake') {
@@ -3611,7 +3641,11 @@ export class DotBridgeStore extends EventEmitter {
     if (this.canUseSessionInModel(workerId)) {
       try { this.syncEntityWiki(); } catch {}
     }
-    void this.#pushOfflineWeChat({ title: this.state.latestProactivePing.title, body: reportBody });
+    void this.#pushOfflineWeChat({
+      title: this.state.latestProactivePing.title,
+      body: reportBody,
+      deliveryKey: `worker:${this.state.latestProactivePing.id}`,
+    });
     void this.#pushWidgetKitIfConfigured();
     return { ok: Boolean(result?.ok), dossier: updated, briefCard };
   }
@@ -4061,8 +4095,8 @@ export class DotBridgeStore extends EventEmitter {
         `当前在办工作会话（${activeDossiers.length}）：${JSON.stringify(activeDossiers)}`,
         `当前周期例行（${routines.length}）：${JSON.stringify(routines)}`,
         ...(isFirstTurn ? ['本轮是该管家会话的首轮连接，请先理解长期记忆与上下文后再回应。'] : []),
-        ...(compactionTriggered ? ['检测到历史对话已压缩，已为你重新同步本机控制工具、长期记忆与最新状态基线。'] : []),
-        ...(!isFirstTurn && !compactionTriggered && reanchorTriggered ? ['例行周期重锚：已重新同步本机控制工具与最新状态基线。'] : []),
+        ...(compactionTriggered ? [buildCompactionRetentionDirective('auto')] : []),
+        ...(!isFirstTurn && !compactionTriggered && reanchorTriggered ? [buildCompactionRetentionDirective('idle')] : []),
         '后续轮次不会重复附带本说明书；仅在工作区/提醒/在办/例行发生变化时通过 <dot_surface_delta> 增量同步，如需全景可随时运行 status 子命令。',
         '</dot_butler_surface>',
       ].join('\n');
@@ -6003,6 +6037,9 @@ export class DotBridgeStore extends EventEmitter {
         ? await this.#nativeRunner() : null;
 
       const isSelfCheck = source === 'stage5_self_check';
+      if (!isSelfCheck) {
+        this.#touchForegroundActivity();
+      }
       const primaryGrant = !session ? this.#primaryButlerGrant() : null;
       const explicitTargetMsg = !session && replyToMessageId
         ? (this.state.messages || []).find((m) => m?.id === replyToMessageId)
@@ -6369,10 +6406,15 @@ export class DotBridgeStore extends EventEmitter {
             await runTurnExecution();
           } finally {
             this.#activeChatRun = null;
+            this.#touchForegroundActivity();
           }
         });
       } else {
-        await runTurnExecution();
+        try {
+          await runTurnExecution();
+        } finally {
+          if (!isSelfCheck) this.#touchForegroundActivity();
+        }
       }
       const dossierId = sessionId || scope.briefCard?.dossierId || [...scope.artifactIds].at(-1) || null;
       const dossier = dossierId ? this.getSession(dossierId)?.dossier : null;
@@ -6824,6 +6866,7 @@ export class DotBridgeStore extends EventEmitter {
   }
 
   confirmPendingAction({ actionId, decision = 'approve', clientExecuted = false, receiptText = '' } = {}) {
+    this.#touchForegroundActivity();
     return this.#locked(this.#confirmations, actionId, async () => {
       const pending = owned(this.state.pendingActions, actionId);
       if (!pending) throw new Error('未找到该待确认动作');
@@ -6876,7 +6919,10 @@ export class DotBridgeStore extends EventEmitter {
                 && !this.getConnectors().connectors.find((item) => item.id === 'google_suite')?.enabled) {
               result = { ok: false, error: 'Google 连接未开启' };
             } else {
-              result = await executeMacPendingAction(pending, this.execOverrides);
+              result = await executeMacPendingAction(pending, {
+                ...this.execOverrides,
+                outboundDeliveryGuard: this.#outboundDeliveryGuard,
+              });
             }
           } catch (error) {
             result = { ok: false, error: error.message };
@@ -7595,6 +7641,28 @@ export class DotBridgeStore extends EventEmitter {
   async runProactivePulseTick({ now, force = false } = {}) {
     if (!force && this.#pulseTickInFlight) {
       return { triggered: 0, events: [], skipped: 'in_flight' };
+    }
+    const checkNowMs = now !== undefined ? new Date(now).getTime() : Date.now();
+    if (!force) {
+      if (this.#activeChatRun) {
+        return {
+          triggered: 0,
+          events: [],
+          skipped: 'foreground_quiet_window',
+          retryAfterMs: FOREGROUND_QUIET_WINDOW_MS,
+        };
+      }
+      if (this.#lastForegroundActivityMs > 0) {
+        const elapsedMs = checkNowMs - this.#lastForegroundActivityMs;
+        if (elapsedMs >= 0 && elapsedMs < FOREGROUND_QUIET_WINDOW_MS) {
+          return {
+            triggered: 0,
+            events: [],
+            skipped: 'foreground_quiet_window',
+            retryAfterMs: Math.max(1000, FOREGROUND_QUIET_WINDOW_MS - elapsedMs),
+          };
+        }
+      }
     }
     const run = (async () => {
       const configured = this.getConnectors().contextMode;

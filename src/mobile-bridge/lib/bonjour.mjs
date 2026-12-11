@@ -32,7 +32,7 @@ export function startBonjourPublisher({
   const publisher = resolveMdnsPublisher();
   let currentLanUrl = String(lanUrl || '').trim();
 
-  if (!publisher) {
+  if (!publisher || process.env.DOT_MOBILE_DISABLE_BONJOUR === '1') {
     return {
       active: false,
       getLanUrl: () => currentLanUrl,

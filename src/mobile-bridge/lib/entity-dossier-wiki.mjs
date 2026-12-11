@@ -254,6 +254,74 @@ function parseMarkdownPage(raw) {
   };
 }
 
+function stripCitationsForReading(raw) {
+  return String(raw ?? '')
+    .replace(REF_MARKER_RE, '')
+    .replace(/[ \t]+\n/gu, '\n')
+    .replace(/[ \t]{2,}/gu, ' ')
+    .trim();
+}
+
+function sortTrackedItemsNewestFirst(items) {
+  return [...items].reverse().sort((a, b) => {
+    const numA = Number(String(a?.id || '').replace(/^i/u, '')) || 0;
+    const numB = Number(String(b?.id || '').replace(/^i/u, '')) || 0;
+    return numB - numA;
+  });
+}
+
+/**
+ * Renders a quiet, human-readable Markdown view of an Entity Wiki page without
+ * mutating the lossless on-disk file: strips inline `[[ref:...]]` markers, omits
+ * empty sections, hides `Change Log` by default, and caps list sections to the
+ * newest entries with a quiet overflow note.
+ */
+export function renderWikiReadingMarkdown(
+  page,
+  { maxOpenItems = 5, maxDecisions = 5, maxFacts = 12, includeChangeLog = false } = {},
+) {
+  if (!page || typeof page !== 'object') return '';
+  const title = stripCitationsForReading(page.title || page.slug || page.key || '实体档案');
+  const lines = [`# ${title}`];
+
+  const cleanSummary = stripCitationsForReading(page.summary);
+  if (cleanSummary && cleanSummary !== 'None observed.') {
+    lines.push('', '## 当前脉络', '', cleanSummary);
+  }
+
+  const pushTrackedSection = (heading, rawItems, limit) => {
+    const items = (Array.isArray(rawItems) ? rawItems : [])
+      .map((item) => ({ ...item, cleanText: stripCitationsForReading(item?.text) }))
+      .filter((item) => Boolean(item.cleanText));
+    if (items.length === 0) return;
+    const cap = Math.max(1, Number(limit) || 5);
+    const ordered = sortTrackedItemsNewestFirst(items);
+    const visible = ordered.slice(0, cap);
+    lines.push('', `## ${heading}`, '');
+    for (const item of visible) {
+      lines.push(`- ${item.cleanText}`);
+    }
+    const hiddenCount = ordered.length - visible.length;
+    if (hiddenCount > 0) {
+      lines.push('', `> 其余 ${hiddenCount} 条已收录于完整实体档案，可在对话中追问全部明细。`);
+    }
+  };
+
+  pushTrackedSection('待决与推进中', page.openItems, maxOpenItems);
+  pushTrackedSection('已定决策', page.decisions, maxDecisions);
+  pushTrackedSection('关键事实', page.facts, maxFacts);
+
+  if (includeChangeLog && Array.isArray(page.changeLog) && page.changeLog.length > 0) {
+    lines.push('', '## 变更记录', '');
+    for (const entry of page.changeLog.slice(0, 20)) {
+      const cleanEntry = stripCitationsForReading(String(entry || '').replace(/^-\s*/, ''));
+      if (cleanEntry) lines.push(`- ${cleanEntry}`);
+    }
+  }
+
+  return lines.join('\n').trim();
+}
+
 function renderMarkdownPage(page) {
   const frontmatter = {
     version: 1,

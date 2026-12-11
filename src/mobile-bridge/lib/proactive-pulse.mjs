@@ -15,6 +15,8 @@ export {
   GOOGLE_PULSE_SOURCES, nextQuietEndMs, normalizeProactiveSettings,
 } from './proactive-watermark.mjs';
 
+export const FOREGROUND_QUIET_WINDOW_MS = 20_000;
+
 const inFlightRoutinesByStore = new WeakMap();
 
 function getInFlightRoutineSet(store) {
