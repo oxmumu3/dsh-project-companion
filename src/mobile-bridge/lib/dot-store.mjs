@@ -69,13 +69,15 @@ import { createDelegationLedger } from './delegation-ledger.mjs';
 import { createMicroCardsStore, MAX_PINNED_TO_TODAY } from './micro-cards.mjs';
 import { createSuperProductivityClient } from './super-productivity.mjs';
 import {
-  ingestLocalAttachment,
+  ingestLocalAttachmentAsync,
   ingestUploadedAttachmentBuffer,
   ingestUploadedAttachmentStream,
   MAX_INBOX_ATTACHMENTS,
   MAX_UPLOAD_ATTACHMENT_BYTES,
   removeAttachmentFiles,
   resolveAttachmentForStreaming,
+  sameInboxAttachment,
+  comparedFilesUnchanged,
 } from './media-inbox.mjs';
 import { DotLibraryStore } from './library-store.mjs';
 
@@ -1108,6 +1110,7 @@ export class DotBridgeStore extends EventEmitter {
   #steeringWorkerIds = new Set();
   #chiefWakeResponses = new Map();
   #chiefWakeWidgets = new Map();
+  #inboxCopyTail = null;
   #deliveredRunVisibleIds = new Map();
   #workerStallTimeoutMs = 5 * 60_000;
   #workerErrorStreakThreshold = 3;
@@ -2116,20 +2119,27 @@ export class DotBridgeStore extends EventEmitter {
     const nowMs = new Date(now).getTime();
     const resolvedScope = privacyScope === 'google_isolated' ? 'google_isolated' : 'local';
     if (!allowRecentDuplicate && visibleFingerprint && Number.isFinite(nowMs)) {
-      const recentDuplicate = (this.state.messages || [])
-        .slice(-5)
-        .reverse()
-        .find((m) => {
-          if (!m || m.role !== 'assistant' || m.proactive !== true) return false;
-          if ((m.privacyScope === 'google_isolated' ? 'google_isolated' : 'local') !== resolvedScope) return false;
-          if ((m.attachments?.length || 0) !== cleanAttachments.length) return false;
-          const ts = Date.parse(m.createdAt || '');
-          if (!Number.isFinite(ts) || Math.abs(nowMs - ts) > 120_000) return false;
-          return normalizeVisibleReplyFingerprint(m.proactiveTitle || '') === cleanTitleFingerprint
-            && normalizeVisibleReplyFingerprint(m.text) === visibleFingerprint;
-        });
-      if (recentDuplicate) {
-        return { ok: true, deduplicated: true, reason: 'duplicate_visible_recent', messageId: recentDuplicate.id };
+      for (const m of (this.state.messages || []).slice(-5).reverse()) {
+        if (!m || m.role !== 'assistant' || m.proactive !== true) continue;
+        if ((m.privacyScope === 'google_isolated' ? 'google_isolated' : 'local') !== resolvedScope) continue;
+        if ((m.attachments?.length || 0) !== cleanAttachments.length) continue;
+        const ts = Date.parse(m.createdAt || '');
+        if (!Number.isFinite(ts) || Math.abs(nowMs - ts) > 120_000) continue;
+        if (normalizeVisibleReplyFingerprint(m.proactiveTitle || '') !== cleanTitleFingerprint
+            || normalizeVisibleReplyFingerprint(m.text) !== visibleFingerprint) continue;
+        const comparedFiles = [];
+        let same = true;
+        for (const [i, item] of cleanAttachments.entries()) {
+          if (i > 0) await new Promise(resolve => setImmediate(resolve));
+          if (!(await sameInboxAttachment(this.stateDir, m.attachments[i], item, comparedFiles))) {
+            same = false;
+            break;
+          }
+        }
+        if (same && (!cleanAttachments.length || (this.state.messages.slice(-5).includes(m)
+            && comparedFilesUnchanged(comparedFiles)))) {
+          return { ok: true, deduplicated: true, reason: 'duplicate_visible_recent', messageId: m.id };
+        }
       }
     }
     const resolvedSurface = surface === 'whisper' ? 'whisper' : 'card';
@@ -2254,7 +2264,22 @@ export class DotBridgeStore extends EventEmitter {
     return { ok: true, messageId };
   }
 
-  async pushInboxDelivery({
+  async pushInboxDelivery(options = {}) {
+    if (!Array.isArray(options.files) || !options.files.length) return this.#deliverInbox(options);
+    // Serialize file copies through the deduplication decision. Text, SSE and
+    // all other routes can run while a large copy or comparison yields.
+    const prior = this.#inboxCopyTail;
+    const current = prior ? prior.then(() => this.#deliverInbox(options)) : this.#deliverInbox(options);
+    const tail = current.then(() => {}, () => {});
+    this.#inboxCopyTail = tail;
+    try {
+      return await current;
+    } finally {
+      if (this.#inboxCopyTail === tail) this.#inboxCopyTail = null;
+    }
+  }
+
+  async #deliverInbox({
     title = 'Mac 来信',
     text = '',
     surface = 'card',
@@ -2270,7 +2295,8 @@ export class DotBridgeStore extends EventEmitter {
     try {
       for (const item of rawFiles) {
         if (!item || typeof item !== 'object') continue;
-        ingested.push(ingestLocalAttachment({
+        if (ingested.length) await new Promise(resolve => setImmediate(resolve));
+        ingested.push(await ingestLocalAttachmentAsync({
           stateDir: this.stateDir,
           filePath: item.filePath,
           displayName: item.displayName || '',
@@ -2313,11 +2339,20 @@ export class DotBridgeStore extends EventEmitter {
       for (const item of ingested) removeAttachmentFiles(this.stateDir, item.fileName);
       return { ok: false, status: 400, error: '推送内容不能为空（请提供正文或至少 1 个附件）' };
     }
+    const original = delivery.deduplicated && ingested.length
+      ? this.state.messages.find(m => m.id === delivery.messageId)?.attachments
+      : null;
+    if (original) {
+      // Only discard fresh copies from this call, never the attachment referenced by the message.
+      for (const item of ingested) {
+        if (!original.some(att => att.previewUrl === item.previewUrl)) removeAttachmentFiles(this.stateDir, item.fileName);
+      }
+    }
     return {
       ok: true,
       messageId: delivery.messageId,
       skipWeChatFallback: Boolean(skipWeChatFallback),
-      attachments: ingested,
+      attachments: original ? original.map(({ absPath, ...att }) => att) : ingested,
     };
   }
 

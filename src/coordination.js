@@ -4,6 +4,11 @@ import {createUserMessage} from '@deepseek-ai/dsh-llm';
 import {safeProjectRoot} from './sources.js';
 import {isGoogleWorkspaceSource} from './google-data-isolation.js';
 
+export function isChildAgent(agent){
+  const origin=agent?.session?.header?.origin;
+  return origin==='subagent'||origin==='side';
+}
+
 /** Read the committed official directory projection; header is only a compatibility fallback. */
 export function effectiveCwd(ctx,subject){
   const session=subject?.session??subject;
@@ -61,7 +66,7 @@ export function createCoordinator({ctx,service,owner,liveAgents,taskResults,read
     await Promise.allSettled([...handles].map(handle=>handle.dispose()));handles.clear();
   });
   const signalFor=signal=>AbortSignal.any([lifecycle.signal,...(lifecycleSignal?[lifecycleSignal]:[]),...(signal?[signal]:[])]);
-  const withinProject=(agent,project)=>project.sessionIds.includes(String(agent.id))&&effectiveCwd(ctx,agent)===project.root&&agent.session?.header?.origin!=='subagent';
+  const withinProject=(agent,project)=>project.sessionIds.includes(String(agent.id))&&effectiveCwd(ctx,agent)===project.root&&!isChildAgent(agent);
   const targetFor=(reference,meta)=>typeof meta?.resolveProject==='function'?meta.resolveProject(reference):service.coordinationTarget(reference);
   const preAdmission=async meta=>{if(meta?.reviewOrigin){try{return await meta.authorizeAdmission()===true&&meta.authorizeAdmissionSync()===true;}catch{return false;}}if(typeof meta?.resolveProject!=='function')return true;try{return typeof meta.authorizeAdmission==='function'&&await meta.authorizeAdmission()===true&&typeof meta.authorizeAdmissionSync==='function'&&meta.authorizeAdmissionSync()===true;}catch{return false;}};
   async function trustedRoute(project,agent,trusted,signal,meta){
@@ -118,7 +123,7 @@ export function createCoordinator({ctx,service,owner,liveAgents,taskResults,read
     // Durable preparation and route checks yield; the final target gate is synchronous.
     let projectAllowed=false;
     try{projectAllowed=(typeof authorizeProjectSync==='function'?authorizeProjectSync:service.canCoordinate)?.({projectId:project.id,projectRoot:project.root,sessionId:String(target.id)})===true&&(authorizeAdmissionSync===undefined||typeof authorizeAdmissionSync==='function'&&authorizeAdmissionSync()===true);}catch{}
-    if(!projectAllowed||signal.aborted||effectiveCwd(ctx,target)!==project.root||target.session?.header?.origin==='subagent'||ctx.get('agents')?.get?.(String(target.id))!==target){
+    if(!projectAllowed||signal.aborted||effectiveCwd(ctx,target)!==project.root||isChildAgent(target)||ctx.get('agents')?.get?.(String(target.id))!==target){
       return rejectPrepared(blocked('目标会话或插件状态已变化，尚未提交任务。'));
     }
     if(target.status!=='idle'){
@@ -195,7 +200,7 @@ export function createCoordinator({ctx,service,owner,liveAgents,taskResults,read
       if(!await trustedRoute(project,agent,trusted,signal,meta))throw new Error('原微信绑定或项目目标已变化');
       const setup=async(agentCtx,restored)=>{
         signal.throwIfAborted();
-        if((ids.length&&String(restored?.id)!==ids[0])||effectiveCwd(ctx,restored)!==project.root||restored?.session?.header?.origin==='subagent')throw new Error('恢复的会话身份或目录与目标项目不一致');
+        if((ids.length&&String(restored?.id)!==ids[0])||effectiveCwd(ctx,restored)!==project.root||isChildAgent(restored))throw new Error('恢复的会话身份或目录与目标项目不一致');
         if(!await trustedRoute(project,agent,trusted,signal,meta))throw new Error('原微信绑定或项目目标已变化');
         if(!await preAdmission(meta))throw new Error('原 Owner 请求或项目授权已变化');
         await setupAgent(agentCtx,restored);
@@ -215,7 +220,7 @@ export function createCoordinator({ctx,service,owner,liveAgents,taskResults,read
         handle={agent:createdAgent,dispose:async()=>{}};
       }
       handles.add(handle);signal.throwIfAborted();
-      if(!handle?.agent||String(handle.agent.id)!==String(ids[0]??handle.agent.id)||effectiveCwd(ctx,handle.agent)!==project.root||handle.agent.session?.header?.origin==='subagent')throw new Error('恢复后的会话目录或身份与目标项目不一致');
+      if(!handle?.agent||String(handle.agent.id)!==String(ids[0]??handle.agent.id)||effectiveCwd(ctx,handle.agent)!==project.root||isChildAgent(handle.agent))throw new Error('恢复后的会话目录或身份与目标项目不一致');
       if(!await trustedRoute(project,agent,trusted,signal,meta))throw new Error('原微信绑定或项目目标已变化，未提交任务');
       // A trusted restore is already a member; re-watching could undo a concurrent unwatch.
       if(!trusted&&!meta.resolveProject&&!meta.reviewOrigin)await service.act(owner(agent),{action:'watch',project:project.root});

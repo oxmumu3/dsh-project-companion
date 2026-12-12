@@ -94,7 +94,12 @@ function readOperationId(value) {
   return value;
 }
 
+// This distribution has no hardware gateway. A local status read must
+// distinguish that from a broken bridge without opening another listener.
+const LOCAL_HARDWARE_STATUS = new Set(['/api/tab5/status', '/api/smarthome/status']);
+
 const LOOPBACK_ONLY_ROUTES = new Set([
+  ...LOCAL_HARDWARE_STATUS,
   '/api/mcp/device-call',
   '/api/butler/tool',
   '/api/inbox/push',
@@ -712,6 +717,11 @@ export function createDotMobileServer({
       // Require Bearer token for all routes below
       if (!isAuthorized(req, urlObj)) {
         sendJson(res, 401, { ok: false, error: '凭证已失效，请在「连接」页重新配对电脑' });
+        return;
+      }
+
+      if (req.method === 'GET' && LOCAL_HARDWARE_STATUS.has(pathname)) {
+        sendJson(res, 200, { ok: true, supported: false, enabled: false, reason: 'not_included' });
         return;
       }
 

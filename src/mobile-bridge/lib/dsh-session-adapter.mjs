@@ -22,6 +22,7 @@ const SESSION_ORIGINS = ['user', 'proactive_prebake', 'adopted_prebake'];
 const STAGE4_PROFILE_FIELDS = ['stage4Memory', 'proactiveSettings'];
 const stringWithin = (value, max) => typeof value === 'string' && value.length <= max;
 const validId = value => stringWithin(value, 200) && value.length > 0 && !/[\u0000-\u001f\u007f]/.test(value);
+const childSession = header => header.origin === 'subagent' || header.origin === 'side';
 const familySession = id => /^family[_-]/.test(id);
 const butlerSession = id => typeof id === 'string' && id.startsWith('dot-butler-');
 const hiddenInternalSession = id => familySession(id) || butlerSession(id);
@@ -522,7 +523,7 @@ export function createDshSessionAdapter({
     if (!validId(id) || familySession(id)) return null;
     for (const dir of index().get(sessionSegment(id)) ?? []) {
       const native = findLog(home, dir, 4);
-      if (native?.header.id === id && native.header.origin !== 'subagent') return { dir, native };
+      if (native?.header.id === id && !childSession(native.header)) return { dir, native };
     }
     return null;
   }
@@ -537,7 +538,7 @@ export function createDshSessionAdapter({
       const found = statFindEntry(dir);
       const native = found?.native ?? null;
       if (!native || native.header.id !== row.sessionId) continue;
-      if (native.header.origin === 'subagent') return null;
+      if (childSession(native.header)) return null;
       if (local ? native.header.cwd !== undefined : !workspaceFor(native.header.cwd, [workspace])) continue;
       return { dir, native: found.native, parsed: found?.parsed ?? null, pending: found?.pending ?? null, workspace };
     }
@@ -1238,7 +1239,7 @@ export function createDshSessionAdapter({
     if (!entry?.native) return null;
     const id = entry.native.header.id;
     const isButler = Boolean(butlerSessionId && id === butlerSessionId);
-    if (familySession(id) || entry.native.header.origin === 'subagent') return null;
+    if (familySession(id) || childSession(entry.native.header)) return null;
     if (butlerSession(id) && !isButler) return null;
 
     const effectiveContextMode = contextMode ?? getContextMode();
@@ -1393,7 +1394,7 @@ export function createDshSessionAdapter({
     const now = nowIso();
     for (const dir of index().get(sessionSegment(id)) ?? []) {
       const entry = statFindEntry(dir);
-      if (entry?.native.header.id !== id || entry.native.header.origin === 'subagent') continue;
+      if (entry?.native.header.id !== id || childSession(entry.native.header)) continue;
       const projected = projectRawEntry(dir, entry, row, workspaces, now, { butlerSessionId, includeMessages: true });
       if (!projected) return null;
       return prebake ? { ...projected, origin: prebake.origin, prebakeTrigger: prebake.prebakeTrigger } : projected;

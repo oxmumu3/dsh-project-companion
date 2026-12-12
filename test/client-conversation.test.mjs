@@ -35,9 +35,9 @@ test('native readiness or mismatched binding failure releases unusable reference
 test('uncertain native release fails closed and cannot mount a second editor',async()=>{
  assert.equal(typeof create,'function');const f=fixture(),original=f.ctx.sessions.retain;f.ctx.sessions.retain=(...args)=>{const ref=original(...args);return{...ref,release(){throw Error('uncertain');}};};const c=create(f.ctx);await c.acquire('home',target);c.release('home');await assert.rejects(c.acquire('overlay',{sessionId:'second-native'}));assert.equal(c.getSnapshot().closed,true);assert.equal(f.retained.length,1);c.close();
 });
-test('native identity validation rejects Family carriers, subagents and malformed targets',async()=>{
+test('native identity validation rejects Family carriers, subagents, side conversations and malformed targets',async()=>{
  assert.equal(typeof create,'function');const f=fixture(),c=create(f.ctx);for(const id of ['family_owner','family-no-legacy','',null,'../../private','x'.repeat(201)])await assert.rejects(c.acquire('home',{sessionId:id}));assert.equal(f.retained.length,0);
- f.rows.get(target.sessionId).origin='subagent';assert.equal(await c.resolve(target),null);await assert.rejects(c.acquire('home',target));assert.equal(f.retained.length,0);
+ for(const origin of ['subagent','side']){f.rows.get(target.sessionId).origin=origin;assert.equal(await c.resolve(target),null);await assert.rejects(c.acquire('home',target));assert.equal(f.retained.length,0);}
 });
 test('unmarked legacy pointer is only a metadata candidate and never restored or retained',async()=>{
  assert.equal(typeof create,'function');const f=fixture();f.setSelection({...f.selection,value:{desktopConversationSessionId:target.sessionId,desktopConversationSelectionVersion:0}});const c=create(f.ctx);assert.equal(await c.restore(),null);assert.deepEqual(await c.candidate(),target);assert.equal(f.retained.length,0);assert.equal(f.creates,0);assert.equal(f.selection.value.desktopConversationSelectionVersion,0);

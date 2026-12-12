@@ -11,7 +11,7 @@ import {createService,parseCommand} from './src/service.js';
 import {registerGuidance} from './src/guidance.js';
 import {normalizeSurfaceAction,LOOK_VIEWS,MANAGE_OPS,SURFACE_COPY} from './src/action-surface.js';
 import {createWechatRecoveryGuard} from './src/wechat-recovery.js';
-import {createCoordinator,effectiveCwd} from './src/coordination.js';
+import {createCoordinator,effectiveCwd,isChildAgent} from './src/coordination.js';
 import {createFamilyProjectAdmission} from './src/family-project-admission.js';
 import {createTaskResults,taskResultsRowSchema} from './src/task-results.js';
 import {readWechatBinding,readWechatRoute,readWechatSetup} from './src/wechat-route.js';
@@ -1623,7 +1623,7 @@ export async function installCompanion(ctx,options={}){
     owner(ctx,agent);
     const project=await service.coordinationTarget(projectId);
     if(!project)throw new Error('Target must be a watched projectId; use /companion list');
-    const live=liveAgents(ctx).filter(target=>project.sessionIds.includes(String(target.id))&&effectiveCwd(ctx,target)===project.root&&target.session?.header?.origin!=='subagent');
+    const live=liveAgents(ctx).filter(target=>project.sessionIds.includes(String(target.id))&&effectiveCwd(ctx,target)===project.root&&!isChildAgent(target));
     const idle=live.filter(target=>target.status==='idle');
     const current=idle.find(target=>target.id===agent.id);
     if(!current&&idle.length>1)return{text:`ambiguous: ${project.id}; idle sessions ${idle.map(target=>target.id).join(', ')}。未提交任务；请用 bridge /s 选择目标会话后重试。`};

@@ -12,3 +12,18 @@ test('host engine acceptance cannot hide an incompatible required peer',()=>{con
 test('widening only host and peers cannot omit the corresponding matrix run',()=>{const changed=structuredClone(metadata);changed.engines.dsh+=' || 0.2.1-rc.6';for(const name of Object.keys(changed.peerDependencies))if(name.startsWith('@deepseek-ai/dsh-'))changed.peerDependencies[name]+=' || 0.2.1-rc.6';assert.throws(()=>validateCompatibility(changed,'0.2.1-rc.6'));});
 test('a missing required peer or duplicate matrix entry cannot create a green gate',()=>{const changed=structuredClone(metadata);delete changed.peerDependencies['@deepseek-ai/dsh-agent'];assert.throws(()=>validateCompatibility(changed,'0.2.1-rc.4'));assert.throws(()=>validateCompatibility(metadata,'0.2.1-rc.4',['0.2.1-rc.4','0.2.1-rc.4']));});
 test('CI consumes the same version manifest as the compatibility validator',async()=>{const workflow=await readFile(new URL('../.github/workflows/sdk-compatibility.yml',import.meta.url),'utf8');assert.match(workflow,/node scripts\/compatibility\.mjs --matrix/);assert.match(workflow,/fromJSON\(needs\.latest-official\.outputs\.matrix\)/);});
+
+test('desktop 0.3.0 RC1 runs its native and PTC registry on the released Cordis ABI', async () => {
+  const { planSdk } = await import('../scripts/ci-sdk.mjs');
+  const sdk = '0.3.0-rc.1';
+  const { dependencies, compatibilityOverride } = await planSdk(['--sdk', sdk, '--plan']);
+  assert.equal(compatibilityOverride, false);
+  assert.equal(dependencies['@deepseek-ai/cordis'], '4.2.0');
+  assert.equal(dependencies['@deepseek-ai/schemastery'], '3.20.0');
+  assert.ok(metadata.peerDependencies['@deepseek-ai/schemastery'].split(' || ').includes('3.20.0'));
+  for (const name of ['dsh-tool-registry-native', 'dsh-tool-registry-ptc', 'dsh-session-projection']) {
+    assert.equal(dependencies['@deepseek-ai/' + name], sdk);
+  }
+  assert.throws(() => validateCompatibility(metadata, '0.3.0-alpha.1'));
+  assert.throws(() => validateCompatibility(metadata, '0.3.0-rc.2'));
+});

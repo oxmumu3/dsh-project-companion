@@ -8,7 +8,8 @@ export const MAX_INBOX_ATTACHMENT_BYTES = 200 * 1024 * 1024;
 export const MAX_UPLOAD_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 export const MAX_INBOX_ATTACHMENTS = 20;
 export const ATTACHMENT_FILE_RE = /^att-[A-Za-z0-9_-]+\.([a-z0-9]{1,12})$/i;
-const LOCAL_READ_CHUNK_BYTES = 64 * 1024;
+const LOCAL_READ_CHUNK_BYTES = 256 * 1024;
+const INBOX_COPY_SLICE_BYTES = 2 * 1024 * 1024;
 
 /**
  * Opens a regular non-symlink file using O_NOFOLLOW and verifies post-open
@@ -202,7 +203,29 @@ export function sanitizeDisplayName(rawName, fallbackExt = 'bin') {
  * Copy a local host file into <stateDir>/attachments/ with 0600 permissions
  * and return sanitized attachment metadata containing zero host paths.
  */
-export function ingestLocalAttachment({
+export function ingestLocalAttachment(options) {
+  const copy = copyLocalAttachment(options);
+  let step = copy.next();
+  while (!step.done) step = copy.next();
+  return step.value;
+}
+
+// The bridge must keep serving other requests and SSE while importing a large file.
+// Reuse the sync API's verified descriptors, cleanup and byte limits across yields.
+export async function ingestLocalAttachmentAsync(options) {
+  const copy = copyLocalAttachment(options);
+  try {
+    for (;;) {
+      const step = copy.next();
+      if (step.done) return step.value;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  } finally {
+    copy.return();
+  }
+}
+
+function* copyLocalAttachment({
   stateDir,
   filePath,
   displayName = '',
@@ -216,16 +239,6 @@ export function ingestLocalAttachment({
   if (!rawPath) throw new Error('附件文件路径不能为空');
   const resolvedSource = path.resolve(rawPath);
 
-  let opened;
-  try {
-    opened = openVerifiedRegularFileSync(resolvedSource, { maxBytes: MAX_INBOX_ATTACHMENT_BYTES });
-  } catch (err) {
-    if (err?.code === 'ENOENT') {
-      throw new Error(`附件文件不存在: ${path.basename(resolvedSource)}`);
-    }
-    throw err;
-  }
-
   const classified = classifyMediaFile(displayName || resolvedSource, kind, mimeType);
   const safeDisplayName = sanitizeDisplayName(displayName || path.basename(resolvedSource), classified.ext);
   const id = `att-${crypto.randomUUID()}`;
@@ -237,9 +250,20 @@ export function ingestLocalAttachment({
   const tmpPath = path.join(attachmentsDir, `.tmp-${crypto.randomUUID()}.${classified.ext}`);
   let copiedBytes = 0;
   let outFd;
+  let sinceYield = 0;
+  let opened;
+  try {
+    opened = openVerifiedRegularFileSync(resolvedSource, { maxBytes: MAX_INBOX_ATTACHMENT_BYTES });
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      throw new Error(`附件文件不存在: ${path.basename(resolvedSource)}`);
+    }
+    throw err;
+  }
+
   try {
     outFd = fs.openSync(tmpPath, 'wx', 0o600);
-    const chunkBuf = Buffer.allocUnsafe(Math.min(LOCAL_READ_CHUNK_BYTES, MAX_INBOX_ATTACHMENT_BYTES));
+    const chunkBuf = Buffer.allocUnsafe(Math.min(LOCAL_READ_CHUNK_BYTES, opened.stat.size));
     for (;;) {
       const bytesRead = fs.readSync(opened.fd, chunkBuf, 0, chunkBuf.length, null);
       if (bytesRead <= 0) break;
@@ -247,10 +271,25 @@ export function ingestLocalAttachment({
       if (copiedBytes > MAX_INBOX_ATTACHMENT_BYTES) {
         throw new Error(`单个附件需小于 200MB（当前 ${Math.round(copiedBytes / (1024 * 1024))}MB）`);
       }
+      if (copiedBytes > opened.stat.size) {
+        throw new Error('附件复制时发生变化，请等文件保存完成后重试');
+      }
       let offset = 0;
       while (offset < bytesRead) {
-        offset += fs.writeSync(outFd, chunkBuf, offset, bytesRead - offset);
+        const written = fs.writeSync(outFd, chunkBuf, offset, bytesRead - offset);
+        if (written <= 0) throw new Error('附件写入失败');
+        offset += written;
       }
+      sinceYield += bytesRead;
+      if (sinceYield >= INBOX_COPY_SLICE_BYTES && copiedBytes < opened.stat.size) {
+        sinceYield = 0;
+        yield;
+      }
+    }
+    const current = fs.fstatSync(opened.fd);
+    if (copiedBytes !== opened.stat.size || current.size !== opened.stat.size
+        || current.mtimeMs !== opened.stat.mtimeMs || current.ctimeMs !== opened.stat.ctimeMs) {
+      throw new Error('附件复制时发生变化，请等文件保存完成后重试');
     }
     if (copiedBytes <= 0) {
       throw new Error(`附件文件为空: ${path.basename(resolvedSource)}`);
@@ -284,7 +323,12 @@ export function ingestLocalAttachment({
     ...(cleanSourceTag ? { sourceTag: cleanSourceTag } : {}),
     createdAt,
   };
-  publishPrivateFile(stateDir, `${absPath}.meta.json`, JSON.stringify(meta, null, 2));
+  try {
+    publishPrivateFile(stateDir, `${absPath}.meta.json`, JSON.stringify(meta, null, 2));
+  } catch (err) {
+    removeAttachmentFiles(stateDir, fileName);
+    throw err;
+  }
 
   return {
     id,
@@ -554,6 +598,61 @@ export function resolveAttachmentForStreaming(stateDir, rawFileName) {
     kind: typeof meta?.kind === 'string' && VALID_KINDS.has(meta.kind) ? meta.kind : fallback.kind,
     sizeBytes: lstat.size,
   };
+}
+
+// Only possible retries pay for a comparison. Never depend on a filename or length alone.
+export async function sameInboxAttachment(stateDir, previous, next, comparedFiles) {
+  if (!previous || !next) return false;
+  for (const key of ['displayName', 'kind', 'mimeType', 'sizeBytes', 'durationSec', 'sourceTag']) {
+    if (previous[key] !== next[key]) return false;
+  }
+  if (previous.previewUrl === next.previewUrl) return true;
+
+  const opened = [];
+  try {
+    for (const item of [previous, next]) {
+      if (item.previewUrl !== '/api/attachments/' + item.fileName) return false;
+      const stored = resolveAttachmentForStreaming(stateDir, item.fileName);
+      if (!stored || stored.sizeBytes !== item.sizeBytes) return false;
+      const input = openVerifiedRegularFileSync(stored.absPath, {
+        withinDir: stored.attachmentsDir, requireSingleLink: true, maxBytes: MAX_INBOX_ATTACHMENT_BYTES,
+      });
+      opened.push(input);
+      if (input.stat.size !== item.sizeBytes) return false;
+    }
+    const size = next.sizeBytes;
+    const buffers = opened.map(() => Buffer.allocUnsafe(Math.min(size, LOCAL_READ_CHUNK_BYTES)));
+    for (let pos = 0; pos < size;) {
+      const length = Math.min(size - pos, buffers[0].length);
+      for (let k = 0; k < 2; k++) {
+        if (fs.readSync(opened[k].fd, buffers[k], 0, length, pos) !== length) return false;
+      }
+      if (buffers[0].compare(buffers[1], 0, length, 0, length) !== 0) return false;
+      pos += length;
+      if (pos < size && (2 * pos) % INBOX_COPY_SLICE_BYTES === 0) {
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    }
+    for (const { stat, realPath } of opened) comparedFiles.push({ stat, realPath });
+    return true;
+  } catch {
+    // A missing, changed or unreadable old copy must not hide a new delivery.
+    return false;
+  } finally {
+    for (const { fd } of opened) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+// Earlier gallery items may have disappeared while later ones were compared.
+// Revalidate the entire group in the same turn as the deduplication decision.
+export function comparedFilesUnchanged(comparedFiles) {
+  return comparedFiles.every(({ stat, realPath }) => {
+    const end = readOptional(() => fs.lstatSync(realPath));
+    return end?.isFile() && end.nlink === 1 && end.dev === stat.dev && end.ino === stat.ino
+      && end.size === stat.size && end.mtimeMs === stat.mtimeMs && end.ctimeMs === stat.ctimeMs;
+  });
 }
 
 /**

@@ -12,7 +12,22 @@ import CommandRuntime from '@deepseek-ai/dsh-commands';
 import Storage from '@deepseek-ai/dsh-storage';
 import * as JsonStorage from '@deepseek-ai/dsh-storage-json';
 import * as StorageDomain from '@deepseek-ai/dsh-storage-domain';
-import SessionStore, {SessionId} from '@deepseek-ai/dsh-session';
+import * as Sessions from '@deepseek-ai/dsh-session';
+const {SessionId} = Sessions;
+const SessionStore = Sessions.default ?? (await import('@deepseek-ai/dsh-session-store')).default;
+const ArrayData = Sessions.default ? null : (await import('@deepseek-ai/dsh-session-data')).ArraySessionData;
+
+function createTestSession(ctx, id, {meta}) {
+  if (typeof ctx.sessions.create === 'function') return ctx.sessions.create(id, {meta});
+  const header = Sessions.buildSessionHeader(id, meta);
+  const log = Sessions.checkSessionLog(id, header, undefined, undefined, 'snapshot');
+  const data = new ArrayData(log, ctx.sessionData);
+  const session = ctx.sessions.prepare(data, {mode: 'create'});
+  const detach = ctx.sessions.enter(session);
+  ctx.effect(() => detach);
+  ctx.sessions.announce(session);
+  return session;
+}
 import {createUserMessage} from '@deepseek-ai/dsh-llm';
 import {createScope,scopeTarget} from '@deepseek-ai/dsh-scope';
 import {executeHostTool} from '../src/host-tool-call.js';
@@ -21,9 +36,10 @@ const toolSchemas=(tools,agent)=>typeof tools.schemas==='function'?tools.schemas
 
 test('host integration runs against the selected verified official SDK packages',()=>{
   const sdk=process.env.DSH_TEST_SDK_VERSION??'0.2.1-rc.3';
-  const usesToolRegistry=sdk.startsWith('0.2.3-')&&sdk!=='0.2.3-alpha.1'&&sdk!=='0.2.3-alpha.2';
-  const cordis=usesToolRegistry?'4.2.0-alpha.2':sdk.startsWith('0.2.3-')?'4.2.0-alpha.1':sdk.startsWith('0.2.2-rc.')?'4.1.0':sdk.startsWith('0.2.1-')?'4.0.5':'4.0.4';
-  assert.ok(['0.2.0-rc.2','0.2.1-rc.2','0.2.1-rc.3','0.2.1-rc.4','0.2.1-rc.5','0.2.2-rc.1','0.2.2-rc.2','0.2.2-rc.3','0.2.2-rc.4','0.2.2-rc.5','0.2.3-alpha.2','0.2.3-alpha.3'].includes(sdk),'unsupported test SDK version');
+  const rc030=sdk==='0.3.0-rc.1';
+  const usesToolRegistry=rc030||sdk==='0.2.3-alpha.3';
+  const cordis=rc030?'4.2.0':usesToolRegistry?'4.2.0-alpha.2':sdk.startsWith('0.2.3-')?'4.2.0-alpha.1':sdk.startsWith('0.2.2-rc.')?'4.1.0':sdk.startsWith('0.2.1-')?'4.0.5':'4.0.4';
+  assert.ok(['0.2.0-rc.2','0.2.1-rc.2','0.2.1-rc.3','0.2.1-rc.4','0.2.1-rc.5','0.2.2-rc.1','0.2.2-rc.2','0.2.2-rc.3','0.2.2-rc.4','0.2.2-rc.5','0.2.3-alpha.2','0.2.3-alpha.3','0.3.0-rc.1'].includes(sdk),'unsupported test SDK version');
   const require=createRequire(import.meta.url);
   assert.equal(require('@deepseek-ai/cordis/package.json').version,cordis);
   for(const name of ['agent','tools','commands','storage-domain','session','llm','system-prompt','storage','storage-json'])assert.equal(require(`@deepseek-ai/dsh-${name}/package.json`).version,sdk,name);
@@ -37,7 +53,11 @@ async function openHost(t, options={}){
   await writeFile(join(workspace,'README.md'),'SYNTHETIC host project source');
   const ctx=new Context();let adapter;const live=new Map();const sent=[];const accepted=[];
   let now=new Date('2026-10-18T15:00:00Z');let timer;let timerStarts=0;let timerStops=0;let intervalMs;
-  if(SystemPrompt.inject?.includes('sessionProjections')){const {SessionProjectionRegistry}=await import('@deepseek-ai/dsh-session-projection');await ctx.plugin(SessionProjectionRegistry);}
+  if(SystemPrompt.inject?.includes('sessionProjections')){const {SessionProjectionRegistry}=await import('@deepseek-ai/dsh-session-projection');if (SessionProjectionRegistry.inject?.includes('sessionData')) {
+      const { default: SessionData } = await import('@deepseek-ai/dsh-session-data-persisted');
+      await ctx.plugin(SessionData);
+    }
+    await ctx.plugin(SessionProjectionRegistry);}
   await ctx.plugin(SystemPrompt,{});
   const hasRoot=typeof ToolRuntime.prototype?.setRoot==='function';
   const batchTools=hasRoot||typeof ToolRuntime.prototype?.selectExecutor==='function';
@@ -62,7 +82,7 @@ async function openHost(t, options={}){
   if(options.familyBridge)ctx.provide('familyDotBridge',options.familyBridge);
   if(options.guardedBridge)ctx.provide('dotWechatGuarded',options.guardedBridge);
   const directories=new Map();ctx.provide('workingDirectory',{get:session=>directories.get(String(session.id))??session.header.cwd});
-  const session=ctx.sessions.create(SessionId('synthetic-owner'),{meta:{cwd:workspace}});
+  const session=createTestSession(ctx,SessionId('synthetic-owner'),{meta:{cwd:workspace}});
   const owner={id:session.id,session,ctx,status:'idle',followup:message=>accepted.push(message)};live.set(owner.id,owner);
   const disableWeChat=ctx.tools.register(defineTool({name:'send_wechat',description:'Synthetic queue only; no real network',parameters:{text:{type:'string',required:true}},output:{schema:{type:'object',additionalProperties:true},render:(_args,value)=>[{type:'text',text:JSON.stringify(value)}]},execute:(_args,execution)=>{sent.push(execution);return options.sendResponse?.(execution)??{ok:true,message:'queued synthetic message; not real WeChat'};}}));
   const lifecycle=await ctx.plugin({name:'synthetic-companion-mount',inject:['tools','commands','storageDomain','sessions','systemPrompt'],async apply(scope){adapter=await installCompanion(scope,{clock:()=>now,hostTimeZone:()=>options.hostTimeZone??'America/Mexico_City',...(options.family?{family:options.family}:{}),...(options.readBinding?{readBinding:options.readBinding}:{}),...(options.readSetup?{readSetup:options.readSetup}:{}),...(options.readNativeRoute?{readNativeRoute:options.readNativeRoute}:{}),...(options.news?{news:options.news}:{}),...(options.projectUpdates?{projectUpdates:options.projectUpdates}:{}),...(options.projectPulse?{projectPulse:options.projectPulse}:{}),...(options.pulseLedger?{pulseLedger:options.pulseLedger}:{}),...(options.personalReview?{personalReview:options.personalReview}:{}),...(options.dailyDigest?{dailyDigest:options.dailyDigest}:{}),...(options.context?{context:options.context}:{}),timers:{setInterval:(fn,ms)=>{intervalMs=ms;timer=fn;timerStarts++;return {unref(){}};},clearInterval:()=>{timer=undefined;timerStops++;}}});}});
@@ -101,7 +121,7 @@ test('a linked saved review can create one native session without watching a new
 });
 
 function addLive(h,id,cwd,{status='idle',origin}={}){
-  const session=h.ctx.sessions.create(SessionId(id),{meta:{cwd,...(origin?{origin}:{})}});
+  const session=createTestSession(h.ctx,SessionId(id),{meta:{cwd,...(origin?{origin}:{})}});
   const agent={id:session.id,session,ctx:h.ctx,status,followup:message=>{h.accepted.push(message);agent.status='running';}};
   h.live.set(id,agent);return agent;
 }
@@ -839,13 +859,13 @@ test('explicit continue command hands identified user content only to a watched 
 test('continue refuses ambiguous idle targets while preferring the calling watched session',async t=>{
   const h=await openHost(t);const watched=await h.tool({action:'watch'});
   for(const id of ['synthetic-other-a','synthetic-other-b']){
-    const session=h.ctx.sessions.create(SessionId(id),{meta:{cwd:h.owner.session.header.cwd}});
+    const session=createTestSession(h.ctx,SessionId(id),{meta:{cwd:h.owner.session.header.cwd}});
     h.live.set(id,{id:session.id,session,ctx:h.ctx,status:'idle',followup:message=>h.accepted.push(message)});
   }
   await h.command('watch');
   assert.match((await h.command(`continue ${watched.project.id} Explicit current task`)).text,/accepted/);
   h.live.delete(h.owner.id);
-  const otherSession=h.ctx.sessions.create(SessionId('synthetic-foreign-caller'),{meta:{cwd:h.root}});
+  const otherSession=createTestSession(h.ctx,SessionId('synthetic-foreign-caller'),{meta:{cwd:h.root}});
   const other={id:otherSession.id,session:otherSession,ctx:h.ctx,status:'idle'};
   const result=await h.command(`continue ${watched.project.id} Ambiguous must not submit`,other);
   assert.match(result.text,/ambiguous/);assert.match(result.text,/synthetic-other-a/);assert.equal(h.accepted.length,1);
@@ -1244,7 +1264,7 @@ test('digest tool: bound owner can read status, ordinary session cannot, manual 
  assert.equal(ownerView.view,'digest');
  const manual=await h.tool({action:'digest_run'});
  assert.equal(manual.code,'DIGEST_MANUAL_UI_ONLY');
- const otherSession=h.ctx.sessions.create(SessionId('ordinary-digest-session'),{meta:{cwd:h.root}});
+ const otherSession=createTestSession(h.ctx,SessionId('ordinary-digest-session'),{meta:{cwd:h.root}});
  const other={id:String(otherSession.id),session:otherSession,ctx:h.ctx,status:'idle'};
  h.live.set(other.id,other);
  const denied=await h.tool({action:'look',view:'digest'},other);

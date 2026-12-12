@@ -12,10 +12,11 @@ export function createDesktopConversationController(ctx) {
   const cancelled = () => Object.assign(new Error('对话入口已经关闭。'), {code:'desktop-conversation-cancelled'});
   const form = () => { try { return (ctx.configForms??ctx.get?.('configForms',false))?.get('project-companion'); } catch { return null; } };
   const readSelection = () => { try { const current=form()?.getSnapshot(); return current?.status==='ready'?current:null; } catch { return null; } };
-  const listedSubagent = id => { try { return ctx.sessions?.list?.getSnapshot()?.byId?.[id]?.origin === 'subagent'; } catch { return true; } };
+  const childOrigin = origin => origin === 'subagent' || origin === 'side';
+  const listedChild = id => { try { return childOrigin(ctx.sessions?.list?.getSnapshot()?.byId?.[id]?.origin); } catch { return true; } };
   const validBinding = life => {
     const binding=life.reference.binding;
-    if (binding?.sessionId!==life.id || typeof ctx.sessions?.binding==='function' && ctx.sessions.binding(life.id)!==binding || listedSubagent(life.id)) return false;
+    if (binding?.sessionId!==life.id || typeof ctx.sessions?.binding==='function' && ctx.sessions.binding(life.id)!==binding || listedChild(life.id)) return false;
     try { if (binding.session?.getSnapshot?.()?.subagent) return false; } catch { return false; }
     return true;
   };
@@ -30,7 +31,7 @@ export function createDesktopConversationController(ctx) {
     try {
       await ctx.sessions.refresh();
       const list=ctx.sessions.list.getSnapshot(),row=list?.byId?.[id];
-      return !closed && list?.phase==='ready' && Array.isArray(list.ids) && list.ids.includes(id) && row?.id===id && typeof row.cwd==='string' && row.cwd.startsWith('/') && row.origin!=='subagent';
+      return !closed && list?.phase==='ready' && Array.isArray(list.ids) && list.ids.includes(id) && row?.id===id && typeof row.cwd==='string' && row.cwd.startsWith('/') && !childOrigin(row.origin);
     } catch { return false; }
   };
   const pointer = async confirmed => {
@@ -43,7 +44,7 @@ export function createDesktopConversationController(ctx) {
     getSnapshot:()=>snapshot,
     subscribe(listener) { if (closed || typeof listener!=='function') return ()=>{}; listeners.add(listener); return ()=>listeners.delete(listener); },
     async acquire(owner,target) {
-      if (closed || !['string','symbol'].includes(typeof owner) || !owner || !nativeId(target?.sessionId) || listedSubagent(target.sessionId)) throw unavailable();
+      if (closed || !['string','symbol'].includes(typeof owner) || !owner || !nativeId(target?.sessionId) || listedChild(target.sessionId)) throw unavailable();
       if (held) throw Object.assign(new Error('对话已在另一处打开，请继续已有对话。'), {code:'desktop-conversation-held'});
       if (typeof ctx.sessions?.retain!=='function') throw unavailable();
       const lease={owner,target,life:null}; held=lease;

@@ -28,7 +28,11 @@ test('new Host uses exactly one call with original authority and requires an una
 
 test('exact official Host dispatcher preserves tool guards, cancellation, and one synthetic execution',async()=>{
  const execute=await api(),ctx=new Context();let bodies=0;
- if(SystemPrompt.inject?.includes('sessionProjections')){const {SessionProjectionRegistry}=await import('@deepseek-ai/dsh-session-projection');await ctx.plugin(SessionProjectionRegistry);}
+ if(SystemPrompt.inject?.includes('sessionProjections')){const {SessionProjectionRegistry}=await import('@deepseek-ai/dsh-session-projection');if (SessionProjectionRegistry.inject?.includes('sessionData')) {
+      const { default: SessionData } = await import('@deepseek-ai/dsh-session-data-persisted');
+      await ctx.plugin(SessionData);
+    }
+    await ctx.plugin(SessionProjectionRegistry);}
  await ctx.plugin(SystemPrompt,{});
  const hasRoot=typeof ToolRuntime.prototype?.setRoot==='function';
  const newSdk=hasRoot||typeof ToolRuntime.prototype?.selectExecutor==='function';
