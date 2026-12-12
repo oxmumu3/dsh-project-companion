@@ -354,10 +354,26 @@ export function createDotMobileServer({
 
   let serverStopped = false;
   let broadcastTimer = null;
+  let broadcastFailures = 0;
   const flushBroadcastSnapshot = () => {
     broadcastTimer = null;
     if (sseClients.size === 0 || serverStopped) return;
-    broadcastSseEvent('snapshot', store.getSnapshot({ deviceName: config.deviceName }));
+    // Timer callbacks run outside the HTTP error boundary. A file can disappear
+    // between directory enumeration and read, or serialization itself can fail.
+    try {
+      broadcastSseEvent('snapshot', store.getSnapshot({ deviceName: config.deviceName }));
+      broadcastFailures = 0;
+    } catch {
+      broadcastFailures += 1;
+      if (broadcastFailures === 1) console.warn('[dot] Snapshot broadcast failed, retrying');
+      if (broadcastFailures <= 3 && !broadcastTimer && !serverStopped && sseClients.size) {
+        broadcastTimer = setTimeout(flushBroadcastSnapshot, 200 * 2 ** (broadcastFailures - 1));
+        broadcastTimer.unref?.();
+      } else if (broadcastFailures > 3) {
+        console.warn('[dot] Snapshot retries exhausted, waiting for the next change');
+        broadcastFailures = 0;
+      }
+    }
   };
   const broadcastSnapshot = () => {
     if (sseClients.size === 0 || serverStopped) return;
