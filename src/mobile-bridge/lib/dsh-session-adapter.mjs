@@ -357,6 +357,24 @@ function memoryText(value, max = 500) {
     .replace(/\*\*([^*]+)\*\*/g, '$1').replace(/\x60([^\x60]+)\x60/g, '$1'), max);
 }
 
+// An iCloud open can wait for File Provider or a system authorization.
+// Never open these documents on the bridge event loop or on every SSE push.
+const cloudWorkspace = root => /\/Library\/(?:Mobile Documents|CloudStorage)(?:\/|$)/.test(root);
+async function cloudExperience(root) {
+  const parent = path.join(root, '.agent', 'memory');
+  if (await fs.promises.realpath(parent) !== parent) return null;
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+  const handle = await fs.promises.open(path.join(parent, 'experience.md'), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.nlink !== 1 || info.size > 1024 * 1024 ||
+        await fs.promises.realpath(parent) !== parent) return null;
+    return { bytes: await handle.readFile(), mtimeMs: info.mtimeMs };
+  } finally {
+    await handle.close();
+  }
+}
+
 function experienceEntries(text, fallbackAt) {
   const metadata = ['id', '标识', 'created', 'updatedat', 'last_hit', '更新日期', 'tags', 'hit_count', 'promoted'];
   const effects = ['effect', '效果', '生效', '如何生效'];
@@ -912,20 +930,55 @@ export function createDshSessionAdapter({
     domain.write(next);
     return after;
   }
+  const experienceCache = new Map();
+  const experienceListeners = new Set();
+  const grantKey = grant => JSON.stringify([grant.root, grant.workspaceId, grant.id, grant.grantedAt, grant.label]);
+  let refreshQueue = Promise.resolve();
+  function projectExperience(grant, content, now) {
+    if (!content) return [];
+    const at = isoDate(content.mtimeMs, now);
+    const workspace = memoryText(grant.label, 80) || path.basename(grant.root);
+    return experienceEntries(content.bytes.toString('utf8'), at).map(entry => ({
+      id: 'workspace-' + digest([grant.id ?? grant.workspaceId, entry.key]).slice(0, 32), text: entry.text, active: true,
+      category: 'context', sourceKind: 'workspace',
+      provenance: '来自 ' + workspace + ' · .agent/memory/experience.md',
+      effect: entry.effect || '作为工作区经验参考', updatedAt: entry.at,
+    }));
+  }
   function experience(workspaces, now) {
-    return workspaces.flatMap(grant => readOptional(() => {
-      const file = path.join(grant.root, '.agent', 'memory', 'experience.md');
-      const content = readOwnedFile(grant.root, file, 1024 * 1024);
-      if (!content) return [];
-      const at = isoDate(content.mtimeMs, now);
-      const workspace = memoryText(grant.label, 80) || path.basename(grant.root);
-      return experienceEntries(content.bytes.toString('utf8'), at).map(entry => ({
-        id: 'workspace-' + digest([grant.id ?? grant.workspaceId, entry.key]).slice(0, 32), text: entry.text, active: true,
-        category: 'context', sourceKind: 'workspace',
-        provenance: '来自 ' + workspace + ' · .agent/memory/experience.md',
-        effect: entry.effect || '作为工作区经验参考', updatedAt: entry.at,
-      }));
-    }, []));
+    const active = new Set(workspaces.map(grantKey));
+    for (const key of experienceCache.keys()) {
+      if (!active.has(key)) experienceCache.delete(key);
+    }
+    return workspaces.flatMap(grant => {
+      if (!cloudWorkspace(grant.root)) {
+        const file = path.join(grant.root, '.agent', 'memory', 'experience.md');
+        return readOptional(() => projectExperience(grant, readOwnedFile(grant.root, file, 1024 * 1024), now), []);
+      }
+      const key = grantKey(grant);
+      const entry = experienceCache.get(key) ?? { rows: [], due: 0 };
+      if (Date.parse(now) >= entry.due) {
+        entry.due = Infinity;
+        experienceCache.set(key, entry);
+        // One outstanding filesystem request across all grants. A stalled
+        // provider must not exhaust the host's shared libuv thread pool.
+        const current = () => experienceCache.get(key) === entry &&
+          getContextMode() !== 'curated_only' && grants().some(g => grantKey(g) === key);
+        refreshQueue = refreshQueue.then(async () => {
+          if (!current()) return;
+          let rows = [];
+          try {
+            rows = projectExperience(grant, await cloudExperience(grant.root), now);
+          } catch (error) {
+            if (['EINTR', 'ETIMEDOUT', 'EAGAIN', 'EBUSY'].includes(error.code)) return;
+          }
+          if (!current() || JSON.stringify(rows) === JSON.stringify(entry.rows)) return;
+          entry.rows = rows;
+          for (const notify of experienceListeners) Promise.resolve(notify()).catch(() => {});
+        }).catch(() => {}).finally(() => { entry.due = Date.parse(nowIso()) + 60_000; });
+      }
+      return entry.rows;
+    });
   }
   function baseMemoryItems(now, profile = readOptional(() => memoryProfile().row, emptyProfile())) {
     const curated = getContextMode() === 'curated_only';
@@ -942,7 +995,7 @@ export function createDshSessionAdapter({
         provenance: item.provenance ?? (item.source === 'desktop' ? '个人随记' : item.source === 'wechat' ? '来自微信对话' : '来自对话'),
         effect: item.effect ?? '为相关对话提供背景', updatedAt: isoDate(item.updatedAt, now),
       })),
-      ...(curated ? [] : experience(grants(), now)),
+      ...experience(curated ? [] : grants(), now),
       ...(Array.isArray(flomo) ? flomo : []).filter(item => validId(item?.id) && typeof item.text === 'string' && item.text.trim())
         .map(item => ({
           id: 'flomo-' + digest([item.id]).slice(0, 32), text: item.text, active: item.active !== false, category: 'note',
@@ -1122,11 +1175,16 @@ export function createDshSessionAdapter({
   function watch(callback) {
     const files = [LEDGER, PROFILE, PROACTIVE, 'project_companion_workspace_access', 'workspace']
       .map(name => path.join(stores, name + '.json'));
-    return watchStorage(home, [sessionRoot, ...files], (...args) => {
+    const stop = watchStorage(home, [sessionRoot, ...files], (...args) => {
       // Do not wipe rawProjectionCache/realDirCache across all untouched sessions on every file event:
       // statFindEntry checks ino/ctimeMs/mtimeMs/size and projectRawEntry checks filePath/mtimeMs/size/metaStatKey/rowKey/workspaceSig/contextMode/docKey.
       return callback(...args);
-    }, () => grants().map(grant => path.join(grant.root, '.agent', 'memory', 'experience.md')));
+    }, () => grants().filter(g => !cloudWorkspace(g.root)).map(grant => path.join(grant.root, '.agent', 'memory', 'experience.md')));
+    experienceListeners.add(callback);
+    return () => {
+      experienceListeners.delete(callback);
+      stop();
+    };
   }
   function ensureButlerSession(id, cwd) {
     if (!validId(id) || !butlerSession(id)) throw storageError('SESSION_INVALID', '管家会话编号无效');
