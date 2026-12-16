@@ -36,10 +36,11 @@ const toolSchemas=(tools,agent)=>typeof tools.schemas==='function'?tools.schemas
 
 test('host integration runs against the selected verified official SDK packages',()=>{
   const sdk=process.env.DSH_TEST_SDK_VERSION??'0.2.1-rc.3';
-  const rc030=sdk==='0.3.0-rc.1'||sdk==='0.3.0-rc.2';
+  const rc030=sdk.startsWith('0.3.');
+  const rc030Rc3Plus=rc030&&sdk!=='0.3.0-rc.1'&&sdk!=='0.3.0-rc.2';
   const usesToolRegistry=rc030||sdk==='0.2.3-alpha.3';
-  const cordis=rc030?'4.2.0':usesToolRegistry?'4.2.0-alpha.2':sdk.startsWith('0.2.3-')?'4.2.0-alpha.1':sdk.startsWith('0.2.2-rc.')?'4.1.0':sdk.startsWith('0.2.1-')?'4.0.5':'4.0.4';
-  assert.ok(['0.2.0-rc.2','0.2.1-rc.2','0.2.1-rc.3','0.2.1-rc.4','0.2.1-rc.5','0.2.2-rc.1','0.2.2-rc.2','0.2.2-rc.3','0.2.2-rc.4','0.2.2-rc.5','0.2.3-alpha.2','0.2.3-alpha.3','0.3.0-rc.1','0.3.0-rc.2'].includes(sdk),'unsupported test SDK version');
+  const cordis=rc030Rc3Plus?'4.2.1':rc030?'4.2.0':usesToolRegistry?'4.2.0-alpha.2':sdk.startsWith('0.2.3-')?'4.2.0-alpha.1':sdk.startsWith('0.2.2-rc.')?'4.1.0':sdk.startsWith('0.2.1-')?'4.0.5':'4.0.4';
+  assert.ok(['0.2.0-rc.2','0.2.1-rc.2','0.2.1-rc.3','0.2.1-rc.4','0.2.1-rc.5','0.2.2-rc.1','0.2.2-rc.2','0.2.2-rc.3','0.2.2-rc.4','0.2.2-rc.5','0.2.3-alpha.2','0.2.3-alpha.3','0.3.0-rc.1','0.3.0-rc.2','0.3.0-rc.3'].includes(sdk),'unsupported test SDK version');
   const require=createRequire(import.meta.url);
   assert.equal(require('@deepseek-ai/cordis/package.json').version,cordis);
   for(const name of ['agent','tools','commands','storage-domain','session','llm','system-prompt','storage','storage-json'])assert.equal(require(`@deepseek-ai/dsh-${name}/package.json`).version,sdk,name);

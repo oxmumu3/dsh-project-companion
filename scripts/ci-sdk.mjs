@@ -17,10 +17,11 @@ export async function planSdk(args) {
   const esbuildVersion = lock.packages?.['node_modules/esbuild']?.version;
   if (!/^\d+\.\d+\.\d+$/.test(esbuildVersion ?? '')) throw Error('Missing locked esbuild version');
   dependencies.esbuild = esbuildVersion;
-  const rc030 = sdk === '0.3.0-rc.1' || sdk === '0.3.0-rc.2';
+  const rc030 = sdk.startsWith('0.3.');
+  const rc030Rc3Plus = rc030 && sdk !== '0.3.0-rc.1' && sdk !== '0.3.0-rc.2';
   const usesToolRegistry = rc030 || sdk === '0.2.3-alpha.3';
-  dependencies['@deepseek-ai/cordis'] = rc030 ? '4.2.0' : usesToolRegistry ? '4.2.0-alpha.2' : sdk.startsWith('0.2.3-') ? '4.2.0-alpha.1' : sdk.startsWith('0.2.2-rc.') ? '4.1.0' : sdk === '0.2.0-rc.2' ? '4.0.4' : '4.0.5';
-  dependencies['@deepseek-ai/schemastery'] = rc030 ? '3.20.0' : usesToolRegistry ? '3.20.0-alpha.2' : sdk.startsWith('0.2.3-') ? '3.20.0-alpha.1' : sdk.startsWith('0.2.2-rc.') ? '3.19.0' : sdk === '0.2.0-rc.2' ? '3.18.4' : '3.18.5';
+  dependencies['@deepseek-ai/cordis'] = rc030Rc3Plus ? '4.2.1' : rc030 ? '4.2.0' : usesToolRegistry ? '4.2.0-alpha.2' : sdk.startsWith('0.2.3-') ? '4.2.0-alpha.1' : sdk.startsWith('0.2.2-rc.') ? '4.1.0' : sdk === '0.2.0-rc.2' ? '4.0.4' : '4.0.5';
+  dependencies['@deepseek-ai/schemastery'] = rc030Rc3Plus ? '3.20.1' : rc030 ? '3.20.0' : usesToolRegistry ? '3.20.0-alpha.2' : sdk.startsWith('0.2.3-') ? '3.20.0-alpha.1' : sdk.startsWith('0.2.2-rc.') ? '3.19.0' : sdk === '0.2.0-rc.2' ? '3.18.4' : '3.18.5';
   for (const name of Object.keys(dependencies)) if (name.startsWith('@deepseek-ai/dsh-')) dependencies[name] = sdk;
   for (const name of Object.keys(metadata.peerDependencies ?? {})) if (name.startsWith('@deepseek-ai/dsh-')) dependencies[name] = sdk;
   Object.assign(dependencies, { fflate: '0.8.3', qrcode: '1.5.4' });
