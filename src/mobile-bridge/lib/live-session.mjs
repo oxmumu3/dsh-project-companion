@@ -100,7 +100,8 @@ export function createLiveSender(stateDir,getToken,{codex=sendCodexQueue,antigra
         return {ok:status==='completed',status,...(safeReply?{reply:safeReply}:{})};
       } finally { busy.delete(id); }
     } catch (err) {
-      return {ok:false,status:err?.liveCode || (receipt?.committed?'unconfirmed':'owner_unavailable')};
+      // A revoked grant can hide the reply, but it cannot undo a dispatch.
+      return {ok:false,status:receipt?.committed?'unconfirmed':(err?.liveCode || 'owner_unavailable')};
     }
   };
 }

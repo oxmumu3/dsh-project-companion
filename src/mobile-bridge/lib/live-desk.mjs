@@ -159,5 +159,11 @@ export function createLiveDesk({stateDir,getToken,codexHome,agConfig=path.join(p
       return {...result('ready'),sessionId:created.sessionId};
     } catch(e) { return receipt?.committed ? result('unconfirmed') : errorResult(e); }
   }
-  return {link,send:(session,body)=>sender(session.id,body),history,create,attachedAg};
+  function send({id,agent},body) {
+    const grant=activeGrant(stateDir,getToken(),id);
+    if (!grant || (agent==='antigravity' ? !agConfig || grant.agConfig!==agConfig
+        : !codexHome || grant.codexHome!==codexHome)) return result('not_bound');
+    return sender(id,body);
+  }
+  return {link,send,history,create,attachedAg};
 }

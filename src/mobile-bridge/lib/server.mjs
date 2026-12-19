@@ -5,6 +5,7 @@ import http from 'node:http';
 import { createRequire } from 'node:module';
 import { isIPv6 } from 'node:net';
 import path from 'node:path';
+import os from 'node:os';
 import { URL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import {
@@ -322,7 +323,9 @@ export function createDotMobileServer({
     codexHome,
     deviceToolHub,
   });
-  const liveDesk = createLiveDesk({ ...liveOptions, stateDir: resolvedStateDir, getToken: () => ensureLatestConfig().bearerToken,
+  // A separate Harness profile must not discover the user's personal AG bridge.
+  const useHostAg = dshHome && path.resolve(dshHome) === path.resolve(os.homedir(), '.dsh');
+  const liveDesk = createLiveDesk({ agConfig:useHostAg ? undefined : null, ...liveOptions, stateDir: resolvedStateDir, getToken: () => ensureLatestConfig().bearerToken,
     codexHome: store.codexHome });
   store.startWatchingDsh();
 

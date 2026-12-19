@@ -16,7 +16,7 @@ const endpoint = (id,verb) => base+'/'+encodeURIComponent(id)+'/'+verb;
 const textBody = () => ({requestId:randomUUID(),text:'只改测试表第一列'});
 const fail = liveCode => {throw Object.assign(Error(liveCode),{liveCode});};
 
-async function setup(t) {
+async function setup(t,{separate=false}={}) {
   const root=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'dot-session-http-')));
   const stateDir=path.join(root,'state'), dotMemoryHome=path.join(root,'memory');
   const cwd=path.join(root,'workspace'), dshHome=path.join(root,'dsh'), codexHome=path.join(root,'codex');
@@ -44,7 +44,7 @@ async function setup(t) {
   }
   const liveOptions={
     now:()=>f.now,
-    agConfig:path.join(root,'fake-ag','config.json'),
+    ...(separate?{}:{agConfig:path.join(root,'fake-ag','config.json')}),
     confirm:async input=>{ f.asks.push(input); await f.onAsk?.(); return f.authorizes; },
     inspect:async ({sessionId})=>({
       ready:f.ready, busy:f.busy, sessionId:f.returnedId || sessionId, scopeKey:f.scopeKey,
@@ -54,7 +54,7 @@ async function setup(t) {
       ag:f.ag,cwd:f.childCwd && sessionId===created ? f.childCwd : cwd,
       state:f.state,sessionId:f.returnedId || sessionId,
     }),
-    listAg:async ()=>({sessions:f.listed}),
+    listAg:async file=>{f.listConfig=file;return {sessions:f.listed};},
     readAg:async (_,sessionId,binding)=>{if(binding.sessionId!==sessionId) fail('not_bound'); return history(binding);},
     readCodex:history,
     senders:{
@@ -108,6 +108,15 @@ async function setup(t) {
   await f.start();
   return f;
 }
+
+test('isolated home never resolves the default AG config, explicit test profile stays scoped',async t=>{
+  const separate=await setup(t,{separate:true});
+  await separate.request(base);
+  assert.equal(separate.listConfig,null);
+  const scoped=await setup(t);
+  await scoped.request(base);
+  assert.equal(scoped.listConfig,path.join(scoped.root,'fake-ag','config.json'));
+});
 
 test('forwarded live routes reject query tokens, wrong methods, malformed IDs and unsupported agents',async t=>{
   const f=await setup(t);
@@ -226,6 +235,20 @@ test('Mac grant revocation during a read or before commit suppresses history and
   f.beforeCommit=()=>f.link(f.agId,'revoke');
   assert.equal((await f.send(f.agId)).status,'not_bound');
   assert.equal(f.writes.length,0);
+});
+
+test('after dispatch revoked access never reports an unsent action or exposes the reply',async t=>{
+  const f=await setup(t);
+  for (const id of [f.agId,f.cxId]) {
+    assert.equal((await f.link(id)).status,'ready');
+    const body=textBody();
+    f.afterCommit=()=>f.link(id,'revoke');
+    assert.deepEqual(await f.send(id,body,{code:202}),{ok:false,status:'unconfirmed'});
+    assert.equal((await f.history(id)).status,'not_bound');
+    assert.equal((await f.link(id)).status,'ready');
+    assert.deepEqual(await f.send(id,body),{ok:true,status:'completed',duplicate:true});
+    assert.equal(f.writes.filter(x=>x.id===id).length,1);
+  }
 });
 
 test('one dispatch survives reconnect, altered retries and restarts without persisting a conversation',async t=>{
