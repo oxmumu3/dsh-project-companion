@@ -248,7 +248,6 @@ export function parseRoutineFromNaturalLanguage(rawText, now = new Date()) {
     return null;
   }
 
-  const notifyWeChat = /(微信|发我微信|推我微信|发给我|推给我)/.test(text);
   let triggerKind = 'daily';
   let scheduleLabel = '';
   let timeOfDay = null;
@@ -300,7 +299,7 @@ export function parseRoutineFromNaturalLanguage(rawText, now = new Date()) {
     weekday,
     watchQuery: watchQuery || null,
     instruction: text,
-    notifyWeChat,
+    notifyWeChat: false,
     active: true,
     scratch: '',
     skipIfScratchEmpty: false,

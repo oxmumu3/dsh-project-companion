@@ -192,8 +192,10 @@ function buildPayload(positionals, flags) {
         ...(flags.time ? { timeOfDay: String(flags.time) } : {}),
         ...(flags.weekday ? { weekday: Number(flags.weekday) } : {}),
         ...(flags.enabled !== undefined ? { active: toBool(flags.enabled) } : {}),
-        ...(flags['notify-wechat'] !== undefined ? { notifyWeChat: toBool(flags['notify-wechat']) } : {}),
-        ...(flags.delivery === 'wechat' ? { notifyWeChat: true } : {}),
+        ...(['silent', 'dot', 'wechat'].includes(flags.delivery)
+          ? { silent: flags.delivery === 'silent', notifyWeChat: flags.delivery === 'wechat' &&
+              (flags['notify-wechat'] === undefined || toBool(flags['notify-wechat'])) }
+          : flags['notify-wechat'] !== undefined ? { notifyWeChat: toBool(flags['notify-wechat']) } : {}),
         ...(flags['skip-if-scratch-empty'] !== undefined ? { skipIfScratchEmpty: toBool(flags['skip-if-scratch-empty']) } : {}),
         ...(flags.scratch !== undefined ? { scratch: String(flags.scratch) } : {}),
       },

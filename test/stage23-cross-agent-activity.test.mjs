@@ -135,6 +135,7 @@ test('public companion bridge scans direct Codex rollouts safely alongside dot-m
     codexHome,
     port: 0,
     enableBonjour: false,
+    enableTunnel: false,
     enableRendezvous: false,
     enableNotifications: false,
     dshRunner: async ({ prompt }) => ({
@@ -143,7 +144,7 @@ test('public companion bridge scans direct Codex rollouts safely alongside dot-m
       replyText: `已接力：${String(prompt || '').slice(0, 30)}`,
     }),
   });
-  const started = await srv.start();
+  const started = await srv.start({host:'127.0.0.1'});
   t.after(() => srv.stop());
 
   const headers = {

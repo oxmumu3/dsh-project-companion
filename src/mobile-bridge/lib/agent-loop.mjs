@@ -66,6 +66,7 @@ const tools = [
     timeOfDay: string,
     weekday: integer,
     watchQuery: string,
+    silent: { ...boolean, description: '例行仅刷新或禁止通知时设为 true，只保存回执。' },
     notifyWeChat: boolean,
   }, ['kind', 'action']),
   tool('propose_confirm_action', '请求用户独立确认写入系统日历或系统提醒、保存 Gmail 草稿、发送微信、或派发桌面任务。此工具只生成确认卡，用户确认并收到回执才算执行。', {

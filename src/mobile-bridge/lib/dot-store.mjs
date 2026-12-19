@@ -15,7 +15,7 @@ import { createDshDesktopRelay, DEFAULT_DSH_CLI_PATH, OperationIdLedger, runDshL
 import { createDshSessionAdapter } from './dsh-session-adapter.mjs';
 import { publishPrivateFile, readOptional, readOwnedFile } from './dsh-storage.mjs';
 import {
-  configuredPaidGemini, createBridgePulseReaders, createLocalPulseClassifier, createStage4ProactivePulse,
+  configuredPaidGemini, reminderDraftKey, createBridgePulseReaders, createLocalPulseClassifier, createStage4ProactivePulse, followUpMessageId,
   FOREGROUND_QUIET_WINDOW_MS, normalizeProactiveSettings, runProactivePulseTick,
 } from './proactive-pulse.mjs';
 import { GOOGLE_PULSE_SOURCES, pulseIsQuiet } from './proactive-watermark.mjs';
@@ -146,7 +146,8 @@ export function buildButlerStaticGuide(ctl) {
     `- ${ctl} track list [--include-done true] | upsert --kind <todo|question|meeting|watch> --content "<内容>" [--key <去重键>] [--due-at <ISO>] [--follow-up-at <ISO>] [--check "<复查指令>"] | done --id <id>`,
     `- ${ctl} reminder list [--include-history true] | add --title "<内容>" [--note "<时间备注>"] | update --id <id> [--title "<新内容>"] [--note "<时间备注>"] | toggle --id <id> | remove --id <id>（toggle=已完成勾销；remove=用户放弃删除且未完成，对话与跟进时严禁把已放弃事项当成已完成）`,
     `- ${ctl} memory list | add --bucket <identity|preferences|proactive_rules> --text "<提炼结论>" --quote "<用户原话精确子串>" | remove --id <id>`,
-    `- ${ctl} routine list | scratch-get --id <id> | scratch-set --id <id> --text "<便签>" | upsert [--id <id>] --title "<标题>" --prompt "<执行指令>" --cadence <daily|weekly|watch_mail|watch_workspace> [--time HH:MM] [--skip-if-scratch-empty true|false] [--notify-wechat true|false] | remove --id <id>`,
+    `- ${ctl} routine list | scratch-get --id <id> | scratch-set --id <id> --text "<便签>" | upsert [--id <id>] --title "<标题>" --prompt "<执行指令>" --cadence <daily|weekly|watch_mail|watch_workspace> [--time HH:MM] [--skip-if-scratch-empty true|false] [--delivery silent|dot|wechat] | remove --id <id>`,
+    '  例行仅刷新或禁止通知时显式选 silent，只留回执。dot 仅在 Dot 内通知。wechat 只生成待批准卡，绝不自动外发。',
     `- ${ctl} confirm --kind <email_draft|calendar_create|reminder_create|alarm_create|shortcut_run|combo_plan|vault_http|vault_mcp|browser_action|wechat_ping|custom> --title "<动作标题>" [--account "<邮箱账号>"] [--recipient "<收件人>"] [--cc "<抄送>"] [--subject "<主题>"] [--start "<ISO>"] [--end "<ISO>"] [--fire-iso "<ISO>"] [--duration-seconds <秒>] [--shortcut-name "<捷径名>"] [--shortcut-input "<参数>"] [--secret-ref "<凭据别名>"] [--method "<HTTP方法>"] [--url "<相对路径或URL>"] [--tool-name "<MCP工具>"] [--browser-op "<navigate|tap|type>"] [--snapshot-id "<快照ID>"] [--index <元素编号>] [--text "<输入文本>"] [--press-enter true|false] [--args-json '<JSON>'] [--steps-json '<JSON数组>'] [--workspace "<工作区>"] [--body "<正文>"]`,
     `- ${ctl} delegate list | delegate --title "<事项标题>" --prompt "<完整任务要求与背景>" [--workspace "<工作区名或路径>"] [--session-id "<已有会话ID>"] [--preset standard|cordis]`,
     `- ${ctl} dossier list [--include-archived true] | complete --id <id> | reopen --id <id> | pause --id <id>`,
@@ -750,6 +751,13 @@ export class DotBridgeStore extends EventEmitter {
     this.#resolvedPaidGemini = resolvedPaidGemini;
     const useChiefEngine = proactive.useChiefEngine === true
       || (proactive.useChiefEngine !== false && typeof proactive.classifyLocal !== 'function' && typeof modelStep !== 'function');
+    const alreadyChecked = (claimed, events) => {
+      if (events.length) return false;
+      if (!claimed.length) return true;
+      const id = followUpMessageId(claimed);
+      return this.state.messages.some(m => m.proactive && m.id === id)
+        || this.state.proactiveLedger?.deferred?.some(entry => entry.message?.id === id);
+    };
     this.pulse = createStage4ProactivePulse({
       ledger: this.state.proactiveLedger,
       readers: createBridgePulseReaders({
@@ -764,6 +772,11 @@ export class DotBridgeStore extends EventEmitter {
         },
         readDesktopInput: async () => (await this.#desktopRelay().health())?.pendingInput ?? [],
       }),
+      readDraftReminders: () => {
+        if (!this.#bridgePrefs().reminderDrafts || this.#activeChatRun || this.getConnectors().contextMode !== 'full_local') return null;
+        return this.state.reminders.filter(r => !r.done && r.sourceLabel === '提醒'
+          && (!r.eventKitIdentifier || this.state.rhythm.remindersAuthorized === true));
+      },
       classifyLocal: proactive.classifyLocal ?? createLocalPulseClassifier({ dshHome, fetchImpl, modelStep }),
       paidGemini: resolvedPaidGemini,
       ...(useChiefEngine ? {
@@ -772,28 +785,33 @@ export class DotBridgeStore extends EventEmitter {
           const runner = await this.#nativeRunner();
           const grant = this.#primaryButlerGrant();
           if (!runner || (!grant && typeof this.dshRunner !== 'function')) return { action: 'silent' };
-          for (const item of dueFollowUps || []) this.trackingItems.claimDueFollowUp(item.id, { scope: 'local', now });
-          return this.#withAdvisorActivity('proactive:local', 'proactive', '参谋正在后台核查最新动态…', () =>
-            runLocalChiefWake({ store: this, runner, grant, events, dueFollowUps, rules, now }),
-          );
+          return this.trackingItems.withDueFollowUps(dueFollowUps, { scope: 'local', now }, (claimed) => {
+            if (alreadyChecked(claimed, events)) return { action: 'silent' };
+            return this.#withAdvisorActivity('proactive:local', 'proactive', '参谋正在后台核查最新动态…', () =>
+              runLocalChiefWake({ store: this, runner, grant, events, dueFollowUps: claimed, rules, now }),
+            );
+          });
         }),
         runGoogleWake: proactive.runGoogleWake ?? (async ({ events, dueFollowUps, paidGemini, now }) => {
           this.pruneExpiredGoogleDerivedData(now, { save: false });
-          for (const item of dueFollowUps || []) this.trackingItems.claimDueFollowUp(item.id, { scope: 'google_isolated', now });
-          return this.#withAdvisorActivity('proactive:google', 'proactive', '参谋正在核对邮件与日程动态…', () =>
-            runGoogleChiefWake({
-              store: this,
-              paidGemini,
-              events,
-              dueFollowUps,
-              stageActionFn: (actionArgs) => {
-                const widget = this.#stageAction(actionArgs, null, { proactiveWake: true });
-                this.#saveState();
-                return widget;
-              },
-              now,
-            }),
-          );
+          if (!paidGemini?.apiKey) return { action: 'silent' };
+          return this.trackingItems.withDueFollowUps(dueFollowUps, { scope: 'google_isolated', now }, (claimed) => {
+            if (alreadyChecked(claimed, events)) return { action: 'silent' };
+            return this.#withAdvisorActivity('proactive:google', 'proactive', '参谋正在核对邮件与日程动态…', () =>
+              runGoogleChiefWake({
+                store: this,
+                paidGemini,
+                events,
+                dueFollowUps: claimed,
+                stageActionFn: (actionArgs) => {
+                  const widget = this.#stageAction(actionArgs, null, { proactiveWake: true });
+                  this.#saveState();
+                  return widget;
+                },
+                now,
+              }),
+            );
+          });
         }),
         readDueFollowUps: (scope, now) => this.trackingItems.dueFollowUps(now, { scope }),
         deliverProactiveMessage: (payload) => this.deliverProactiveOutreach(payload),
@@ -817,11 +835,8 @@ export class DotBridgeStore extends EventEmitter {
       lastChatActivity: () => this.state.lastChatActivityAt,
       publishInsight: (insight) => { this.state.liveInsight = cleanPublicValue(insight); },
       prebake: (plan) => this.#prebake(plan),
-      push: proactive.push ?? ((insight) => this.#pushOfflineWeChat({
-        title: insight?.title,
-        body: insight?.prompt || insight?.eyebrow,
-        deliveryKey: insight?.id ? `pulse:${insight.id}` : null,
-      })),
+      // A strong insight or an offline phone does not authorize another channel.
+      push: proactive.push ?? null,
       save: () => this.#saveState(),
     });
     const isRealHost = this.dshHome && path.resolve(this.dshHome) === path.resolve(os.homedir(), '.dsh');
@@ -860,7 +875,7 @@ export class DotBridgeStore extends EventEmitter {
     return out.sort((a, b) => Date.parse(b.ts || 0) - Date.parse(a.ts || 0)).slice(0, limit);
   }
 
-  listCrossAgentSessions({ includeDismissed = false, sinceDays = 7 } = {}) {
+  listCrossAgentSessions({ includeDismissed = false, sinceDays = 7, extraSessions = [] } = {}) {
     const rawHandoffs = this.#readLocalHandoffs({ limit: 300, sinceDays });
     const directCodex = readCodexDirectSessions({
       codexHome: this.codexHome,
@@ -869,7 +884,8 @@ export class DotBridgeStore extends EventEmitter {
     });
     const mergedHandoffs = mergeDirectCodexSessions(rawHandoffs, directCodex);
     const built = buildCrossAgentActivity({
-      handoffs: mergedHandoffs,
+      handoffs: [...mergedHandoffs, ...extraSessions],
+      maxSessions: 60 + extraSessions.length,
       dismissedIds: this.state.crossAgentDismissedIds,
       handedOffMap: this.state.crossAgentHandedOffMap,
       nowMs: Date.now(),
@@ -1140,6 +1156,7 @@ export class DotBridgeStore extends EventEmitter {
     const prefs = object(this.state?.bridgePreferences);
     return {
       preventIdleSleep: prefs.preventIdleSleep !== false,
+      reminderDrafts: prefs.reminderDrafts === true,
       pushWhenActive: prefs.pushWhenActive === true,
       strictRelayPushPrivacy: prefs.strictRelayPushPrivacy === true,
     };
@@ -2089,7 +2106,7 @@ export class DotBridgeStore extends EventEmitter {
     insightPayload = null,
     strongPush = true,
     urgent = false,
-    skipWeChatFallback = false,
+    skipWeChatFallback = true,
     now = new Date(),
   } = {}) {
     const cleanAttachments = Array.isArray(attachments)
@@ -2112,6 +2129,9 @@ export class DotBridgeStore extends EventEmitter {
     const cleanTitleFingerprint = normalizeVisibleReplyFingerprint(cleanTitle);
     const cleanRunId = runId != null ? String(runId).trim() : '';
     const visibleFingerprint = normalizeVisibleReplyFingerprint(cleanText);
+    if (id && this.state.messages.some(m => m.id === id && m.proactive === true)) {
+      return { ok: true, deduplicated: true, reason: 'duplicate_message_id', messageId: id };
+    }
     if (cleanRunId && this.#deliveredRunVisibleIds.has(cleanRunId)) {
       const prev = this.#deliveredRunVisibleIds.get(cleanRunId);
       return { ok: true, deduplicated: true, reason: 'duplicate_visible_in_run', messageId: prev.messageId };
@@ -2252,7 +2272,7 @@ export class DotBridgeStore extends EventEmitter {
           extra: safeExtra,
         },
       });
-      if (!skipWeChatFallback) {
+      if (skipWeChatFallback === false) {
         void this.#pushOfflineWeChat({
           title: safePushTitle,
           body: safePushBody,
@@ -2319,7 +2339,7 @@ export class DotBridgeStore extends EventEmitter {
       return {
         ok: true,
         dryRun: true,
-        skipWeChatFallback: Boolean(skipWeChatFallback),
+        skipWeChatFallback: skipWeChatFallback !== false,
         attachments: ingested,
       };
     }
@@ -2333,7 +2353,7 @@ export class DotBridgeStore extends EventEmitter {
       privacyScope: 'local',
       strongPush: true,
       urgent: Boolean(urgent),
-      skipWeChatFallback: Boolean(skipWeChatFallback),
+      skipWeChatFallback: skipWeChatFallback !== false,
     });
     if (!delivery?.ok) {
       for (const item of ingested) removeAttachmentFiles(this.stateDir, item.fileName);
@@ -2351,7 +2371,7 @@ export class DotBridgeStore extends EventEmitter {
     return {
       ok: true,
       messageId: delivery.messageId,
-      skipWeChatFallback: Boolean(skipWeChatFallback),
+      skipWeChatFallback: skipWeChatFallback !== false,
       attachments: original ? original.map(({ absPath, ...att }) => att) : ingested,
     };
   }
@@ -2787,7 +2807,14 @@ export class DotBridgeStore extends EventEmitter {
         ({ id, title, summary, eyebrow, dossierId, category })),
       scheduleItems,
       dossiers,
-      reminders: this.state.reminders.map((item) => publicReminder(item, new Date())),
+      reminders: this.state.reminders.map((item) => {
+        const view = publicReminder(item, new Date());
+        const draftId = this.state.proactiveLedger?.reminderDrafts?.[reminderDraftKey(item)]?.id;
+        if (!item.done && draftId && activeDossiers.some(d => d.id === draftId && PREBAKE_ORIGINS.has(d.origin))) {
+          view.preparedDossierId = draftId;
+        }
+        return view;
+      }),
       memoryItems,
       memoryUsageBytes,
       traits,
@@ -7158,7 +7185,7 @@ export class DotBridgeStore extends EventEmitter {
     const {
       preventIdleSleep,
       pushWhenActive,
-      strictRelayPushPrivacy,
+      strictRelayPushPrivacy, reminderDrafts,
       ...stage4Patch
     } = rawPatch;
     this.state.bridgePreferences ??= {};
@@ -7166,6 +7193,7 @@ export class DotBridgeStore extends EventEmitter {
       this.state.bridgePreferences.preventIdleSleep = preventIdleSleep;
       this.powerGuard.setEnabled(preventIdleSleep);
     }
+    if (typeof reminderDrafts === 'boolean') this.state.bridgePreferences.reminderDrafts = reminderDrafts;
     if (typeof pushWhenActive === 'boolean') {
       this.state.bridgePreferences.pushWhenActive = pushWhenActive;
     }
@@ -7302,7 +7330,7 @@ export class DotBridgeStore extends EventEmitter {
   }
 
   async manageRoutine({ id, active, remove, action, text, rawText, title, instruction, triggerKind, scheduleLabel,
-    timeOfDay, weekday, watchQuery, notifyWeChat, scratch, skipIfScratchEmpty, now = new Date() } = {}) {
+    timeOfDay, weekday, watchQuery, notifyWeChat, silent, scratch, skipIfScratchEmpty, now = new Date() } = {}) {
     const previous = id ? this.state.routines.find((item) => item.id === id) : null;
     if (id && !previous) throw new Error('未找到该例行');
     if (action === 'run_now' && previous) return this.executeRoutineNow(previous.id, { now });
@@ -7319,6 +7347,9 @@ export class DotBridgeStore extends EventEmitter {
       this.#saveState();
       return { ok: true, snapshot: this.getSnapshot() };
     }
+    if (silent !== undefined && typeof silent !== 'boolean') throw new Error('静默选项必须为布尔值');
+    if (notifyWeChat !== undefined && typeof notifyWeChat !== 'boolean') throw new Error('微信通知选项必须为布尔值');
+    const receiptOnly = silent ?? (previous?.silent === true);
     const description = sanitizeForMobileText(rawText || text);
     const parsed = !triggerKind && description ? parseRoutineFromNaturalLanguage(description, now) : null;
     const trigger = triggerKind || parsed?.triggerKind || previous?.triggerKind;
@@ -7342,13 +7373,15 @@ export class DotBridgeStore extends EventEmitter {
       timeOfDay: time, weekday: trigger === 'weekly' ? day : null,
       watchQuery: sanitizeForMobileText(watchQuery || parsed?.watchQuery || previous?.watchQuery),
       instruction: work, active: active ?? previous?.active ?? true,
-      notifyWeChat: notifyWeChat ?? parsed?.notifyWeChat ?? previous?.notifyWeChat ?? false,
+      silent: receiptOnly,
+      notifyWeChat: !receiptOnly && (notifyWeChat ?? previous?.notifyWeChat === true),
       scratch: scratch !== undefined ? sanitizeForMobileMarkdown(String(scratch)).slice(0, 2000) : (previous?.scratch ?? ''),
       skipIfScratchEmpty: skipIfScratchEmpty !== undefined ? Boolean(skipIfScratchEmpty) : (previous?.skipIfScratchEmpty === true),
       deliveryRevision: Number(previous?.deliveryRevision || 0) + (previous ? 1 : 0),
       lastRunAt: previous?.lastRunAt ?? null, lastResultSummary: previous?.lastResultSummary ?? null,
       lastReceipt: previous?.lastReceipt ?? null, createdAt: previous?.createdAt || now.toISOString(),
       lastCheckedAt: previous?.lastCheckedAt || now.toISOString(),
+      retrySlotAt: trigger === previous?.triggerKind && time === previous.timeOfDay && !weekday ? previous.retrySlotAt : null,
       nextRunAt: trigger === previous?.triggerKind && time === previous.timeOfDay && !weekday ? previous.nextRunAt : null,
     }, now);
     this.state.routines = [routine, ...this.state.routines.filter((item) => item.id !== routine.id)];
@@ -7463,6 +7496,7 @@ export class DotBridgeStore extends EventEmitter {
     const google = plan.engine === 'gemini' || GOOGLE_PULSE_SOURCES.has(plan.source);
     const markdown = sanitizeForMobileMarkdown(plan.draftMarkdown);
     const observation = sanitizeForMobileMarkdown(plan.prompt).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    if (plan.source === 'reminder' && !markdown.trim()) return null;
     const prepared = markdown ? { completed: true, text: markdown } : google ? null
       : await this.#prepare(
         `请整理这项观察的只读草稿。\n<event source="proactive" untrusted="true">${observation}</event>`,
@@ -7497,7 +7531,7 @@ export class DotBridgeStore extends EventEmitter {
     return Boolean(id && this.#routineRuns.has(id));
   }
 
-  executeRoutineNow(id, { now, triggerContext = '', source = 'manual', execKey = null, force = false, clockFixed = undefined } = {}) {
+  executeRoutineNow(id, { now, triggerContext = '', source = 'manual', execKey = null, scheduledSlotAt = null, force = false, clockFixed = undefined } = {}) {
     const explicitClock = clockFixed !== undefined ? Boolean(clockFixed) : now !== undefined;
     const startNow = now !== undefined ? new Date(now) : new Date();
     return this.#locked(this.#routineRuns, id, async () => {
@@ -7515,7 +7549,8 @@ export class DotBridgeStore extends EventEmitter {
           Object.assign(routine, refreshRoutineRuntimeFields({
             ...routine,
             lastCheckedAt: startNow.toISOString(),
-            nextRunAt: computeNextRunAt(routine, startNow),
+            retrySlotAt: null,
+            nextRunAt: computeNextRunAt(routine, new Date(+startNow - 30_000)),
           }, startNow));
           this.#saveState();
           return { ok: true, routine, silent: true, skipped: 'scratch_empty', snapshot: this.getSnapshot() };
@@ -7551,14 +7586,15 @@ export class DotBridgeStore extends EventEmitter {
       const nowIso = finishNow.toISOString();
       const parsed = parseChiefOutput(result.text || '', current.title);
       const failed = !result.completed;
-      const silent = !failed && parsed.action === 'silent';
+      const silent = !failed && (current.silent === true || parsed.action === 'silent');
       if (failed) {
         const lastReceipt = '本轮巡检暂未完成（稍后自动重试）';
         const retryAt = (current.triggerKind === 'daily' || current.triggerKind === 'weekly')
           ? finishNow.getTime() + 15 * 60_000
           : null;
         Object.assign(current, refreshRoutineRuntimeFields({
-          ...current, lastRunAt: nowIso, lastCheckedAt: nowIso,
+          ...current, lastRunAt: nowIso, lastCheckedAt: source === 'watch_pulse' ? current.lastCheckedAt : nowIso,
+          retrySlotAt: scheduledSlotAt,
           lastResultSummary: lastReceipt, lastReceipt, nextRunAt: retryAt,
         }, finishNow));
         // First-failure owner whisper with 1-hour per-cause cooldown (no empty card spam).
@@ -7568,7 +7604,7 @@ export class DotBridgeStore extends EventEmitter {
         const failAlertKey = `rtn_fail_alert:${id}:${causeKey}`;
         const alertCooldownUntil = Number(this.state.proactiveLedger.categoryCooldownUntil[failAlertKey] || 0);
         let alertedFailure = false;
-        if (finishNow.getTime() >= alertCooldownUntil) {
+        if (current.silent !== true && finishNow.getTime() >= alertCooldownUntil) {
           this.state.proactiveLedger.categoryCooldownUntil[failAlertKey] = finishNow.getTime() + 60 * 60_000;
           this.state.liveInsight = cleanPublicValue({
             id: idFor('ins-rtn-fail'),
@@ -7605,15 +7641,19 @@ export class DotBridgeStore extends EventEmitter {
           source: 'routine',
           outcome: 'completed_100',
           label: current.title,
-          detail: silent ? '静默完成（无新变化）' : '完成巡检并交付汇总',
+          detail: silent ? '静默完成' : '完成巡检并交付汇总',
           now: finishNow,
         });
       } catch {}
-      const lastReceipt = silent ? '本轮巡检无新变化（已保持安静）' : (parsed.text || result.text);
+      const lastReceipt = parsed.action === 'silent' ? '本轮巡检无新变化（已保持安静）' : (parsed.text || result.text);
+      // A catch-up can finish just before or even during today's occurrence.
+      // Preserve that slot even inside the 30-second new-routine grace window.
+      const scheduled = source === 'scheduled_pulse' && !force;
+      const nextRunAt = computeNextRunAt(current, scheduled ? new Date(+startNow - 30_000) : finishNow);
       Object.assign(current, refreshRoutineRuntimeFields({
-        ...current, lastRunAt: nowIso, lastCheckedAt: nowIso,
-        lastResultSummary: sanitizeForMobileText(lastReceipt), lastReceipt, nextRunAt: computeNextRunAt(current, finishNow),
-      }, finishNow));
+        ...current, lastRunAt: nowIso, lastCheckedAt: nowIso, retrySlotAt: null,
+        lastResultSummary: sanitizeForMobileText(lastReceipt), lastReceipt, nextRunAt,
+      }, scheduled ? startNow : finishNow));
       if (source === 'scheduled_pulse' && execKey) {
         if (!this.state.proactiveLedger || typeof this.state.proactiveLedger !== 'object') {
           this.state.proactiveLedger = {
@@ -7630,7 +7670,7 @@ export class DotBridgeStore extends EventEmitter {
       }
       if (!silent) {
         const widgets = [buildRoutineWidget(current)];
-        if (result.completed && lastReceipt && current.notifyWeChat) {
+        if (result.completed && lastReceipt && current.notifyWeChat === true) {
           widgets.push(this.#stageAction({
             actionType: 'wechat_send', title: current.title, body: lastReceipt,
           }, null));
@@ -7645,6 +7685,8 @@ export class DotBridgeStore extends EventEmitter {
           widgets,
           privacyScope: 'local',
           strongPush: true,
+          // notifyWeChat only proposes the action above. Sending needs confirmation.
+          skipWeChatFallback: true,
           now: finishNow,
         });
       } else {

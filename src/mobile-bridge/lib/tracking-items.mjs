@@ -7,6 +7,7 @@ const VALID_STATUSES = new Set(['open', 'done']);
 const VALID_SCOPES = new Set(['local', 'google_isolated']);
 const MAX_ITEMS = 300;
 const MAX_CHECKS = 6;
+const FOLLOW_UP_LEASE_MS = 15 * 60_000;
 const DONE_RETENTION_MS = 7 * 86_400_000;
 const OPEN_RETENTION_MS = 90 * 86_400_000;
 const GOOGLE_DONE_RETENTION_MS = 3 * 86_400_000;
@@ -40,6 +41,7 @@ function normalizeItem(raw) {
   const status = VALID_STATUSES.has(raw.status) ? raw.status : 'open';
   if (!id || !content) return null;
   const checkCount = Number.isInteger(raw.checkCount) && raw.checkCount >= 0 ? Math.min(raw.checkCount, MAX_CHECKS + 10) : 0;
+  const lease = raw.followUpLease;
   return {
     id,
     idempotencyKey: cleanText(raw.idempotencyKey, 200) || null,
@@ -50,6 +52,8 @@ function normalizeItem(raw) {
     dueAt: isoOrNull(raw.dueAt),
     dueText: cleanText(raw.dueText, 160) || null,
     followUpAt: isoOrNull(raw.followUpAt),
+    ...(status === 'open' && lease?.id && Number.isFinite(lease.until)
+      ? { followUpLease: { id: lease.id, until: lease.until } } : {}),
     followUpInstruction: cleanText(raw.followUpInstruction, 800) || null,
     notifiedSummary: cleanText(raw.notifiedSummary, 600) || null,
     note: cleanText(raw.note, 500) || null,
@@ -60,7 +64,13 @@ function normalizeItem(raw) {
   };
 }
 
+function publicItem({ followUpLease, ...item }) {
+  return item;
+}
+
 export class TrackingItemsStore {
+  #running = new Map();
+
   constructor(filePath) {
     this.filePath = filePath;
     this.items = this.#load();
@@ -89,7 +99,7 @@ export class TrackingItemsStore {
     const targetScope = normalizeScope(scope);
     return this.items
       .filter((item) => item.scope === targetScope && (includeDone || item.status === 'open'))
-      .map((item) => ({ ...item }));
+      .map(publicItem);
   }
 
   dueFollowUps(now = new Date(), { scope = 'local' } = {}) {
@@ -100,10 +110,58 @@ export class TrackingItemsStore {
       .filter((item) => item.scope === targetScope
         && item.status === 'open'
         && item.checkCount < MAX_CHECKS
+        && !(item.followUpLease?.until > nowMs)
         && item.followUpAt
         && Date.parse(item.followUpAt) <= nowMs)
       .sort((a, b) => Date.parse(a.followUpAt) - Date.parse(b.followUpAt))
-      .map((item) => ({ ...item }));
+      .map(publicItem);
+  }
+
+  // One atomic reservation per wake. An exception, a failed result or a
+  // process exit leaves the original due time and check budget recoverable.
+  async withDueFollowUps(items, { scope = 'local', now = new Date() }, run) {
+    if (!items?.length) return run([]);
+    const expected = new Map(items.map(item => [item.id, item]));
+    const due = this.dueFollowUps(now, { scope }).filter(item => {
+      const previous = expected.get(item.id);
+      return previous?.scope === scope && previous.followUpAt === item.followUpAt
+        && previous.checkCount === item.checkCount;
+    });
+    if (!due.length) return run([]);
+    const ids = new Set(due.map(item => item.id));
+    const lease = { id: crypto.randomUUID(), until: new Date(now).getTime() + FOLLOW_UP_LEASE_MS };
+    this.#replaceItems(this.items.map(item => item.scope === scope && ids.has(item.id)
+      ? { ...item, followUpLease: lease } : item));
+    const keys = due.map(item => scope + ':' + item.id);
+    for (const key of keys) this.#running.set(key, lease.id);
+    let result;
+    try {
+      result = await run(due);
+      if (keys.some(key => this.#running.get(key) !== lease.id)) {
+        return { action: 'failed', error: 'follow_up_superseded' };
+      }
+    } finally {
+      for (const key of keys) if (this.#running.get(key) === lease.id) this.#running.delete(key);
+    }
+    const settleFollowUps = () => {
+      // Explicit reschedules, cancellations and completions supersede the lease.
+      this.#replaceItems(this.items.map(item => item.followUpLease?.id === lease.id
+        ? { ...publicItem(item), followUpAt: null, checkCount: item.checkCount + 1, updatedAt: new Date(now).toISOString() }
+        : item));
+    };
+    // A notification must first have a receipt or a persisted deferred entry.
+    if (result?.action === 'notify') return { ...result, settleFollowUps };
+    if (result?.action === 'silent') settleFollowUps();
+    return result;
+  }
+
+  #replaceItems(items) {
+    const previous = this.items;
+    this.items = items;
+    try { this.#save(); } catch (error) {
+      this.items = previous;
+      throw error;
+    }
   }
 
   claimDueFollowUp(id, { scope = 'local', now = new Date() } = {}) {
@@ -111,6 +169,7 @@ export class TrackingItemsStore {
     const idx = this.items.findIndex((item) => item.id === id && item.scope === targetScope && item.status === 'open');
     if (idx < 0) return null;
     const item = this.items[idx];
+    if (item.followUpLease || !item.followUpAt || item.checkCount >= MAX_CHECKS) return null;
     const nowIso = new Date(now).toISOString();
     const claimed = {
       ...item,
@@ -149,6 +208,9 @@ export class TrackingItemsStore {
       ? input.status
       : (existing?.status || 'open');
 
+    const followUpAt = status === 'done' ? null
+      : input.followUpAt !== undefined ? isoOrNull(input.followUpAt) : existing?.followUpAt ?? null;
+    const settled = existing?.followUpLease && followUpAt !== existing.followUpAt;
     const next = normalizeItem({
       id: existing?.id || idParam || `trk-${crypto.randomUUID().slice(0, 12)}`,
       idempotencyKey: keyParam || existing?.idempotencyKey || null,
@@ -158,7 +220,8 @@ export class TrackingItemsStore {
       content,
       dueAt: input.dueAt !== undefined ? input.dueAt : existing?.dueAt ?? null,
       dueText: input.dueText !== undefined ? input.dueText : existing?.dueText ?? null,
-      followUpAt: input.followUpAt !== undefined ? input.followUpAt : existing?.followUpAt ?? null,
+      followUpAt,
+      followUpLease: settled ? null : existing?.followUpLease,
       followUpInstruction: (input.followUpInstruction ?? input.check) !== undefined
         ? (input.followUpInstruction ?? input.check)
         : existing?.followUpInstruction ?? null,
@@ -167,7 +230,7 @@ export class TrackingItemsStore {
         : existing?.notifiedSummary ?? null,
       note: input.note !== undefined ? input.note : existing?.note ?? null,
       sourceRef: input.sourceRef !== undefined ? input.sourceRef : existing?.sourceRef ?? null,
-      checkCount: existing?.checkCount ?? 0,
+      checkCount: (existing?.checkCount ?? 0) + (settled && existing.followUpLease.until > +new Date(now) ? 1 : 0),
       createdAt: existing?.createdAt ?? nowIso,
       updatedAt: nowIso,
     });
@@ -180,7 +243,7 @@ export class TrackingItemsStore {
       if (this.items.length > MAX_ITEMS) this.items.length = MAX_ITEMS;
     }
     this.#save();
-    return { created: existingIdx < 0, item: { ...next } };
+    return { created: existingIdx < 0, item: publicItem(next) };
   }
 
   markDone(id, { scope = 'local', note = null, now = new Date() } = {}) {
@@ -192,7 +255,7 @@ export class TrackingItemsStore {
     if (idx < 0) return { ok: false, error: '未找到该跟进事项' };
     const nowIso = new Date(now).toISOString();
     const updated = {
-      ...this.items[idx],
+      ...publicItem(this.items[idx]),
       status: 'done',
       followUpAt: null,
       ...(note ? { note: cleanText(note, 500) } : {}),

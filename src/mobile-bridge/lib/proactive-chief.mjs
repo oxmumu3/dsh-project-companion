@@ -414,6 +414,9 @@ export async function runLocalChiefWake({
       console.error('[proactive-chief] local wake error:', res?.error || 'runner_failed');
       return { action: 'failed', error: res?.error || 'runner_failed' };
     }
+    if (dueFollowUps.length && !structuredRaw && !String(res?.replyText ?? '').trim()) {
+      return { action: 'failed', error: 'empty_follow_up_result' };
+    }
     const parsed = structuredRaw
       ? normalizeStructuredChiefResponse(structuredRaw, '参谋新报')
       : parseChiefOutput(res?.replyText, '参谋新报');
@@ -891,6 +894,9 @@ export async function runGoogleChiefWake({
   if (!res.ok && !chiefResponseSink.value) {
     console.error('[proactive-chief] google wake error:', res.error || 'gemini_failed');
     return { action: 'failed', error: res.error || 'gemini_failed' };
+  }
+  if (dueFollowUps.length && !chiefResponseSink.value && !String(res.text ?? '').trim()) {
+    return { action: 'failed', error: 'empty_follow_up_result' };
   }
   const parsed = chiefResponseSink.value
     ? normalizeStructuredChiefResponse(chiefResponseSink.value, '邮件与日程新报')

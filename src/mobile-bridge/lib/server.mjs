@@ -1,3 +1,4 @@
+import { createLiveDesk, parseLiveSession } from './live-desk.mjs';
 import crypto, { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -170,7 +171,8 @@ const REMOTE_MOBILE_PATTERN_ROUTES = Object.freeze([
   { methods: new Set(['GET', 'POST', 'DELETE']), pattern: /^\/api\/library\/[^/]+$/ },
   { methods: new Set(['GET']), pattern: /^\/api\/sessions\/[^/]+$/ },
   { methods: new Set(['GET']), pattern: /^\/api\/actions\/[^/]+$/ },
-  { methods: new Set(['POST']), pattern: /^\/api\/cross-agent\/sessions\/[^/]+\/(dismiss|handoff)$/ },
+  { methods: new Set(['POST']), pattern: /^\/api\/cross-agent\/sessions\/[^/]+\/(dismiss|handoff|continue|link|new)$/ },
+  { methods: new Set(['GET']), pattern: /^\/api\/cross-agent\/sessions\/[^/]+\/history$/ },
   { methods: new Set(['POST']), pattern: /^\/api\/micro-cards\/[^/]+\/(refresh|pin|approve|status|share-wechat)$/ },
   { methods: new Set(['DELETE']), pattern: /^\/api\/micro-cards\/[^/]+$/ },
   { methods: new Set(['POST']), pattern: /^\/api\/sessions\/[^/]+\/(control|questions\/answer)$/ },
@@ -271,11 +273,13 @@ export function createDotMobileServer({
   wechatAuthRoot = null,
   dotMemoryHome = undefined,
   codexHome = undefined,
+  liveOptions = {},
   streamKeepaliveMs = 15_000,
 } = {}) {
   const loaded = loadOrCreateBridgeConfig(stateDir);
   let config = loaded.config;
   const resolvedStateDir = loaded.stateDir;
+
   const configPath = loaded.configPath;
   let configMtimeMs = 0;
   const refreshConfigMtime = () => {
@@ -318,6 +322,8 @@ export function createDotMobileServer({
     codexHome,
     deviceToolHub,
   });
+  const liveDesk = createLiveDesk({ ...liveOptions, stateDir: resolvedStateDir, getToken: () => ensureLatestConfig().bearerToken,
+    codexHome: store.codexHome });
   store.startWatchingDsh();
 
   const pairAttemptsByKey = new Map();
@@ -450,7 +456,7 @@ export function createDotMobileServer({
     const queryToken = urlObj.searchParams.get('token') || '';
     const candidate = headerToken || queryToken;
     if (!candidate) return false;
-    return safeTimingEqualString(candidate.toLowerCase(), config.bearerToken.toLowerCase());
+    return safeTimingEqualString(candidate.toLowerCase(), ensureLatestConfig().bearerToken.toLowerCase());
   };
 
   const server = http.createServer(async (req, res) => {
@@ -853,7 +859,49 @@ export function createDotMobileServer({
       if (req.method === 'GET' && pathname === '/api/cross-agent/sessions') {
         const includeDismissed = urlObj.searchParams.get('includeDismissed') === '1';
         const sinceDays = Number(urlObj.searchParams.get('sinceDays') || 7);
-        sendJson(res, 200, store.listCrossAgentSessions({ includeDismissed, sinceDays }));
+        const token = ensureLatestConfig().bearerToken;
+        const paired = req.headers.authorization === 'Bearer ' + token && !urlObj.searchParams.has('token');
+        const extraSessions = paired ? await liveDesk.attachedAg() : [];
+        if (token !== ensureLatestConfig().bearerToken) {
+          sendJson(res, 401, { ok: false, status: 'not_bound' });
+          return;
+        }
+        sendJson(res, 200, store.listCrossAgentSessions({ includeDismissed, sinceDays, extraSessions }));
+        return;
+      }
+
+      // The current owner's live identity and grant are the authority. A historical
+      // projection can be stale, forged or no longer in the first page of results.
+      const liveMatch = pathname.match(/^\/api\/cross-agent\/sessions\/([^/]+)\/(continue|link|history|new)$/);
+      if (liveMatch && req.method === (liveMatch[2] === 'history' ? 'GET' : 'POST')) {
+        const token = ensureLatestConfig().bearerToken;
+        if (!token || req.headers.authorization !== 'Bearer ' + token || urlObj.searchParams.has('token')) {
+          sendJson(res, 401, { ok: false, status: 'header_required' });
+          return;
+        }
+        let session, body;
+        try {
+          session = parseLiveSession(decodeURIComponent(liveMatch[1]));
+          if (!session) throw Error('Invalid session');
+          if (req.method === 'POST') body = await readJsonBody(req, 48 * 1024);
+        } catch {
+          sendJson(res, 400, { ok: false, status: 'invalid_request' });
+          return;
+        }
+        if (token !== ensureLatestConfig().bearerToken) {
+          sendJson(res, 401, { ok: false, status: 'not_bound' });
+          return;
+        }
+        const act = liveMatch[2];
+        const out = act === 'history' ? await liveDesk.history(session)
+          : act === 'link' ? await liveDesk.link(session, body?.action)
+          : act === 'new' ? await liveDesk.create(session, body)
+          : await liveDesk.send(session, body);
+        if (token !== ensureLatestConfig().bearerToken) {
+          sendJson(res, 401, { ok: false, status: 'not_bound' });
+          return;
+        }
+        sendJson(res, out.status === 'unconfirmed' ? 202 : 200, out);
         return;
       }
 

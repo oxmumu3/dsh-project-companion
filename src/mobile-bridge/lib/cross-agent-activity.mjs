@@ -20,7 +20,7 @@ export const CROSS_AGENT_LABELS = Object.freeze({
 
 const PENDING_CUE_RE = /WAITING_FOR_REVIEW|等待审核|待拍板|待确认|待定|待复核|待过一遍|待终定|需补齐|准备在|卡住|阻塞|blocked|待处理|下一步|待验收/iu;
 const CONCLUDED_CUE_RE = /彻底治好了|已全部落地并实时生效|已全部渲染验收完毕|已按原定.*全部落盘|已正式发布|独立复核.*都已生效|已全部完成并验真|已提交.*并完成验收|搞定了/iu;
-const ACTIVE_STATUSES = new Set(['blocked', 'error', 'waiting']);
+const ACTIVE_STATUSES = new Set(['blocked', 'error', 'waiting', 'running']);
 
 function stripLocalPathTokens(text) {
   return String(text || '')
