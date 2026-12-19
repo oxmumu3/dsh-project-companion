@@ -100,7 +100,10 @@ const dreamFeedbackSchema = z.object({
   provenance: memoryTextSchema(240).optional(),
   effect: memoryTextSchema(240).optional(),
   at: timestampSchema.optional(),
-  correction: z.object({quietHours: proactiveSettingsSchema.shape.quietHours.partial()}).strict().optional(),
+  correction: z.object({
+    quietHours: proactiveSettingsSchema.shape.quietHours.partial(),
+    scope: z.enum(['topic', 'global']).optional(),
+  }).strict().optional(),
 });
 
 export const personalTraitSchema = z.object({
@@ -543,9 +546,14 @@ export function createPersonalProfile({
             continue;
           }
           if (event.kind !== 'explicit' && clue?.id === clueId) continue;
-          const result = replaceStage4Item(stage4Memory, {...event, id, bucket: 'proactive_rules', text: event.summary}, nowIso, legacyIds);
+          // Older desktop clients sent the dedicated quiet-hours key without a scope.
+          const globalHours = event.kind === 'explicit' && event.correction &&
+            (event.correction.scope === 'global' ||
+              (event.correction.scope === undefined && event.patternKey === 'quiet-hours'));
+          const text = event.correction && !globalHours && event.quote.length <= 240 ? event.quote : event.summary;
+          const result = replaceStage4Item(stage4Memory, {...event, id, bucket: 'proactive_rules', text}, nowIso, legacyIds);
           if (!result.ok) continue;
-          if (event.kind === 'explicit' && event.correction) {
+          if (globalHours) {
             const quietHours = {...proactiveSettings.quietHours, ...event.correction.quietHours};
             if (quietHours.start !== quietHours.end && JSON.stringify(quietHours) !== JSON.stringify(proactiveSettings.quietHours)) {
               proactiveSettings.quietHours = quietHours;

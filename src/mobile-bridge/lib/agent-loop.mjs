@@ -43,6 +43,11 @@ const tools = [
     summary: string,
     workspaceTitle: string,
   }, ['markdown']),
+  tool('manage_tracking_item', '管理本地持续跟进。按回执说明是否预约成功。waiting_event 等待新事件，paused 已达六次上限，只有用户明确改期时才能用原 ID、未来时间和本轮原话恢复，禁止另建绕过。', {
+    action: oneOf('list', 'upsert', 'done'),
+    id: string, idempotencyKey: string, content: string, kind: oneOf('todo', 'question', 'meeting', 'watch'),
+    followUpAt: string, followUpInstruction: string, dueAt: string, quote: string, note: string,
+  }, ['action']),
   tool('manage_memory_or_routine', '管理长期偏好、随记与定期例行。例行按用户实际给出的周期、任务和时间登记，未同意的对外通知需单独确认。', {
     kind: oneOf('memory', 'routine'),
     action: oneOf('add', 'update', 'list', 'remove'),
@@ -56,6 +61,7 @@ const tools = [
     topic: string,
     mode: oneOf('replace', 'merge'),
     boundaryCorrection: boolean,
+    correctionScope: { ...oneOf('topic', 'global'), description: '专题或范围不明用 topic，只有用户原话明确要求所有主动提醒静音时用 global。' },
     quietStart: string,
     quietEnd: string,
     title: string,
@@ -64,6 +70,7 @@ const tools = [
     scheduleLabel: string,
     triggerKind: oneOf('daily', 'weekly', 'watch_mail', 'watch_workspace'),
     timeOfDay: string,
+    timeZone: { ...string, description: '用户指定地区时用 IANA 时区名，如 Asia/Shanghai。跟随设备用 device。' },
     weekday: integer,
     watchQuery: string,
     silent: { ...boolean, description: '例行仅刷新或禁止通知时设为 true，只保存回执。' },
@@ -90,6 +97,7 @@ const toolLabels = {
   manage_reminder: '处理随手提醒',
   delegate_dsh_session: '推进工作会话',
   write_full_document: '保存完整文稿',
+  manage_tracking_item: '跟进事项',
   manage_memory_or_routine: '处理记忆与例行',
   propose_confirm_action: '准备执行确认',
 };

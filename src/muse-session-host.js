@@ -468,7 +468,8 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
     if (!result?.ok) {
       // The approvals service is host-wide. Only settle the same ledger request after the gateway attempt.
       const current = await currentRequest();
-      if (!current?.id || current.id !== needs.id || current.callId !== needs.callId) return fallback;
+      if (!current?.id || current.id !== needs.id || current.callId !== needs.callId ||
+          gateway.approvalStale(id, current.id, current.callId)) return fallback;
       const approvals = ctx.get('approvals', false);
       const decide = approvals?.decide ?? approvals?.resolve ?? approvals?.respond;
       if (typeof decide !== 'function') return fallback;

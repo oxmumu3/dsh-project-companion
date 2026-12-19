@@ -27,6 +27,7 @@ export function buildActionConfirmWidget(pendingAction) {
     actionType: pendingAction.actionType,
     riskLevel: pendingAction.riskLevel || classifyActionRisk(pendingAction.actionType),
     status: pendingAction.status || 'pending',
+    ...(pendingAction.expiresAt ? { expiresAt: pendingAction.expiresAt } : {}),
     primaryLabel: pendingAction.primaryLabel || '准奏执行',
     fields: Array.isArray(pendingAction.fields) ? pendingAction.fields : [],
     payload,
@@ -99,6 +100,7 @@ export async function executeMacPendingAction(
       const idNote = draftId ? ` · 草稿 ID ${String(draftId).slice(0, 14)}` : '';
       return {
         ok: true,
+        ...(draftId ? { verifiedReceipt: true } : {}),
         receiptText: `已真实存入${account ? ` ${account} ` : ''}草稿箱（仅存草稿未发送${idNote}）`,
       };
     } catch (err) {
@@ -134,6 +136,7 @@ export async function executeMacPendingAction(
     }
     return {
       ok: true,
+      ...(!res.simulated && res.outcome === 'sent' ? { verifiedReceipt: true } : {}),
       receiptText: res?.simulated
         ? '微信推送通道模拟核验通过（测试环境）'
         : `已通过本机 dsh-wechat 真实投递至微信（${title.slice(0, 18)}）`,

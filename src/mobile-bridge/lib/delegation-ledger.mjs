@@ -12,6 +12,7 @@ export const STALL_CAUSE_LABELS = Object.freeze({
   cancelled_action: '用户取消了外写确认',
   user_takeover: '用户手动中断或中途改向',
   model_empty: '模型返回空结果',
+  worker_tool_issue: '工具执行结果待核对',
   runtime_error: '运行时异常',
 });
 
@@ -101,12 +102,15 @@ export function createDelegationLedger(filePath, { maxEntries = 200 } = {}) {
     durationMs = null,
     now = new Date(),
   } = {}) {
-    const validOutcome = ['completed_100', 'stalled_90', 'failed'].includes(outcome) ? outcome : 'stalled_90';
+    const replied = source === 'worker_session' && outcome === 'replied';
+    const validOutcome = replied || ['completed_100', 'stalled_90', 'failed'].includes(outcome) ? outcome : 'stalled_90';
     let resolvedCause = cause || null;
     let resolvedLabel = redactDetail(label);
     let resolvedDetail = redactDetail(detail);
 
-    if (validOutcome !== 'completed_100' && !resolvedCause) {
+    if (replied) {
+      resolvedLabel ||= '已回复';
+    } else if (validOutcome !== 'completed_100' && !resolvedCause) {
       const classified = classifyDelegationStall(detail || label);
       resolvedCause = classified.cause;
       resolvedLabel = resolvedLabel || classified.label;
@@ -120,7 +124,7 @@ export function createDelegationLedger(filePath, { maxEntries = 200 } = {}) {
       ts: new Date(now).toISOString(),
       source: String(source || 'worker_session'),
       outcome: validOutcome,
-      cause: validOutcome === 'completed_100' ? null : (resolvedCause || 'runtime_error'),
+      cause: validOutcome === 'completed_100' || replied ? null : (resolvedCause || 'runtime_error'),
       label: resolvedLabel || (validOutcome === 'completed_100' ? '完整闭环' : STALL_CAUSE_LABELS.runtime_error),
       detail: resolvedDetail,
       durationMs: Number.isFinite(Number(durationMs)) && Number(durationMs) >= 0 ? Math.round(Number(durationMs)) : null,
@@ -150,13 +154,19 @@ export function createDelegationLedger(filePath, { maxEntries = 200 } = {}) {
     const completed100 = recent.filter((e) => e.outcome === 'completed_100').length;
     const stalled90 = recent.filter((e) => e.outcome === 'stalled_90').length;
     const failed = recent.filter((e) => e.outcome === 'failed').length;
-    const completionRate = total > 0 ? Number((completed100 / total).toFixed(3)) : null;
+    const replied = recent.filter((e) => e.outcome === 'replied').length;
+    const assessed = total - replied;
+    const completionRate = assessed > 0 ? Number((completed100 / assessed).toFixed(3)) : null;
 
     const blockerMap = new Map();
     const bySource = {};
     for (const item of recent) {
       bySource[item.source] ??= { total: 0, completed100: 0, stalled90: 0, failed: 0 };
       bySource[item.source].total += 1;
+      if (item.outcome === 'replied') {
+        bySource[item.source].replied = (bySource[item.source].replied || 0) + 1;
+        continue;
+      }
       if (item.outcome === 'completed_100') bySource[item.source].completed100 += 1;
       else if (item.outcome === 'stalled_90') bySource[item.source].stalled90 += 1;
       else bySource[item.source].failed += 1;
@@ -179,6 +189,7 @@ export function createDelegationLedger(filePath, { maxEntries = 200 } = {}) {
       completed100,
       stalled90,
       failed,
+      replied,
       completionRate,
       topBlockers,
       bySource,

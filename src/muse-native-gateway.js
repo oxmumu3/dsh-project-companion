@@ -77,6 +77,11 @@ export function createNativeMuseGateway({ctx, lifecycle, canRun, foregroundSessi
   let ownerPeer;
   let peerPromise;
   const liveApprovals = new Map();
+  const withdrawn = new Set();
+  const approvalKeys = (sid, approvalId, callId) =>
+    [approvalId, callId].flatMap((id, kind) => validId(id) ? [JSON.stringify([sid, kind, id])] : []);
+  const wasWithdrawn = (sid, approvalId, callId) =>
+    approvalKeys(sid, approvalId, callId).some(key => withdrawn.has(key));
   const recentToolCalls = new Map();
 
   const disposeEvents = typeof ctx?.on === 'function'
@@ -161,6 +166,7 @@ export function createNativeMuseGateway({ctx, lifecycle, canRun, foregroundSessi
   lifecycle?.addEventListener('abort', () => {
     if (typeof disposeEvents === 'function') disposeEvents();
     liveApprovals.clear();
+    withdrawn.clear();
     recentToolCalls.clear();
     void Promise.resolve().then(() => ownerPeer?.dispose?.()).catch(() => {});
   }, {once: true});
@@ -204,6 +210,7 @@ export function createNativeMuseGateway({ctx, lifecycle, canRun, foregroundSessi
     }
     const remoteEvents = Array.isArray(api.gateway.getPendingRemoteEvents?.()) ? api.gateway.getPendingRemoteEvents() : [];
     function add(value) {
+      if (value.kind === 'approval' && wasWithdrawn(value.sessionId, value.approvalId, value.callId)) return;
       const key = JSON.stringify([value.sessionId, value.callId ?? value.approvalId ?? value.id]);
       const prior = pending.get(key) ?? {};
       const row = rowBySession.get(value.sessionId);
@@ -288,7 +295,7 @@ export function createNativeMuseGateway({ctx, lifecycle, canRun, foregroundSessi
         : cleanLine(qs[0]?.prompt ?? '', 240);
       const existing = [...pending.values()].find(item => item.sessionId === row.agentId && item.kind === kind &&
         (!callId || !item.callId || item.callId === callId));
-      const tracked = kind === 'approval' && !existing ? liveApprovals.get(row.agentId) : null;
+      const tracked = kind === 'approval' && !existing && !callId && !approvalId ? liveApprovals.get(row.agentId) : null;
       if (existing) {
         add({
           ...existing,
@@ -411,7 +418,7 @@ export function createNativeMuseGateway({ctx, lifecycle, canRun, foregroundSessi
     for await (const frame of stream) {
       if (frame.type === 'ready') clientId = frame.clientId;
       if (frame.type !== 'waterfall' || frame.agentId !== selected.id || !match(frame) || !validId(clientId)) continue;
-      if (!await selected.allowed() || !await canRun()) return noResult;
+      if (!await selected.allowed() || !await canRun() || !match(frame)) return noResult;
       const result = await api.gateway.dispatchRpc('$events/result', {args: {clientId, eventId: frame.eventId,
         outcome: {kind: 'result', value}}}, timeout, api.owner);
       return result?.ok === true ? {ok: true, accepted: true} : noResult;
@@ -424,17 +431,42 @@ export function createNativeMuseGateway({ctx, lifecycle, canRun, foregroundSessi
     const selected = await gatewaySession(sessionId, signal);
     if (!api || !selected || !await selected.allowed() || !await canRun()) return noResult;
     if (action === 'interrupt') {
+      const live = liveApprovals.get(sessionId);
+      const keys = [
+        ...approvalKeys(sessionId, selected.needs?.id, selected.needs?.callId),
+        ...approvalKeys(sessionId, live?.approvalId, live?.callId),
+      ];
+      for (const item of api.gateway.getPendingRemoteEvents?.() ?? []) {
+        if (item.agentId === sessionId && item.event === 'approval/request') {
+          keys.push(...approvalKeys(sessionId, item.eventId, item.request?.callId));
+        }
+      }
+      for (const key of keys) withdrawn.add(key);
+      while (withdrawn.size > 2048) withdrawn.delete(withdrawn.values().next().value);
       const result = await api.invoke('session', 'cancel', {request: {sessionId}}, signal);
       return result?.accepted === true ? {ok: true, accepted: true} : noResult;
     }
     if (!['approve', 'reject', 'deny'].includes(action)) return noResult;
-    const recorded = selected.needs;
-    const targetId = callId ?? (recorded?.id === approvalId ? recorded?.callId : (recorded?.callId ?? approvalId));
-    const effectiveApprovalId = approvalId ?? recorded?.id;
-    if (!validId(targetId) && !validId(effectiveApprovalId)) return noResult;
-    return settleRemoteEvent(api, selected, signal, frame => frame.event === 'approval/request' && (
-      (validId(targetId) && frame.request?.callId === targetId) || (validId(effectiveApprovalId) && frame.eventId === effectiveApprovalId)
-    ), action === 'approve' ? 'allowed-once' : 'rejected');
+    if ((!validId(callId) && !validId(approvalId)) || (callId != null && !validId(callId)) ||
+        (approvalId != null && !validId(approvalId)) || wasWithdrawn(sessionId, approvalId, callId)) return noResult;
+    // The host may use different IDs for approval/asked and the wire event.
+    // Resolve an alias only through the exact current approval/call pair.
+    const recorded = liveApprovals.get(sessionId) ?? selected.needs;
+    const recordedId = recorded?.approvalId ?? recorded?.id;
+    if (recorded && ((approvalId && recordedId && recordedId !== approvalId) ||
+        (callId && recorded.callId && recorded.callId !== callId))) return noResult;
+    const mappedCall = approvalId && approvalId === recordedId ? recorded.callId : null;
+    const targetCall = callId ?? mappedCall;
+    return settleRemoteEvent(api, selected, signal, frame => {
+      if (frame.event !== 'approval/request' || !validId(frame.eventId) ||
+          wasWithdrawn(sessionId, frame.eventId, frame.request?.callId) ||
+          wasWithdrawn(sessionId, approvalId, targetCall)) return false;
+      const current = liveApprovals.get(sessionId);
+      if (current && ((approvalId && current.approvalId && approvalId !== current.approvalId) ||
+          (targetCall && current.callId && targetCall !== current.callId))) return false;
+      if (targetCall && frame.request?.callId !== targetCall) return false;
+      return !approvalId || frame.eventId === approvalId || Boolean(mappedCall);
+    }, action === 'approve' ? 'allowed-once' : 'rejected');
   }
 
   async function answer(input) {
@@ -472,5 +504,13 @@ export function createNativeMuseGateway({ctx, lifecycle, canRun, foregroundSessi
     return saved ? {ok: true, accepted: true, schedule: saved} : noResult;
   }
 
-  return {preflight, health, prompt, control, answer, schedule};
+  function approvalStale(sessionId, approvalId, callId) {
+    const current = liveApprovals.get(sessionId);
+    return wasWithdrawn(sessionId, approvalId, callId) || Boolean(current && (
+      (approvalId && current.approvalId && approvalId !== current.approvalId) ||
+      (callId && current.callId && callId !== current.callId)
+    ));
+  }
+
+  return {preflight, health, prompt, control, answer, schedule, approvalStale};
 }

@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { runWorkspaceContext } from './context-linker.mjs';
 import { sanitizeForMobileMarkdown, sanitizeForMobileText } from './dot-store.mjs';
 import { renderFlashbackHint } from './flashback-engine.mjs';
+import { quotedIn } from './living-memory.mjs';
 import { clampReasoningEffort, stripForbiddenTerms } from './router-llm.mjs';
 import { PROACTIVE_ALLOWED_CONFIRM_TYPES, wrapUntrustedExternalContent } from './sentinel-guard.mjs';
 import { reduceToolOutput } from './tool-output-reducer.mjs';
@@ -91,6 +92,7 @@ export const CHIEF_OF_STAFF_GUIDE = [
   '2. 【追踪账本（Tracking Items）与自我排程闭环】：',
   '   - 把跨天/跨小时未闭环事项记入追踪账本：todo（主人要办/要回）、question（等他人答复/等账单/等会议链接）、meeting（日程与面试）、watch（长期观察）。',
   '   - 同一事项用稳定的 `idempotencyKey` 原地更新，严禁重复建卡。',
+  '   - 只在复查写入回执 followUpState=scheduled 时承诺复查时间。waiting_event 表示等待新事件，paused 表示六次额度已用尽，禁止自动续期或另建同一事项绕过上限。',
   '   - 若今天/明天有重要日程或面试缺链接、或等对方进一步确认：若影响近期安排先提醒主人一次，同时设置准确的 `followUpAt`（例如 13:00 再复核）并告知主人你几时再核；当后续回执/确认到了，把旧追踪项标为 `done`，并给主人发一句干净的「消警闭环」通知（说明不必再重复付款或处理）。',
   '   - 仅仅收到“已收到/会处理”但不含实质答案的回复不算完结，更新备注继续静默盯盘即可。',
   '3. 【场景处置标准】：',
@@ -505,7 +507,8 @@ function buildGoogleToolsDeclarations({ includeStageAction = false, includeChief
           content: { type: 'STRING' },
           dueAt: { type: 'STRING' },
           dueText: { type: 'STRING' },
-          followUpAt: { type: 'STRING' },
+          followUpAt: { type: 'STRING', description: 'Only promise this time if the returned followUpState is scheduled.' },
+          quote: { type: 'STRING', description: 'Current user’s exact request for a new time to restart a paused item. Never renew automatically.' },
           followUpInstruction: { type: 'STRING' },
           notifiedSummary: { type: 'STRING' },
           sourceRef: { type: 'STRING' },
@@ -620,7 +623,7 @@ async function runGoogleWebSearch(query, paidGemini, fetchImpl = globalThis.fetc
   return { ok: false, error: String(lastErr?.message || '联网检索暂不可用') };
 }
 
-async function executeGoogleTool(name, args = {}, { store, now = new Date(), paidGemini = null, widgetsOut = null, stageActionFn = null, chiefResponseSink = null, proactiveWake = false } = {}) {
+async function executeGoogleTool(name, args = {}, { store, now = new Date(), paidGemini = null, widgetsOut = null, stageActionFn = null, chiefResponseSink = null, proactiveWake = false, userText = null } = {}) {
   if (name === 'chief_respond' && chiefResponseSink && typeof chiefResponseSink === 'object') {
     chiefResponseSink.value = {
       action: args.action,
@@ -702,7 +705,8 @@ async function executeGoogleTool(name, args = {}, { store, now = new Date(), pai
       return store.trackingItems.markDone(args.id || args.idempotencyKey, { scope: 'google_isolated', note: args.note, now });
     }
     if (action === 'upsert') {
-      return { ok: true, ...store.trackingItems.upsert(args, { scope: 'google_isolated', now }) };
+      const userReschedule = !proactiveWake && quotedIn(args.quote, userText);
+      return { ok: true, ...store.trackingItems.upsert(args, { scope: 'google_isolated', now, userReschedule }) };
     }
     return { ok: false, error: `Unknown tracking action: ${action}` };
   }
@@ -960,7 +964,7 @@ export async function runGoogleIsolatedReplyTurn({
     systemInstruction: GOOGLE_ISOLATED_REPLY_SYSTEM_INSTRUCTION,
     contents,
     tools: buildGoogleToolsDeclarations({ includeStageAction: true }),
-    toolRunner: (name, args) => executeGoogleTool(name, args, { store, now, paidGemini, widgetsOut: widgets, stageActionFn }),
+    toolRunner: (name, args) => executeGoogleTool(name, args, { store, now, paidGemini, widgetsOut: widgets, stageActionFn, userText }),
   });
   if (!res.ok) return { ok: false, error: res.error || 'Gemini 响应失败' };
   return {

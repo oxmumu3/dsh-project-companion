@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { computeNextRunAt, refreshRoutineRuntimeFields } from './routines-engine.mjs';
+import { computeNextRunAt, normalizeRoutineTimeZone, refreshRoutineRuntimeFields } from './routines-engine.mjs';
 import { readDeepSeekApiKey, stripForbiddenMarkdown, stripForbiddenTerms } from './router-llm.mjs';
 import {
   createPulseWatermarks, evaluateQuietGate, EVENT_SETTLE_MS, GOOGLE_PULSE_SOURCES,
@@ -33,16 +33,12 @@ function localDateKey(d = new Date()) {
 }
 
 function routineDay(routine, date) {
-  if (routine.timeZone) {
-    try {
-      return new Intl.DateTimeFormat('sv-SE', { timeZone: routine.timeZone.trim() }).format(date);
-    } catch { /* same local fallback as computeNextRunAt */ }
-  }
-  return localDateKey(date);
+  const timeZone = normalizeRoutineTimeZone(routine.timeZone);
+  return timeZone ? new Intl.DateTimeFormat('sv-SE', { timeZone }).format(date) : localDateKey(date);
 }
 
 // User-configured routines remain independent of discretionary Stage 4 proposals.
-export async function runProactivePulseTick({ store, now, force = false, proactive } = {}) {
+export async function runProactivePulseTick({ store, now, force = false, proactive, shouldYield = () => false } = {}) {
   if (!store || !store.state) return { triggered: 0, events: [] };
 
   const explicitClock = now !== undefined;
@@ -75,10 +71,23 @@ export async function runProactivePulseTick({ store, now, force = false, proacti
   // 1. Evaluate due M3 Routines (`daily`, `weekly`, `watch_workspace`)
   const routines = Array.isArray(store.state.routines) ? store.state.routines : [];
   for (let i = 0; i < routines.length; i++) {
+    // Never interrupt a running routine. Persist its receipt before leaving
+    // unclaimed work due for the next tick, without charging a failed attempt.
+    if (shouldYield()) break;
     const r = routines[i];
     if (!r || r.active === false) continue;
 
     if (r.triggerKind === 'daily' || r.triggerKind === 'weekly') {
+      // Never execute an invalid legacy schedule in the machine's current zone.
+      try { normalizeRoutineTimeZone(r.timeZone); }
+      catch {
+        const paused = refreshRoutineRuntimeFields(r, tickNow);
+        if (r.nextRunAt !== null || r.retrySlotAt !== null || r.nextRunLabel !== paused.nextRunLabel) {
+          routines[i] = paused;
+          stateDirty = true;
+        }
+        continue;
+      }
       const dueAt = Number(r.nextRunAt);
       if (force || (Number.isFinite(dueAt) && dueAt <= nowMs)) {
         if (inFlightRoutines.has(r.id) || store.isRoutineRunning?.(r.id)) continue;
@@ -184,7 +193,8 @@ export async function runProactivePulseTick({ store, now, force = false, proacti
     store.saveStateFromPulse?.();
   }
 
-  const proactiveResult = await proactive?.tick({ now: tickNow, force });
+  if (shouldYield()) return { triggered: events.length, events, pending: true, yielded: true };
+  const proactiveResult = await proactive?.tick({ now: tickNow, force, shouldYield });
   const allEvents = [...events, ...(proactiveResult?.events ?? [])];
   return { ...proactiveResult, triggered: allEvents.length, events: allEvents };
 }
@@ -741,7 +751,7 @@ export function createStage4ProactivePulse({
     } catch { /* Reaching the transport spent the reservation. */ }
   }
 
-  async function evaluateChiefWake(groups, dueFollowUps, { google, wakeFn, settings, instant, now, events }) {
+  async function evaluateChiefWake(groups, dueFollowUps, { google, wakeFn, settings, instant, now, events, shouldYield }) {
     const unique = new Map(groups.flatMap(group => group.events)
       .filter(event => !Object.hasOwn(ledger.daily.seen, event.key)).map(event => [event.key, event]));
     const changed = [...unique.values()];
@@ -766,6 +776,7 @@ export function createStage4ProactivePulse({
     const readingSources = [...new Set(rows.map(row => row.readerSource).filter(Boolean))];
     if (readingSources.length && !await canDeliver(readingSources)) return false;
 
+    if (shouldYield()) return false;
     const outcome = await wakeFn({
       events: rows,
       dueFollowUps,
@@ -826,7 +837,7 @@ export function createStage4ProactivePulse({
     return false;
   }
 
-  async function evaluate(groups, { google, modelAvailable, settings, instant, now, events }) {
+  async function evaluate(groups, { google, modelAvailable, settings, instant, now, events, shouldYield }) {
     if (!groups.length) return false;
     const unique = new Map(groups.flatMap(group => group.events)
       .filter(event => !Object.hasOwn(ledger.daily.seen, event.key)).map(event => [event.key, event]));
@@ -851,6 +862,7 @@ export function createStage4ProactivePulse({
 
     const readingSources = [...new Set(rows.map(row => row.readerSource))];
     if (!await canDeliver(readingSources)) return false;
+    if (shouldYield()) return false;
     // An incomplete provider receipt can still consume tokens. Reserve the
     // daily dedup key and advance the delivered source cursor before dispatch.
     for (const row of changed) ledger.daily.seen[row.key] = 'Track';
@@ -1020,7 +1032,7 @@ export function createStage4ProactivePulse({
     finally { await save?.(); }
   }
 
-  async function run({ now, force = false } = {}) {
+  async function run({ now, force = false, shouldYield = () => false } = {}) {
     const explicitClock = now !== undefined;
     now = new Date(now ?? clock());
     if (!Number.isFinite(now.getTime())) return { triggered: 0, events: [] };
@@ -1036,6 +1048,10 @@ export function createStage4ProactivePulse({
       return { triggered: 0, events };
     }
     let dirty = ensureDailyBudget(now);
+    const yieldPending = async () => {
+      if (dirty) await save?.();
+      return { triggered: events.length, events, pending: true, yielded: true };
+    };
     const expiredSources = watermarks.expireStale?.(now) ?? [];
     if (expiredSources.length > 0) {
       dirty = true;
@@ -1073,6 +1089,7 @@ export function createStage4ProactivePulse({
         }
       }
     }
+    if (shouldYield()) return yieldPending();
     const due = pulsePollDue(lastPoll, now, settings.cadence, force);
     const googleAvailable = isGeminiBinding(paidGemini);
     const sources = new Set([...watermarks.localSources, ...(googleAvailable ? GOOGLE_PULSE_SOURCES : [])]);
@@ -1081,6 +1098,7 @@ export function createStage4ProactivePulse({
       if (due) lastPoll = now.getTime();
     }
 
+    if (shouldYield()) return yieldPending();
     const localDueFollowUps = typeof readDueFollowUps === 'function' ? await readDueFollowUps('local', now) : [];
     const googleDueFollowUps = googleAvailable && typeof readDueFollowUps === 'function'
       ? await readDueFollowUps('google_isolated', now)
@@ -1090,6 +1108,7 @@ export function createStage4ProactivePulse({
     if (hasReadyEvents || localDueFollowUps.length > 0 || googleDueFollowUps.length > 0) {
       const localGroups = hasReadyEvents ? await watermarks.collect(now, watermarks.localSources) : [];
       const googleGroups = (hasReadyEvents && googleAvailable) ? await watermarks.collect(now, GOOGLE_PULSE_SOURCES) : [];
+      if (shouldYield()) return yieldPending();
 
       if (typeof runLocalWake === 'function') {
         if (localGroups.length > 0 || localDueFollowUps.length > 0) {
@@ -1112,26 +1131,27 @@ export function createStage4ProactivePulse({
             now,
           });
           dirty = await evaluateChiefWake(localGroups, localDueFollowUps, {
-            google: false, wakeFn: runLocalWake, settings, instant, now, events,
+            google: false, wakeFn: runLocalWake, settings, instant, now, events, shouldYield,
           }) || dirty;
         }
       } else if (localGroups.length > 0) {
         dirty = await evaluate(localGroups, {
-          google: false, modelAvailable: typeof classifyLocal === 'function',
+          google: false, modelAvailable: typeof classifyLocal === 'function', shouldYield,
           settings, instant, now, events,
         }) || dirty;
       }
 
+      if (shouldYield()) return yieldPending();
       if (googleAvailable) {
         if (typeof runGoogleWake === 'function') {
           if (googleGroups.length > 0 || googleDueFollowUps.length > 0) {
             dirty = await evaluateChiefWake(googleGroups, googleDueFollowUps, {
-              google: true, wakeFn: runGoogleWake, settings, instant, now, events,
+              google: true, wakeFn: runGoogleWake, settings, instant, now, events, shouldYield,
             }) || dirty;
           }
         } else if (googleGroups.length > 0) {
           dirty = await evaluate(googleGroups, {
-            google: true, modelAvailable: true, settings, instant, now, events,
+            google: true, modelAvailable: true, settings, instant, now, events, shouldYield,
           }) || dirty;
         }
       }
@@ -1141,6 +1161,7 @@ export function createStage4ProactivePulse({
           { now, settings, instant, events }) || dirty;
       }
     }
+    if (shouldYield()) return yieldPending();
     if (due && !events.some(e => e.kind === 'prepared')) await prepareReminder(now, instant, events);
     if (dirty) await save?.();
     return { triggered: events.length, events, pending: watermarks.pendingIn(sources) || deferredQueue.length > 0 };

@@ -12,6 +12,7 @@
   "exports": {
     ".": "./index.js",
     "./package.json": "./package.json",
+    "./task-page": "./src/mobile-bridge/lib/task-page-client.mjs",
     "./client": "./dist/client.js"
   },
   "bin": {

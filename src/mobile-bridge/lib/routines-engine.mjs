@@ -67,17 +67,40 @@ function parseTimeOfDay(text, fallbackTime = '09:00') {
   return fallbackTime;
 }
 
+// Only a missing zone or an explicit device selection follows the system clock.
+// Intl accepts offsets and some ambiguous abbreviations, which are not place names.
+export function normalizeRoutineTimeZone(value) {
+  if (value == null || value === 'device') return null;
+  const zone = typeof value === 'string' ? value.trim() : '';
+  if (zone.includes('/') || /^(?:UTC|GMT)$/iu.test(zone)) {
+    try { return new Intl.DateTimeFormat('en', { timeZone: zone }).resolvedOptions().timeZone; }
+    catch { /* Report a bad schedule at the input boundary. */ }
+  }
+  throw new RangeError('例行时区无效，请指定 IANA 时区（如 Asia/Shanghai）或 device 跟随设备');
+}
+
 export function formatNextRunLabel(routine, now = new Date()) {
   if (!routine) return '';
   if (routine.active === false) return '已暂停';
   if (routine.triggerKind === 'watch_mail' || routine.triggerKind === 'watch_workspace') {
     return '静默守候中';
   }
+  let zone;
+  try { zone = normalizeRoutineTimeZone(routine.timeZone); }
+  catch { return '时区无效，已暂停执行，请重新指定时区'; }
   const nextTs = Number(routine.nextRunAt);
   if (!Number.isFinite(nextTs) || nextTs <= 0) {
     return routine.timeOfDay ? `待触发 · ${routine.timeOfDay}` : '按计划运行';
   }
   const nextDate = new Date(nextTs);
+  if (zone) {
+    const parts = readZonedParts(nextDate, zone);
+    const today = readZonedParts(now, zone);
+    const day = p => Date.UTC(p.year, p.month - 1, p.day);
+    const delta = (day(parts) - day(today)) / 86_400_000;
+    const label = delta === 0 ? '今日' : delta === 1 ? '明日' : `${parts.month}月${parts.day}日`;
+    return `${label} ${String(parts.hour).padStart(2, '0')}:${String(parts.minute).padStart(2, '0')} 执行（${zone}）`;
+  }
   const clock = `${String(nextDate.getHours()).padStart(2, '0')}:${String(nextDate.getMinutes()).padStart(2, '0')}`;
   const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const startNext = new Date(nextDate.getFullYear(), nextDate.getMonth(), nextDate.getDate()).getTime();
@@ -164,34 +187,27 @@ export function computeNextRunAt(routine, now = new Date(), { timeZone = null } 
   const hour = Number.parseInt(hhStr, 10);
   const hh = Number.isNaN(hour) ? 9 : Math.min(23, Math.max(0, hour));
   const mm = Math.min(59, Math.max(0, Number(mmStr) || 0));
-  const tz = typeof (timeZone || routine.timeZone) === 'string' && (timeZone || routine.timeZone).trim()
-    ? String(timeZone || routine.timeZone).trim()
-    : null;
-
+  const tz = normalizeRoutineTimeZone(timeZone ?? routine.timeZone);
   if (tz) {
-    try {
-      const nowParts = readZonedParts(now, tz);
-      if (routine.triggerKind === 'weekly') {
-        const targetIsoDay = Number(routine.weekday) || 5;
-        let deltaDays = (targetIsoDay - nowParts.isoWeekday + 7) % 7;
-        let targetDate = addCalendarDays(nowParts, deltaDays);
-        let candidateMs = resolveZonedWallTimeMs({ ...targetDate, hour: hh, minute: mm, timeZone: tz });
-        if (candidateMs <= now.getTime() + 30_000) {
-          targetDate = addCalendarDays(nowParts, deltaDays + 7);
-          candidateMs = resolveZonedWallTimeMs({ ...targetDate, hour: hh, minute: mm, timeZone: tz });
-        }
-        return candidateMs;
-      }
-      let targetDate = { year: nowParts.year, month: nowParts.month, day: nowParts.day };
+    const nowParts = readZonedParts(now, tz);
+    if (routine.triggerKind === 'weekly') {
+      const targetIsoDay = Number(routine.weekday) || 5;
+      let deltaDays = (targetIsoDay - nowParts.isoWeekday + 7) % 7;
+      let targetDate = addCalendarDays(nowParts, deltaDays);
       let candidateMs = resolveZonedWallTimeMs({ ...targetDate, hour: hh, minute: mm, timeZone: tz });
       if (candidateMs <= now.getTime() + 30_000) {
-        targetDate = addCalendarDays(nowParts, 1);
+        targetDate = addCalendarDays(nowParts, deltaDays + 7);
         candidateMs = resolveZonedWallTimeMs({ ...targetDate, hour: hh, minute: mm, timeZone: tz });
       }
       return candidateMs;
-    } catch {
-      // Invalid IANA timeZone falls back to local system timezone.
     }
+    let targetDate = { year: nowParts.year, month: nowParts.month, day: nowParts.day };
+    let candidateMs = resolveZonedWallTimeMs({ ...targetDate, hour: hh, minute: mm, timeZone: tz });
+    if (candidateMs <= now.getTime() + 30_000) {
+      targetDate = addCalendarDays(nowParts, 1);
+      candidateMs = resolveZonedWallTimeMs({ ...targetDate, hour: hh, minute: mm, timeZone: tz });
+    }
+    return candidateMs;
   }
 
   if (routine.triggerKind === 'weekly') {
@@ -216,6 +232,10 @@ export function computeNextRunAt(routine, now = new Date(), { timeZone = null } 
 }
 
 export function refreshRoutineRuntimeFields(routine, now = new Date()) {
+  if (routine.triggerKind === 'daily' || routine.triggerKind === 'weekly') {
+    try { normalizeRoutineTimeZone(routine.timeZone); }
+    catch { return { ...routine, nextRunAt: null, retrySlotAt: null, nextRunLabel: formatNextRunLabel(routine, now) }; }
+  }
   const nextRunAt =
     routine.triggerKind === 'daily' || routine.triggerKind === 'weekly'
       ? Number.isFinite(Number(routine.nextRunAt)) && Number(routine.nextRunAt) > now.getTime()

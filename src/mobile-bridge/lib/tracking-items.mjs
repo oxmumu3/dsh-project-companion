@@ -51,7 +51,7 @@ function normalizeItem(raw) {
     content,
     dueAt: isoOrNull(raw.dueAt),
     dueText: cleanText(raw.dueText, 160) || null,
-    followUpAt: isoOrNull(raw.followUpAt),
+    followUpAt: status === 'open' && checkCount < MAX_CHECKS ? isoOrNull(raw.followUpAt) : null,
     ...(status === 'open' && lease?.id && Number.isFinite(lease.until)
       ? { followUpLease: { id: lease.id, until: lease.until } } : {}),
     followUpInstruction: cleanText(raw.followUpInstruction, 800) || null,
@@ -64,8 +64,21 @@ function normalizeItem(raw) {
   };
 }
 
-function publicItem({ followUpLease, ...item }) {
+function withoutLease({ followUpLease, ...item }) {
   return item;
+}
+
+function publicItem(raw) {
+  const item = withoutLease(raw);
+  const followUpState = item.status === 'done' ? 'done'
+    : item.checkCount >= MAX_CHECKS ? 'paused'
+      : item.followUpAt ? 'scheduled' : 'waiting_event';
+  return {
+    ...item, followUpState,
+    ...(followUpState === 'paused'
+      ? { followUpAt: null, pauseReason: '已达 6 次自动复查上限，仍未结案。等你明确改期后继续。' }
+      : {}),
+  };
 }
 
 export class TrackingItemsStore {
@@ -146,7 +159,7 @@ export class TrackingItemsStore {
     const settleFollowUps = () => {
       // Explicit reschedules, cancellations and completions supersede the lease.
       this.#replaceItems(this.items.map(item => item.followUpLease?.id === lease.id
-        ? { ...publicItem(item), followUpAt: null, checkCount: item.checkCount + 1, updatedAt: new Date(now).toISOString() }
+        ? { ...withoutLease(item), followUpAt: null, checkCount: item.checkCount + 1, updatedAt: new Date(now).toISOString() }
         : item));
     };
     // A notification must first have a receipt or a persisted deferred entry.
@@ -179,10 +192,12 @@ export class TrackingItemsStore {
     };
     this.items[idx] = claimed;
     this.#save();
-    return { ...claimed };
+    return publicItem(claimed);
   }
 
-  upsert(input = {}, { scope = 'local', now = new Date() } = {}) {
+  // Only a verified user turn can grant a new budget. Never accept that
+  // authority from the model's input object or an automatic wake.
+  upsert(input = {}, { scope = 'local', now = new Date(), userReschedule = false } = {}) {
     const targetScope = normalizeScope(scope);
     const nowIso = new Date(now).toISOString();
     const idParam = cleanText(input.id, 120);
@@ -210,7 +225,13 @@ export class TrackingItemsStore {
 
     const followUpAt = status === 'done' ? null
       : input.followUpAt !== undefined ? isoOrNull(input.followUpAt) : existing?.followUpAt ?? null;
+    if (status === 'open' && input.followUpAt != null && !followUpAt) {
+      throw new Error('复查时间无效，请提供带时区的 ISO 时间');
+    }
     const settled = existing?.followUpLease && followUpAt !== existing.followUpAt;
+    const checked = (existing?.checkCount ?? 0) + (settled && existing.followUpLease.until > +new Date(now) ? 1 : 0);
+    const resume = userReschedule === true && existing?.checkCount >= MAX_CHECKS
+      && input.followUpAt != null && followUpAt && Date.parse(followUpAt) > Date.parse(nowIso);
     const next = normalizeItem({
       id: existing?.id || idParam || `trk-${crypto.randomUUID().slice(0, 12)}`,
       idempotencyKey: keyParam || existing?.idempotencyKey || null,
@@ -230,7 +251,7 @@ export class TrackingItemsStore {
         : existing?.notifiedSummary ?? null,
       note: input.note !== undefined ? input.note : existing?.note ?? null,
       sourceRef: input.sourceRef !== undefined ? input.sourceRef : existing?.sourceRef ?? null,
-      checkCount: (existing?.checkCount ?? 0) + (settled && existing.followUpLease.until > +new Date(now) ? 1 : 0),
+      checkCount: resume ? 0 : checked,
       createdAt: existing?.createdAt ?? nowIso,
       updatedAt: nowIso,
     });
@@ -255,7 +276,7 @@ export class TrackingItemsStore {
     if (idx < 0) return { ok: false, error: '未找到该跟进事项' };
     const nowIso = new Date(now).toISOString();
     const updated = {
-      ...publicItem(this.items[idx]),
+      ...withoutLease(this.items[idx]),
       status: 'done',
       followUpAt: null,
       ...(note ? { note: cleanText(note, 500) } : {}),
@@ -263,7 +284,7 @@ export class TrackingItemsStore {
     };
     this.items[idx] = updated;
     this.#save();
-    return { ok: true, item: { ...updated } };
+    return { ok: true, item: publicItem(updated) };
   }
 
   remove(id, { scope = 'local' } = {}) {

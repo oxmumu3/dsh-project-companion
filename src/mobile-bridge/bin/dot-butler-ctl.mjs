@@ -160,6 +160,10 @@ function buildPayload(positionals, flags) {
         ...(flags.bucket ? { bucket: String(flags.bucket) } : {}),
         ...(flags.text ? { text: String(flags.text) } : {}),
         ...(flags.quote ? { quote: String(flags.quote) } : {}),
+        ...(flags['correction-scope'] ? { boundaryCorrection: true, correctionScope: String(flags['correction-scope']) } : {}),
+        ...(flags.topic ? { topic: String(flags.topic) } : {}),
+        ...(flags['quiet-start'] ? { quietStart: String(flags['quiet-start']) } : {}),
+        ...(flags['quiet-end'] ? { quietEnd: String(flags['quiet-end']) } : {}),
       },
     };
   }
@@ -190,6 +194,7 @@ function buildPayload(positionals, flags) {
         ...((flags.prompt || flags.instruction) ? { instruction: String(flags.prompt || flags.instruction) } : {}),
         ...(flags.cadence ? { cadence: String(flags.cadence) } : {}),
         ...(flags.time ? { timeOfDay: String(flags.time) } : {}),
+        ...(flags['time-zone'] !== undefined ? { timeZone: String(flags['time-zone']) } : {}),
         ...(flags.weekday ? { weekday: Number(flags.weekday) } : {}),
         ...(flags.enabled !== undefined ? { active: toBool(flags.enabled) } : {}),
         ...(['silent', 'dot', 'wechat'].includes(flags.delivery)
@@ -417,6 +422,7 @@ function buildPayload(positionals, flags) {
         ...(flags['due-at'] ? { dueAt: String(flags['due-at']) } : {}),
         ...(flags['due-text'] ? { dueText: String(flags['due-text']) } : {}),
         ...(flags['follow-up-at'] ? { followUpAt: String(flags['follow-up-at']) } : {}),
+        ...(flags.quote ? { quote: String(flags.quote) } : {}),
         ...(flags.check ? { followUpInstruction: String(flags.check) } : {}),
         ...(flags.notified ? { notifiedSummary: String(flags.notified) } : {}),
         ...(flags['source-ref'] ? { sourceRef: String(flags['source-ref']) } : {}),

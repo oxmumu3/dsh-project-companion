@@ -1,3 +1,5 @@
+import { createMeetingRecovery } from './meeting-recovery.mjs';
+import { createTaskPages } from './task-page.mjs';
 import { createLiveDesk, parseLiveSession } from './live-desk.mjs';
 import crypto, { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -102,6 +104,7 @@ const LOCAL_HARDWARE_STATUS = new Set(['/api/tab5/status', '/api/smarthome/statu
 
 const LOOPBACK_ONLY_ROUTES = new Set([
   ...LOCAL_HARDWARE_STATUS,
+  '/api/task-page/owner',
   '/api/mcp/device-call',
   '/api/butler/tool',
   '/api/inbox/push',
@@ -127,6 +130,8 @@ const REMOTE_MOBILE_EXACT_ROUTES = Object.freeze({
     '/api/device/capabilities',
   ]),
   POST: new Set([
+    '/api/task-page',
+    '/api/meetings',
     '/api/pair',
     '/api/pair/request-pin',
     '/api/attachments/upload',
@@ -327,6 +332,19 @@ export function createDotMobileServer({
   const useHostAg = dshHome && path.resolve(dshHome) === path.resolve(os.homedir(), '.dsh');
   const liveDesk = createLiveDesk({ agConfig:useHostAg ? undefined : null, ...liveOptions, stateDir: resolvedStateDir, getToken: () => ensureLatestConfig().bearerToken,
     codexHome: store.codexHome });
+  const meetings = createMeetingRecovery({stateDir:resolvedStateDir});
+  const taskPages = createTaskPages({
+    identity: () => {
+      const c = ensureLatestConfig();
+      return [c.bearerToken,c.pairedCount,c.lastPairedAt].join(':');
+    },
+    announce: () => {
+      if (enableNotifications) void store.pushInboxDelivery({
+        title:'任务网页等你处理', text:'电脑上的任务已暂停。请在已配对设备上核对站点，处理后交还原任务。',
+        source:'task-page', skipWeChatFallback:true,
+      }).catch(()=>{});
+    },
+  });
   store.startWatchingDsh();
 
   const pairAttemptsByKey = new Map();
@@ -645,6 +663,7 @@ export function createDotMobileServer({
         }
         if (op === 'stage_approval') {
           const out = await store.stageMcpApproval({
+            expiresAt: body?.expiresAt,
             actionType: body?.actionType || 'mcp_approval',
             title: body?.title || '外部协作拍板请求',
             summary: body?.summary || '',
@@ -726,6 +745,26 @@ export function createDotMobileServer({
       // Require Bearer token for all routes below
       if (!isAuthorized(req, urlObj)) {
         sendJson(res, 401, { ok: false, error: '凭证已失效，请在「连接」页重新配对电脑' });
+        return;
+      }
+
+      if (req.method === 'POST' && ['/api/task-page','/api/task-page/owner','/api/meetings'].includes(pathname)) {
+        const local = pathname.endsWith('/owner');
+        const trusted = () => !req.headers.origin && !urlObj.search &&
+          safeTimingEqualString(req.headers.authorization || '', 'Bearer ' + ensureLatestConfig().bearerToken);
+        if (!trusted() || (local && !isStrictLoopbackRequest(req))) {
+          sendJson(res,403,{ok:false,code:'native_only'});
+          return;
+        }
+        const body = await readJsonBody(req,local ? 3*1024*1024 : 8192);
+        if (!trusted()) {sendJson(res,403,{ok:false,code:'pair_again'});return;}
+        try {
+          const result = pathname==='/api/meetings' ? meetings.handle(body || {})
+            : local ? taskPages.producer(body || {}) : taskPages.mobile(body || {});
+          sendJson(res,200,{ok:true,...result});
+        } catch (err) {
+          sendJson(res,err.status || 400,{ok:false,code:err.status ? err.code : 'invalid_request'});
+        }
         return;
       }
 
@@ -1553,6 +1592,7 @@ export function createDotMobileServer({
         serverStopped = false;
         const addr = server.address();
         boundPort = typeof addr === 'object' && addr ? addr.port : listenPort;
+        meetings.start();
         atomicWriteJson(butlerEndpointPath, { port: boundPort, pid: process.pid });
         const expectedFingerprint = computeTokenFingerprint(config.bearerToken);
         if (enableBonjour) {
@@ -1670,6 +1710,8 @@ export function createDotMobileServer({
   const stop = () =>
     new Promise((resolve) => {
       serverStopped = true;
+      taskPages.stop();
+      meetings.stop();
       if (broadcastTimer) {
         clearTimeout(broadcastTimer);
         broadcastTimer = null;

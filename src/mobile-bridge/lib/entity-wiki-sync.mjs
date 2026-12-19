@@ -12,12 +12,12 @@
 
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { computeContentHash, hashPrefix, MAX_LIST_ITEMS } from './entity-dossier-wiki.mjs';
 import { isNonRetryableConsolidationError, normalizeCalendarDate, sliceUnicodeSafe } from './text-hygiene.mjs';
 
 const FIXTURE_ROOT_RE = /\/output\/[^/]*fixtures\//i;
 const GOOGLE_SOURCES = new Set(['google_suite', 'gmail', 'calendar', 'drive', 'docs', 'sheets', 'slides']);
 const ALLOWED_MEMORY_SOURCES = new Set(['manual', 'chat', 'workspace', 'flomo']);
-const MAX_SAFE_LIST_ITEMS = 18;
 
 const KNOWN_WORKSPACE_ALIASES = new Map([
   ['dot-ios-mobile', ['DSH Dot', 'DotMobile', 'Dot 手机端', 'Dot iOS']],
@@ -60,22 +60,38 @@ function isoDay(raw, fallbackDate) {
   return (fallbackDate instanceof Date ? fallbackDate : new Date(fallbackDate || Date.now())).toISOString().slice(0, 10);
 }
 
-function stripRefs(text) {
-  return squash(String(text ?? '').replace(/\[\[ref:[^\]]+\]\]/gu, ''), 500).toLowerCase();
+const fingerprint = text => hashPrefix(computeContentHash(text));
+const sourceOf = text => /\[\[ref:([A-Za-z0-9_.:/-]+)\]\]$/u.exec(text)?.[1];
+
+function ownedBySync(page, id, text, legacy = false) {
+  return page?.localSync ? page.localSync.hashes[id] === fingerprint(text) : legacy;
 }
 
-function buildIncrementalOps(priorItems = [], candidateTexts = []) {
-  const existingNorm = new Set(priorItems.map((item) => stripRefs(item.text)));
-  const remaining = Math.max(0, MAX_SAFE_LIST_ITEMS - priorItems.length);
-  if (remaining === 0) return [];
+// A snapshot may cover just one source. Reconcile only known, unchanged generated
+// rows. Remove stale assertions through the normal audited retraction operation.
+function reconcile(prior, field, candidates, { owns, authoritative, skipped, key }) {
+  const remaining = new Set(candidates.map(text => squash(text, 460)).filter(Boolean));
+  const suppressed = new Set(prior?.localSync?.suppressed || []);
+  const old = prior?.[field] ?? [];
   const ops = [];
-  for (const rawText of candidateTexts) {
-    if (ops.length >= remaining) break;
-    const clean = squash(rawText, 460);
-    const norm = stripRefs(clean);
-    if (!clean || !norm || existingNorm.has(norm)) continue;
-    existingNorm.add(norm);
-    ops.push({ text: clean });
+  let count = old.length;
+  for (const { id, text } of old) {
+    const ref = sourceOf(text);
+    const digest = prior?.localSync?.hashes[id];
+    if (digest && digest !== fingerprint(text)) suppressed.add(digest);
+    if (remaining.delete(text)) continue;
+    if (!ref || !owns(id) || !authoritative(ref, text)) continue;
+    ops.push({ id, retracted: '已由来源的最新状态取代' });
+    count--;
+  }
+  for (const text of remaining) {
+    if (suppressed.has(fingerprint(text))) continue;
+    if (count >= MAX_LIST_ITEMS) {
+      skipped.push({ key, field, code: 'LIST_LIMIT_EXCEEDED', error: '保留已有记录，列表已满，未写入全部新条目' });
+      break;
+    }
+    ops.push({ text });
+    count++;
   }
   return ops;
 }
@@ -84,16 +100,14 @@ function isGoogleProtectedDossier(dossier) {
   if (!dossier || typeof dossier !== 'object') return true;
   const id = String(dossier.id || '');
   if (!id || id.startsWith('dot-butler-')) return true;
-  if (GOOGLE_SOURCES.has(dossier.prebakeTrigger?.source)) return true;
-  if (GOOGLE_SOURCES.has(dossier.source)) return true;
-  return false;
+  return isGoogleProtectedHandoffOrDoc(dossier) ||
+    Boolean(dossier.prebakeTrigger && isGoogleProtectedHandoffOrDoc(dossier.prebakeTrigger));
 }
 
 function isGoogleProtectedHandoffOrDoc(item) {
   if (!item || typeof item !== 'object') return true;
-  if (item.privacyScope === 'google_isolated') return true;
-  if (GOOGLE_SOURCES.has(String(item.source || '').toLowerCase())) return true;
-  return false;
+  if (item.privacyScope === 'google_isolated' || item.scope === 'google_isolated') return true;
+  return [item.source, item.sourceKind].some(source => GOOGLE_SOURCES.has(String(source || '').toLowerCase()));
 }
 
 export function syncEntityWikiFromLocalState({
@@ -102,6 +116,8 @@ export function syncEntityWikiFromLocalState({
   dossiers = [],
   memoryItems = [],
   trackingItems = [],
+  trackingItemsComplete = false,
+  memoryItemsComplete = false,
   handoffs = [],
   workspaceProgress = [],
   isAllowedSession = () => true,
@@ -115,9 +131,31 @@ export function syncEntityWikiFromLocalState({
   let updated = 0;
   const skipped = [];
 
-  const safeUpsert = (key, payload) => {
+  const syncPage = (key, prior, legacyItem, legacySummary = false, sourceAt = null) => {
+    const owned = new Set();
+    for (const field of ['facts', 'openItems', 'decisions']) {
+      for (const { id, text } of prior?.[field] ?? []) {
+        if (ownedBySync(prior, id, text, legacyItem(field, text))) owned.add(id);
+      }
+    }
+    if (!prior || ownedBySync(prior, 'summary', prior.summary, legacySummary)) owned.add('summary');
+    if (!prior || ownedBySync(prior, 'title', prior.title, legacySummary && prior.summary.includes('「' + prior.title + '」'))) {
+      owned.add('title');
+    }
+    const ops = (field, candidates, authoritative) => reconcile(prior, field, candidates, {
+      key, owns: id => owned.has(id), authoritative, skipped,
+    });
+    const write = payload => safeUpsert(key, {
+      ...payload,
+      ...(prior && !owned.has('title') ? { title: prior.title } : {}),
+      expectedHash: prior?.contentHash ?? 'new',
+    }, owned, sourceAt);
+    return { ops, write, canUpdateSummary: owned.has('summary') };
+  };
+
+  const safeUpsert = (key, payload, owned, sourceAt) => {
     try {
-      const res = entityWiki.upsertPage(payload, { now });
+      const res = entityWiki.upsertPage(payload, { now, localSync: { owned, sourceAt } });
       if (res.created) created += 1;
       else updated += 1;
       return res;
@@ -133,18 +171,35 @@ export function syncEntityWikiFromLocalState({
   };
 
   const safeWorkspaces = (Array.isArray(workspaces) ? workspaces : [])
-    .filter((ws) => ws && typeof ws.root === 'string' && !FIXTURE_ROOT_RE.test(ws.root));
+    .filter((ws) => !isGoogleProtectedHandoffOrDoc(ws) && typeof ws.root === 'string' && !FIXTURE_ROOT_RE.test(ws.root));
 
+  // Use the same source version for a session and its project. An older
+  // observation must not reopen work after a newer closing event.
+  const sessions = new Map();
   const safeDossiers = (Array.isArray(dossiers) ? dossiers : [])
     .filter((d) => !isGoogleProtectedDossier(d) && isAllowedSession(d.id) && squash(d.title, 120).length > 0)
     .sort((a, b) => (Date.parse(b.updatedAt || '') || 0) - (Date.parse(a.updatedAt || '') || 0))
-    .slice(0, 30);
+    .filter(d => {
+      const slug = slugifyEntity(`ses-${d.id}`, 'ses');
+      const key = `session/${slug}`;
+      if (sessions.size >= 30 || sessions.has(key)) return false;
+      const prior = entityWiki.readPage(key);
+      const sourceAt = Date.parse(d.updatedAt || '');
+      if (sourceAt < prior?.localSync?.sourceAt) {
+        skipped.push({ key, code: 'STALE_SOURCE', error: '忽略早于当前会话进度的记录' });
+        return false;
+      }
+      sessions.set(key, prior);
+      return true;
+    });
 
-  const safeTracking = (Array.isArray(trackingItems) ? trackingItems : [])
-    .filter((item) => item && item.scope === 'local' && item.status !== 'done' && squash(item.content, 240).length > 0);
+  const localTracking = (Array.isArray(trackingItems) ? trackingItems : [])
+    .filter(item => !isGoogleProtectedHandoffOrDoc(item) && item.scope === 'local');
+  const safeTracking = localTracking.filter(item => item.status !== 'done' && squash(item.content, 240).length > 0);
 
   const safeFocusMemories = (Array.isArray(memoryItems) ? memoryItems : [])
-    .filter((item) => item && item.active !== false && item.category === 'active_focus' && ALLOWED_MEMORY_SOURCES.has(item.sourceKind));
+    .filter(item => !isGoogleProtectedHandoffOrDoc(item) && item.active !== false && item.category === 'active_focus'
+      && ALLOWED_MEMORY_SOURCES.has(item.sourceKind) && squash(item.text, 240));
 
   const safeHandoffs = (Array.isArray(handoffs) ? handoffs : [])
     .filter((h) => !isGoogleProtectedHandoffOrDoc(h) && squash(h.summary || h.title, 120).length > 0)
@@ -178,11 +233,28 @@ export function syncEntityWikiFromLocalState({
     const knownAliases = KNOWN_WORKSPACE_ALIASES.get(label.toLowerCase()) || KNOWN_WORKSPACE_ALIASES.get(path.basename(ws.root).toLowerCase()) || [];
     const mergedAliases = [...new Set([...(prior?.aliases || []), label, path.basename(ws.root), ...knownAliases].filter((a) => a && a !== label))].slice(0, 16);
 
+    const knownRefs = new Set();
+    const legacyRow = (field, text) => {
+      const ref = sourceOf(text);
+      if (ref === refId && prior.sources?.[refId]?.startsWith('已授权本地工作区 ')) {
+        return related.some(d => text.startsWith(field === 'openItems' ? `${squash(d.title, 140)}（`
+          : `近期会话：${squash(d.title, 120)}（更新于 `));
+      }
+      return ref?.startsWith('hoff:') && text.startsWith('[') && prior.sources?.[ref]?.includes('跨端交接');
+    };
+    const { ops, write } = syncPage(key, prior, legacyRow);
+    for (const d of related) {
+      const ref = safeRefId('dos', d.id);
+      sources[ref] = `本地工作会话 ${squash(d.title, 120)} (${label})`;
+      knownRefs.add(ref);
+    }
+    for (const h of relatedHandoffs) {
+      knownRefs.add(safeRefId('hoff', h.id || `${slug}-${isoDay(h.ts, now)}`));
+    }
     const openCandidates = related
       .filter((d) => !d.archived && ['wait', 'stuck', 'run'].includes(d.status))
-      .slice(0, 5)
-      .map((d) => `${squash(d.title, 140)}（${d.statusLabel || d.status}）[[ref:${refId}]]`);
-    for (const h of relatedHandoffs.filter((h) => ['blocked', 'error', 'waiting'].includes(h.status)).slice(0, 3)) {
+      .map((d) => `${squash(d.title, 140)}（${d.statusLabel || d.status}）[[ref:${safeRefId('dos', d.id)}]]`);
+    for (const h of relatedHandoffs.filter((h) => ['blocked', 'error', 'waiting'].includes(h.status))) {
       const hRef = safeRefId('hoff', h.id || `${slug}-${isoDay(h.ts, now)}`);
       sources[hRef] = `${h.agent || 'agent'} 跨端交接 (${isoDay(h.ts, now)})`;
       openCandidates.push(`[${h.agent || 'agent'}/${h.status}] ${squash(h.summary, 160)} [[ref:${hRef}]]`);
@@ -190,7 +262,7 @@ export function syncEntityWikiFromLocalState({
 
     const factCandidates = related
       .slice(0, 4)
-      .map((d) => `近期会话：${squash(d.title, 120)}（更新于 ${isoDay(d.updatedAt, now)}）[[ref:${refId}]]`);
+      .map((d) => `近期会话：${squash(d.title, 120)}（更新于 ${isoDay(d.updatedAt, now)}）[[ref:${safeRefId('dos', d.id)}]]`);
     for (const h of relatedHandoffs.slice(0, 4)) {
       const hRef = safeRefId('hoff', h.id || `${slug}-${isoDay(h.ts, now)}`);
       sources[hRef] = `${h.agent || 'agent'} 跨端交接 (${isoDay(h.ts, now)})`;
@@ -202,15 +274,16 @@ export function syncEntityWikiFromLocalState({
       factCandidates.push(`${squash(wp.text, 180)} [[ref:${pRef}]]`);
     }
 
-    const openOps = buildIncrementalOps(prior?.openItems, openCandidates);
-    const factOps = buildIncrementalOps(prior?.facts, factCandidates);
+    const openOps = ops('openItems', openCandidates, (ref, text) => knownRefs.has(ref) || legacyRow('openItems', text));
+    const factOps = ops('facts', factCandidates, (ref, text) => knownRefs.has(ref) || legacyRow('facts', text)
+      || ref.startsWith('prog:') && relatedProgress.length > 0);
     const aliasesChanged = prior && JSON.stringify(mergedAliases) !== JSON.stringify(prior.aliases || []);
 
     if (prior && openOps.length === 0 && factOps.length === 0 && !aliasesChanged) {
       continue;
     }
 
-    safeUpsert(key, {
+    write({
       type: 'project',
       slug,
       title: label,
@@ -229,15 +302,15 @@ export function syncEntityWikiFromLocalState({
     const slug = slugifyEntity(`ses-${dossier.id}`, 'ses');
     const key = `session/${slug}`;
     const refId = safeRefId('dos', dossier.id);
-    const prior = entityWiki.readPage(key);
+    const prior = sessions.get(key);
     const wsLabel = squash(dossier.workspaceTitle || '个人事务', 80);
     const title = squash(dossier.title, 120);
     const day = isoDay(dossier.updatedAt, now);
     const checklist = Array.isArray(dossier.checklist) ? dossier.checklist : [];
 
     const openCandidates = [];
-    if (!dossier.archived) {
-      for (const step of checklist.filter((s) => s && !s.checked).slice(0, 5)) {
+    if (!dossier.archived && dossier.status !== 'done') {
+      for (const step of checklist.filter((s) => s && !s.checked)) {
         openCandidates.push(`${squash(step.text, 200)} [[ref:${refId}]]`);
       }
       if (openCandidates.length === 0 && ['wait', 'stuck'].includes(dossier.status)) {
@@ -247,7 +320,6 @@ export function syncEntityWikiFromLocalState({
 
     const decisionCandidates = checklist
       .filter((s) => s && s.checked)
-      .slice(0, 4)
       .map((s) => `已完成：${squash(s.text, 200)} [[ref:${refId}]]`);
     if (dossier.archived && decisionCandidates.length === 0) {
       decisionCandidates.push(`会话已归档办妥（${day}）[[ref:${refId}]]`);
@@ -259,24 +331,36 @@ export function syncEntityWikiFromLocalState({
       factCandidates.push(`进展摘要：${summarySnippet} [[ref:${refId}]]`);
     }
 
-    const openOps = buildIncrementalOps(prior?.openItems, openCandidates);
-    const decisionOps = buildIncrementalOps(prior?.decisions, decisionCandidates);
-    const factOps = buildIncrementalOps(prior?.facts, factCandidates);
-
-    if (prior && openOps.length === 0 && decisionOps.length === 0 && factOps.length === 0) {
-      continue;
-    }
-
     const summaryText = `工作区「${wsLabel}」会话「${title}」（状态：${dossier.statusLabel || dossier.status}）。${summarySnippet ? `${summarySnippet} ` : ''}[[ref:${refId}]]`;
-    safeUpsert(key, {
+    const legacySummary = prior?.sources?.[refId]?.startsWith('本地工作会话 ') && prior.summary.startsWith('工作区「')
+      && prior.summary.includes('」会话「') && prior.summary.includes('」（状态：') && sourceOf(prior.summary) === refId;
+    const checkedTexts = new Set(checklist.filter(s => s?.checked).map(s => `${squash(s.text, 200)} [[ref:${refId}]]`));
+    const { ops, write, canUpdateSummary } = syncPage(key, prior, (field, text) => {
+      if (!legacySummary || sourceOf(text) !== refId) return false;
+      if (field === 'facts') return text.startsWith('进展摘要：');
+      if (field === 'decisions') return text.startsWith('已完成：') || text.startsWith('会话已归档办妥（');
+      return text.startsWith('待拍板：') || checkedTexts.has(text) || openCandidates.includes(text) || dossier.archived;
+    }, legacySummary, Number.isFinite(Date.parse(dossier.updatedAt)) ? Date.parse(dossier.updatedAt) : null);
+    const closed = dossier.archived || dossier.status === 'done';
+    const hasChecklist = Array.isArray(dossier.checklist);
+    const openOps = ops('openItems', openCandidates, (ref, text) => ref === refId
+      && (closed || hasChecklist || text.startsWith('待拍板：')));
+    const decisionOps = ops('decisions', decisionCandidates, (ref, text) => ref === refId
+      && (hasChecklist || text.startsWith('会话已归档办妥（')));
+    const factOps = ops('facts', factCandidates, ref => ref === refId && (closed || typeof dossier.summary === 'string'));
+    const reviseSummary = canUpdateSummary && prior?.summary !== summaryText;
+
+    const newerDay = prior && prior.date !== day && Number.isFinite(Date.parse(dossier.updatedAt));
+    if (prior && !newerDay && !reviseSummary && !openOps.length && !decisionOps.length && !factOps.length) continue;
+    write({
       type: 'session',
       slug,
       title,
       date: day,
       sources: { [refId]: `本地工作会话 ${title} (${wsLabel})` },
-      summary: prior
-        ? { keep: true }
-        : { text: sliceUnicodeSafe(summaryText, 2800), reason: '从本地非 Google 会话同步归档' },
+      summary: reviseSummary
+        ? { text: sliceUnicodeSafe(summaryText, 2800), reason: '同步本地会话最新进度和状态' }
+        : { keep: true },
       ...(factOps.length ? { facts: factOps } : {}),
       ...(openOps.length ? { openItems: openOps } : {}),
       ...(decisionOps.length ? { decisions: decisionOps } : {}),
@@ -284,30 +368,38 @@ export function syncEntityWikiFromLocalState({
   }
 
   // 3. Sync local `active_focus` memories + open local tracking items -> `topic/active-focus`
-  if (safeFocusMemories.length > 0 || safeTracking.length > 0) {
+  if (safeFocusMemories.length || localTracking.length || trackingItemsComplete || memoryItemsComplete) {
     const key = 'topic/active-focus';
     const prior = entityWiki.readPage(key);
     const sources = {};
     const factCandidates = [];
     const openCandidates = [];
 
-    for (const mem of safeFocusMemories.slice(0, 8)) {
+    for (const mem of safeFocusMemories) {
       const refId = safeRefId('mem', mem.id || mem.text.slice(0, 24));
       sources[refId] = squash(mem.provenance || '活体记忆', 120);
       factCandidates.push(`${squash(mem.text, 240)} [[ref:${refId}]]`);
     }
-    for (const trk of safeTracking.slice(0, 8)) {
+    for (const trk of safeTracking) {
       const refId = safeRefId('trk', trk.id || trk.idempotencyKey || trk.content.slice(0, 24));
       sources[refId] = `本地追踪账本 (${trk.kind || 'todo'})`;
       openCandidates.push(`${squash(trk.content, 240)} [[ref:${refId}]]`);
     }
 
-    const factOps = buildIncrementalOps(prior?.facts, factCandidates);
-    const openOps = buildIncrementalOps(prior?.openItems, openCandidates);
-    if (!prior || factOps.length > 0 || openOps.length > 0) {
-      const firstRef = Object.keys(sources)[0] || 'mem:active-focus';
+    const knownTracks = new Set(localTracking.filter(t => t.id || t.idempotencyKey)
+      .map(t => safeRefId('trk', t.id || t.idempotencyKey)));
+    const { ops, write } = syncPage(key, prior, (field, text) => {
+      const ref = sourceOf(text);
+      if (!prior.summary.startsWith('聚合本地活体记忆中的近期主线')) return false;
+      if (field === 'openItems') return ref?.startsWith('trk:') && prior.sources?.[ref]?.startsWith('本地追踪账本');
+      return field === 'facts' && ref?.startsWith('mem:') && Boolean(prior.sources?.[ref]);
+    });
+    const factOps = ops('facts', factCandidates, ref => ref.startsWith('mem:') && (memoryItemsComplete || Object.hasOwn(sources, ref)));
+    const openOps = ops('openItems', openCandidates, ref => ref.startsWith('trk:') && (trackingItemsComplete || knownTracks.has(ref)));
+    if (factOps.length > 0 || openOps.length > 0) {
+      const firstRef = 'mem:active-focus';
       if (!sources[firstRef]) sources[firstRef] = '本地活体记忆与追踪账本';
-      safeUpsert(key, {
+      write({
         type: 'topic',
         slug: 'active-focus',
         title: '近期主线与本地待跟进',

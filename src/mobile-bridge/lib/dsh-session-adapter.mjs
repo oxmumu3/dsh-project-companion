@@ -262,17 +262,23 @@ function* nativeEvents(log) {
 
 function parseTranscript(log) {
   const messages = [];
+  const compaction = { count: 0, lastSeq: -1 };
   let checklist = [];
   let todoAt = null;
   let document = null;
+  let presentedThisTurn = false;
   let title = '';
   let lastEventAt = isoDate(log?.header?.createdAt) ?? null;
   let turnRunning = false;
   let turnReason = null;
   for (const event of nativeEvents(log)) {
+    if (event.type === 'compaction/summary') {
+      compaction.count += 1;
+      if (Number.isSafeInteger(event.seq)) compaction.lastSeq = Math.max(compaction.lastSeq, event.seq);
+    }
     const eventTime = isoDate(event.time);
     if (eventTime && (!lastEventAt || eventTime > lastEventAt)) lastEventAt = eventTime;
-    if (event.type === 'turn/start') { turnRunning = true; turnReason = null; }
+    if (event.type === 'turn/start') { turnRunning = true; turnReason = null; presentedThisTurn = false; }
     if (event.type === 'turn/end') { turnRunning = false; turnReason = event.data?.reason?.kind ?? null; }
     const data = event.data;
     if (!data) continue;
@@ -286,7 +292,10 @@ function parseTranscript(log) {
     }
     if (event.type === 'deliverables/presented' && Array.isArray(data.files)) {
       const file = data.files.find(item => typeof item?.path === 'string' && /\.(?:md|markdown)$/i.test(item.path));
-      if (file) document = { path: file.path, updatedAt: isoDate(event.time) };
+      if (file) {
+        document = { path: file.path, updatedAt: isoDate(event.time), seq: event.seq };
+        presentedThisTurn = true;
+      }
     }
     const message = event.type === 'user/message' ? data : event.type === 'assistant/message' ? data.message : null;
     if (!['assistant', 'user'].includes(message?.role) || !Array.isArray(message.content)) continue;
@@ -298,7 +307,7 @@ function parseTranscript(log) {
       createdAt: isoDate(event.time, isoDate(log.header.createdAt)),
     });
   }
-  return { messages, checklist, todoAt, document, title, lastEventAt, turnRunning, turnReason };
+  return { messages, checklist, todoAt, document, presentedThisTurn, title, lastEventAt, turnRunning, turnReason, compaction };
 }
 
 function pendingNativeInput(log) {
@@ -477,15 +486,16 @@ export function createDshSessionAdapter({
     }
     return null;
   }
-  function statFindEntry(dir) {
+  function statFindEntry(dir, version = null) {
     const picked = readOptional(() => {
       const entries = fs.readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isFile())
         .map(entry => ({ name: entry.name, match: sessionLogName.exec(entry.name) }))
-        .filter(entry => entry.match)
+        .filter(entry => entry.match && (version === null || Number(entry.match[1]) === version))
         .sort((a, b) => Number(b.match[1] ?? 0) - Number(a.match[1] ?? 0));
       if (!entries.length) return null;
       const filePath = path.join(dir, entries[0].name);
-      const st = fs.statSync(filePath);
+      const st = fs.lstatSync(filePath);
+      if (!st.isFile() || st.nlink !== 1) return null;
       return {
         filePath,
         version: Number(entries[0].match[1] ?? 0),
@@ -573,7 +583,7 @@ export function createDshSessionAdapter({
     };
     return strict ? read() : readOptional(read, { version: 1, id });
   }
-  function sessionMarkdown(row, linked, transcript, meta) {
+  function sessionMarkdown(row, linked, transcript, meta, { nativeOnly = false } = {}) {
     const mobileMarkdown = row.artifact?.kind === 'doc' ? row.artifact.markdown : null;
     const mobileAt = mobileMarkdown ? Date.parse(meta.artifactUpdatedAt ?? row.lastEventAt) : NaN;
     const todoAt = Date.parse(transcript.todoAt);
@@ -584,7 +594,7 @@ export function createDshSessionAdapter({
         const file = path.resolve(linked.native.header.cwd, transcript.document.path);
         return readOwnedFile(linked.workspace.root, file)?.bytes.toString('utf8') || null;
       }) : null;
-    return nativeMarkdown || (todoAt > mobileAt ? null : mobileMarkdown);
+    return nativeMarkdown || (nativeOnly || todoAt > mobileAt ? null : mobileMarkdown);
   }
   function project(
     row,
@@ -700,7 +710,8 @@ export function createDshSessionAdapter({
     const cwd = row ? workspace.root : readOptional(() => fs.realpathSync(root));
     return cwd ? { root: cwd, workspaceTitle: workspace.label || path.basename(workspace.root) } : null;
   }
-  function syncNativeSession(id, { workspacePath, title, summary, status, markPresentedDocumentReady, origin, prebakeTrigger } = {}) {
+  function syncNativeSession(id, { workspacePath, title, summary, status, markPresentedDocumentReady, origin, prebakeTrigger,
+    workerCursor, settleWorker } = {}) {
     if (!validId(id) || hiddenInternalSession(id)) throw storageError('SESSION_INVALID', '会话编号无效');
     const linked = locateNative(id);
     if (!linked) throw storageError('SESSION_NOT_FOUND', '找不到原生会话');
@@ -730,6 +741,15 @@ export function createDshSessionAdapter({
     row.root = workspace?.root ?? privateRoot;
     row.projectLabel = safeCaption(workspace?.label || '个人事务', 120);
     row.title = safeCaption(title || row.title || transcript.title || firstUserText || '工作会话', 300);
+    if (settleWorker) {
+      const fresh = transcript.presentedThisTurn && Number.isSafeInteger(transcript.document?.seq)
+        && transcript.document.seq > workerCursor && !transcript.turnRunning
+        && (!transcript.turnReason || transcript.turnReason === 'completed');
+      // A prior mobile draft can still be displayed but cannot prove this turn's delivery.
+      const documentReady = fresh && Boolean(sessionMarkdown(row, linked, transcript, meta, { nativeOnly: true })?.trim());
+      const pending = row.needs?.kind === 'approval' || pendingNativeInput(linked.native).pending.length > 0;
+      ({ status, summary } = settleWorker({ documentReady, pending }));
+    }
     row.what = safeCaption(summary || latestAssistantText || row.what || '', 160);
     if (row.state !== 'handled') {
       const documentReady = status === 'quiet' && markPresentedDocumentReady && transcript.document
@@ -1186,17 +1206,32 @@ export function createDshSessionAdapter({
       stop();
     };
   }
+  // Presence is just a hint. Read only the existing primary session in its
+  // authorized directory. Never seed it, open the model or acquire a writer.
+  function warmButlerSession(id, cwd) {
+    if (!validId(id) || !butlerSession(id) || getContextMode() !== 'full_local') return false;
+    const workspace = workspaceFor(cwd, grants());
+    if (!workspace || workspace.root !== cwd) return false;
+    const dir = path.join(sessionRoot, projectDirectory(workspace.root), sessionSegment(id));
+    const entry = statFindEntry(dir, 4);
+    return entry?.native.header.id === id && !childSession(entry.native.header)
+      && Boolean(workspaceFor(entry.native.header.cwd, [workspace]));
+  }
+
   function ensureButlerSession(id, cwd) {
     if (!validId(id) || !butlerSession(id)) throw storageError('SESSION_INVALID', '管家会话编号无效');
     const workspace = requireWorkspace(cwd, grants());
-    const linked = locateNative(id);
-    if (linked) {
-      if (!workspaceFor(linked.native.header.cwd, [workspace])) {
+    // Always recheck grants, placement and log identity on the real turn.
+    const directories = index();
+    for (const dir of directories.get(sessionSegment(id)) ?? []) {
+      const entry = statFindEntry(dir, 4);
+      if (entry?.native.header.id !== id || childSession(entry.native.header)) continue;
+      if (!workspaceFor(entry.native.header.cwd, [workspace])) {
         throw storageError('WORKSPACE_NOT_AUTHORIZED', '管家工作区授权已变更');
       }
-      return { id, dir: linked.dir, created: false, cwd: linked.native.header.cwd };
+      return { id, dir, created: false, cwd: entry.native.header.cwd,
+        hasConversation: entry.parsed.messages.length > 0, compaction: { ...entry.parsed.compaction } };
     }
-    const directories = index();
     const compressed = nativeLogEncoding(directories);
     const dir = path.join(sessionRoot, projectDirectory(workspace.root), sessionSegment(id));
     const file = path.join(dir, compressed ? 'session.v4.jsonl.zstd' : 'session.v4.jsonl');
@@ -1213,7 +1248,7 @@ export function createDshSessionAdapter({
       if (fs.existsSync(file)) throw storageError('DSH_STORAGE_CHANGED', '管家会话刚刚创建，请重试');
     });
     invalidateSessionCache(dir);
-    return { id, dir, created: true, cwd: workspace.root };
+    return { id, dir, created: true, cwd: workspace.root, hasConversation: false, compaction: { count: 0, lastSeq: -1 } };
   }
 
   function seedWorkerSession({ id = null, workspacePath, workspaceTitle, title, summary } = {}) {
@@ -1507,10 +1542,17 @@ export function createDshSessionAdapter({
   return {
     readDossiers, readAllNativeSessions, readNativeSessionById, resolveSessionWorkspace, warmRawCacheChunked,
     readMemoryItems, saveMemoryItem, save, transition, watch, workspaceRootForSession, syncNativeSession,
-    ensureButlerSession, seedWorkerSession, upgradeLegacyDossierToNative,
+    warmButlerSession, ensureButlerSession, seedWorkerSession, upgradeLegacyDossierToNative,
     readStage4Profile, saveStage4Profile, readCompactHistory, readNeedsUserInput,
     readSharedProactive, updateSharedProactiveInsight, updateSharedProactivePrebake,
     hasNativeSession: id => Boolean(locateNative(id)),
+    nativeEventCursor(id) {
+      let seq = -1;
+      for (const event of nativeEvents(locateNative(id)?.native)) {
+        if (Number.isSafeInteger(event.seq)) seq = Math.max(seq, event.seq);
+      }
+      return seq;
+    },
     hasNativeConversation: id => parseTranscript(locateNative(id)?.native).messages.length > 0,
     nativeCompactionState: id => {
       const log = locateNative(id)?.native;

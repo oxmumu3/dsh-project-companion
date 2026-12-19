@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteJson, ensureSecureDir } from './config.mjs';
 import { buildActionConfirmWidget, executeMacPendingAction } from './action-executor.mjs';
+import { belongsToSession, workerActionEvidence, workerOutcome } from './worker-outcome.mjs';
 import { OutboundDeliveryGuard, toChannelPlainText } from './channel-pipeline.mjs';
 import { forwardSummaryToWeChat } from './notify.mjs';
 import { runInteractiveAgentTurn } from './agent-loop.mjs';
@@ -18,7 +19,7 @@ import {
   configuredPaidGemini, reminderDraftKey, createBridgePulseReaders, createLocalPulseClassifier, createStage4ProactivePulse, followUpMessageId,
   FOREGROUND_QUIET_WINDOW_MS, normalizeProactiveSettings, runProactivePulseTick,
 } from './proactive-pulse.mjs';
-import { GOOGLE_PULSE_SOURCES, pulseIsQuiet } from './proactive-watermark.mjs';
+import { GOOGLE_PULSE_SOURCES, MAX_SETTLE_WAIT_MS, pulseIsQuiet } from './proactive-watermark.mjs';
 import { buildCompactionRetentionDirective, compactHistoryEvents } from './compact-history.mjs';
 import {
   buildFirstUserTurnMemoryEnvelope, normalizeStage4Memory, projectStage4MemoryItems, quotedIn, runNightlyDreaming, updateStage4Memory,
@@ -26,6 +27,7 @@ import {
 import {
   buildRoutineWidget,
   computeNextRunAt,
+  normalizeRoutineTimeZone,
   parseRoutineFromNaturalLanguage,
   refreshRoutineRuntimeFields,
 } from './routines-engine.mjs';
@@ -143,10 +145,12 @@ export function buildButlerStaticGuide(ctl) {
     `- ${ctl} wiki list [--type <project|contact|client|topic|session>] | get --key <type/slug> | timeline --key <type/slug> | history --key <type/slug> | upsert --json-stdin`,
     `- ${ctl} verify-brief --json-stdin（高严谨账单/税率/政策调研结论机械校验引文、数学复算、分歧对照与未核实项）`,
     `- ${ctl} worker status [--session-id <id>] | steer --session-id <id> --instruction "<改向指令>"（不打断查看后台进度或一键改向）`,
-    `- ${ctl} track list [--include-done true] | upsert --kind <todo|question|meeting|watch> --content "<内容>" [--key <去重键>] [--due-at <ISO>] [--follow-up-at <ISO>] [--check "<复查指令>"] | done --id <id>`,
+    `- ${ctl} track list [--include-done true] | upsert --kind <todo|question|meeting|watch> --content "<内容>" [--key <去重键>] [--due-at <ISO>] [--id <id>] [--follow-up-at <ISO>] [--check "<复查指令>"] [--quote "<用户明确改期的原话>"] | done --id <id>`,
+    '  跟进只按返回的 followUpState 做承诺。scheduled 已预约，waiting_event 等新事件，done 已结案，paused 表示六次复查已用尽。仅在用户明确改期时，凭原话和新时间更新原 ID，禁止新建绕过上限。',
     `- ${ctl} reminder list [--include-history true] | add --title "<内容>" [--note "<时间备注>"] | update --id <id> [--title "<新内容>"] [--note "<时间备注>"] | toggle --id <id> | remove --id <id>（toggle=已完成勾销；remove=用户放弃删除且未完成，对话与跟进时严禁把已放弃事项当成已完成）`,
-    `- ${ctl} memory list | add --bucket <identity|preferences|proactive_rules> --text "<提炼结论>" --quote "<用户原话精确子串>" | remove --id <id>`,
-    `- ${ctl} routine list | scratch-get --id <id> | scratch-set --id <id> --text "<便签>" | upsert [--id <id>] --title "<标题>" --prompt "<执行指令>" --cadence <daily|weekly|watch_mail|watch_workspace> [--time HH:MM] [--skip-if-scratch-empty true|false] [--delivery silent|dot|wechat] | remove --id <id>`,
+    `- ${ctl} memory list | add --bucket <identity|preferences|proactive_rules> --text "<提炼结论>" --quote "<用户原话精确子串>" [--correction-scope topic|global --topic "<事项>" --quiet-start HH:MM --quiet-end HH:MM] | remove --id <id>`,
+    `- ${ctl} routine list | scratch-get --id <id> | scratch-set --id <id> --text "<便签>" | upsert [--id <id>] --title "<标题>" --prompt "<执行指令>" --cadence <daily|weekly|watch_mail|watch_workspace> [--time HH:MM] [--weekday 1-7] [--time-zone <IANA时区|device>] [--skip-if-scratch-empty true|false] [--delivery silent|dot|wechat] | remove --id <id>`,
+    '  专题静音或范围不明用 topic，保留完整边界原话。仅在用户明确要求所有主动提醒静音时用 global。例行明确当地时间时传 IANA 时区，跟随设备用 device。',
     '  例行仅刷新或禁止通知时显式选 silent，只留回执。dot 仅在 Dot 内通知。wechat 只生成待批准卡，绝不自动外发。',
     `- ${ctl} confirm --kind <email_draft|calendar_create|reminder_create|alarm_create|shortcut_run|combo_plan|vault_http|vault_mcp|browser_action|wechat_ping|custom> --title "<动作标题>" [--account "<邮箱账号>"] [--recipient "<收件人>"] [--cc "<抄送>"] [--subject "<主题>"] [--start "<ISO>"] [--end "<ISO>"] [--fire-iso "<ISO>"] [--duration-seconds <秒>] [--shortcut-name "<捷径名>"] [--shortcut-input "<参数>"] [--secret-ref "<凭据别名>"] [--method "<HTTP方法>"] [--url "<相对路径或URL>"] [--tool-name "<MCP工具>"] [--browser-op "<navigate|tap|type>"] [--snapshot-id "<快照ID>"] [--index <元素编号>] [--text "<输入文本>"] [--press-enter true|false] [--args-json '<JSON>'] [--steps-json '<JSON数组>'] [--workspace "<工作区>"] [--body "<正文>"]`,
     `- ${ctl} delegate list | delegate --title "<事项标题>" --prompt "<完整任务要求与背景>" [--workspace "<工作区名或路径>"] [--session-id "<已有会话ID>"] [--preset standard|cordis]`,
@@ -370,6 +374,29 @@ function birthdayNames(event) {
 function statusFromReason(reason) {
   if (['approval', 'blocked', 'interrupted', 'needs_user_input'].includes(reason?.kind)) return 'wait';
   return reason?.kind === 'markdown' ? 'done' : 'quiet';
+}
+
+// Bind the card to the requested operation, target and continuation. Exclude
+// mutable delivery state and keep this digest off the mobile wire.
+function approvalScope(action) {
+  return crypto.createHash('sha256').update(JSON.stringify([
+    action.id, action.sessionId, action.actionType, action.payload, action.resumeContext, action.expiresAt,
+  ])).digest('hex');
+}
+
+function approvalInvalidity(action) {
+  if (action.expiresAt != null && !(new Date(action.expiresAt).getTime() > Date.now())) {
+    return '确认请求已过期，请重新发起。';
+  }
+  if (action.scopeDigest && approvalScope(action) !== action.scopeDigest) {
+    return '操作内容或对象已变化，请重新确认。';
+  }
+  return null;
+}
+
+function visibleApproval(action) {
+  const reason = action?.status === 'pending' && approvalInvalidity(action);
+  return reason ? { ...action, status: 'cancelled', receiptText: reason } : action;
 }
 
 function nativeRuntimeAvailable() {
@@ -1092,7 +1119,7 @@ export class DotBridgeStore extends EventEmitter {
   syncEntityWiki({ now = new Date() } = {}) {
     const snap = this.getSnapshot();
     const workspaces = this.connectorLedger.authorizedWorkspaces();
-    const localTracks = this.trackingItems.list({ scope: 'local', includeDone: false });
+    const localTracks = this.trackingItems.list({ scope: 'local', includeDone: true });
     const handoffs = this.#readLocalHandoffs();
     const workspaceProgress = this.#collectWorkspaceProgress();
     this.#lastWikiSyncMs = Date.now();
@@ -1100,8 +1127,10 @@ export class DotBridgeStore extends EventEmitter {
       entityWiki: this.entityWiki,
       workspaces,
       dossiers: snap.dossiers,
-      memoryItems: this.#memoryItems(),
+      memoryItems: this.#memoryItems().filter(item => this.#canUseMemorySource(item)),
       trackingItems: localTracks,
+      trackingItemsComplete: true,
+      memoryItemsComplete: true,
       handoffs,
       workspaceProgress,
       isAllowedSession: (id) => this.canUseSessionInModel(id),
@@ -1136,6 +1165,9 @@ export class DotBridgeStore extends EventEmitter {
   #activeButlerScope = null;
   #activeChatRun = null;
   #lastForegroundActivityMs = 0;
+  #warmSessionTask = null;
+  #pulseDeferredSince = null;
+  #scheduler = new AbortController();
   #outboundDeliveryGuard = null;
   #resolvedPaidGemini = null;
   #desktopGoogleCursorReady = null;
@@ -1185,6 +1217,7 @@ export class DotBridgeStore extends EventEmitter {
     const cleanId = sanitizeForMobileText(clientId, '').slice(0, 80);
     if (!cleanId) return { ok: false, error: '缺少 clientId' };
     const cleanSurface = ['chat', 'today', 'dossier', 'other'].includes(surface) ? surface : 'other';
+    const previous = this.#presenceClients.get(cleanId);
     if (active === false) {
       this.#presenceClients.delete(cleanId);
     } else {
@@ -1197,7 +1230,36 @@ export class DotBridgeStore extends EventEmitter {
         updatedAt: Number(nowMs) || Date.now(),
       });
     }
-    return { ok: true, activeCount: this.#pruneAndCountPresence(Number(nowMs) || Date.now()) };
+    const activeCount = this.#pruneAndCountPresence(Number(nowMs) || Date.now());
+    // Opening the drawer is enough. Do not pre-send text or turn each 20s
+    // heartbeat into more work, and never warm a client-supplied session ID.
+    if (active !== false && cleanSurface === 'chat' && !sessionId
+        && (previous?.surface !== 'chat' || previous.sessionId || nowMs - previous.updatedAt > 30_000)) {
+      this.#scheduleSessionWarm();
+    }
+    return { ok: true, activeCount };
+  }
+
+  #foregroundBusy() {
+    return Boolean(this.#turns.size || this.#confirmations.size || this.#activeChatRun);
+  }
+
+  #scheduleSessionWarm() {
+    const id = this.state.butlerSessionId;
+    if (!id || INTERNAL_EPHEMERAL_BUTLER_RE.test(id) || this.modelStep || this.#scheduler.signal.aborted
+        || this.#warmSessionTask || this.#foregroundBusy()) return;
+    this.#warmSessionTask = setImmediate(() => {
+      this.#warmSessionTask = null;
+      if (this.#scheduler.signal.aborted || this.#foregroundBusy() || this.#advisorTasks.size || this.#routineRuns.size
+          || this.#pulseTickInFlight || this.#backgroundWorkers.size || this.#warmReadCachePromise
+          || this.state.butlerSessionId !== id || this.state.messages.at(-1)?.privacyScope === 'google_isolated'
+          || ![...this.#presenceClients.values()].some(p => p.surface === 'chat' && !p.sessionId && Date.now() - p.updatedAt <= 30_000)) return;
+      try {
+        const primary = this.#primaryButlerGrant();
+        if (primary && !this.connectorLedger.isProtectedSession(id)) this.sessionAdapter.warmButlerSession(id, primary.root);
+      } catch { /* The foreground turn always checks the session from scratch. */ }
+    });
+    this.#warmSessionTask.unref?.();
   }
 
   #pruneAndCountPresence(nowMs = Date.now(), ttlMs = 30_000) {
@@ -1271,11 +1333,17 @@ export class DotBridgeStore extends EventEmitter {
 
   startWatchingDsh() {
     this.stopWatchingDsh();
+    this.#scheduler = new AbortController();
     const refresh = () => this.#emitChange();
     this.#watchStops = [this.sessionAdapter.watch(refresh), this.connectorLedger.watch(refresh)];
   }
 
   stopWatchingDsh() {
+    this.#scheduler.abort();
+    if (this.#warmSessionTask) clearImmediate(this.#warmSessionTask);
+    this.#warmSessionTask = null;
+    this.#presenceClients.clear();
+    this.#pulseDeferredSince = null;
     for (const stop of this.#watchStops) stop();
     this.#watchStops = [];
     for (const entry of this.#pendingDelayedPushes.values()) {
@@ -1517,7 +1585,7 @@ export class DotBridgeStore extends EventEmitter {
   }
 
   getHealthActivityCounts() {
-    const pendingActions = Object.values(this.state.pendingActions || {}).filter((item) => item && item.status === 'pending').length;
+    const pendingActions = Object.values(this.state.pendingActions || {}).filter((item) => visibleApproval(item)?.status === 'pending').length;
     const pendingDesktopApprovals = (this.dshProjection?.desktopDossiers || [])
       .filter((d) => d && !d.archived && (d.pendingApproval || d.pendingQuestion))
       .length;
@@ -1898,7 +1966,7 @@ export class DotBridgeStore extends EventEmitter {
         ...(Array.isArray(message.widgets) ? {
           widgets: message.widgets.map((widget) => {
             const action = widget.actionId && owned(this.state.pendingActions, widget.actionId);
-            return action ? buildActionConfirmWidget(action) : widget;
+            return action ? buildActionConfirmWidget(visibleApproval(action)) : widget;
           }),
         } : {}),
       };
@@ -3671,13 +3739,41 @@ export class DotBridgeStore extends EventEmitter {
     }
   }
 
-  async #onBackgroundWorkerSettled(workerId, result) {
+  #workerStart(sessionId = null) {
+    return {
+      workerCursor: sessionId ? this.sessionAdapter.nativeEventCursor(sessionId) : -1,
+      previousIds: new Set(Object.keys(this.state.pendingActions || {})),
+    };
+  }
+
+  #syncWorker(workerId, result, { workerCursor, previousIds }, { grant, title } = {}) {
+    const actions = workerActionEvidence(Object.values(this.state.pendingActions || {}).map(visibleApproval), workerId, previousIds);
+    const replyText = sanitizeForMobileMarkdown(result?.replyText);
+    let decision;
+    const settleWorker = ({ pending, documentReady } = {}) => {
+      decision = workerOutcome({ ...result, replyText }, {
+        pending: pending || actions.pending || this.desktopPendingInputs.some(item => item.sessionId === workerId),
+        documentReady, receipt: actions.receipt,
+      });
+      const summary = replyText || sanitizeForMobileText(result?.error || decision.detail, decision.detail);
+      return { status: decision.status, summary };
+    };
+    if (this.sessionAdapter.hasNativeSession(workerId)) {
+      this.sessionAdapter.syncNativeSession(workerId, {
+        workspacePath: grant?.root, ...(title ? { title } : {}), workerCursor, settleWorker,
+      });
+    } else {
+      this.#saveSession({ id: workerId, ...settleWorker() });
+    }
+    return decision;
+  }
+
+  async #onBackgroundWorkerSettled(workerId, result, decision = workerOutcome(result)) {
     const updated = this.getSession(workerId)?.dossier ?? null;
     const briefCard = this.#briefCardForDossier(updated);
-    const reportBody = sanitizeForMobileMarkdown(result?.replyText || result?.error)
-      || (result?.ok ? '后台工作会话已完成，可在事项详情查看完整记录。' : '后台工作会话需要你进入详情拍板确认。');
+    const reportBody = sanitizeForMobileMarkdown(result?.replyText || result?.error) || decision.detail;
     const titleLabel = updated?.title ? `「${updated.title}」` : '后台工作会话';
-    const headline = result?.ok ? `${titleLabel}已处理完成：` : `${titleLabel}需要你确认：`;
+    const headline = `${titleLabel}${decision.label}：`;
     const reportText = `${headline}\n\n${reportBody}`;
     this.state.messages.push(stampedMessage('assistant', reportText, {
       tier: 'tier_b',
@@ -3685,7 +3781,7 @@ export class DotBridgeStore extends EventEmitter {
     }));
     this.state.latestProactivePing = {
       id: idFor('ping'),
-      title: result?.ok ? `已完成：${updated?.title || '后台工作'}` : `待确认：${updated?.title || '后台工作'}`,
+      title: `${decision.label}：${updated?.title || '后台工作'}`,
       body: sanitizeForMobileText(reportBody, '点击查看完整结果').slice(0, 140),
       dossierId: updated?.id || workerId,
       createdAt: new Date().toISOString(),
@@ -3694,10 +3790,10 @@ export class DotBridgeStore extends EventEmitter {
     try {
       this.delegationLedger.record({
         source: 'worker_session',
-        outcome: result?.ok ? 'completed_100' : 'stalled_90',
-        cause: result?.ok ? null : (result?.error ? undefined : 'permission_pending'),
+        outcome: decision.outcome,
+        cause: decision.cause,
         label: updated?.title || '后台工作会话',
-        detail: result?.ok ? '后台工作会话完整闭环' : (result?.error || '后台工作会话等待确认'),
+        detail: decision.detail,
       });
     } catch {}
     if (this.canUseSessionInModel(workerId)) {
@@ -3709,7 +3805,7 @@ export class DotBridgeStore extends EventEmitter {
       deliveryKey: `worker:${this.state.latestProactivePing.id}`,
     });
     void this.#pushWidgetKitIfConfigured();
-    return { ok: Boolean(result?.ok), dossier: updated, briefCard };
+    return { ok: decision.status !== 'wait', outcome: decision.outcome, dossier: updated, briefCard };
   }
 
   registerChiefWake(wakeId) {
@@ -3810,6 +3906,7 @@ export class DotBridgeStore extends EventEmitter {
     }
     const prevPromise = this.#backgroundWorkers.get(targetId);
     const prevController = this.#backgroundWorkerControllers.get(targetId);
+    this.#withdrawSessionActions(targetId, '任务方向已调整，原确认请求已失效。');
     if (prevPromise || prevController) {
       this.#steeringWorkerIds.add(targetId);
       try {
@@ -3851,10 +3948,14 @@ export class DotBridgeStore extends EventEmitter {
     return { ...spawned, steered: spawned.ok === true };
   }
 
-  async spawnWorkerSession({ title, prompt, workspace = null, sessionId: existingSessionId = null, agentPreset = null } = {}) {
+  async spawnWorkerSession({ title, prompt, workspace = null, sessionId: existingSessionId = null, agentPreset = null } = {},
+    resumeAction = null) {
     const cleanPrompt = sanitizeForMobileMarkdown(prompt || title);
     if (!cleanPrompt) throw new Error('请提供要推进的具体任务。');
     const runner = await this.#nativeRunner();
+    if (resumeAction && (resumeAction.resumeInvalidated || approvalInvalidity(resumeAction))) {
+      return { ok: false, error: '原确认请求已失效，未继续执行。' };
+    }
     if (!runner) return { ok: false, error: '当前未连接到本地 DSH 会话引擎，无法创建真实工作会话。' };
     const resolvedPreset = agentPreset === 'cordis' ? 'cordis' : (agentPreset === 'standard' ? 'standard' : null);
 
@@ -3890,6 +3991,7 @@ export class DotBridgeStore extends EventEmitter {
 
     const controller = new AbortController();
     this.#backgroundWorkerControllers.set(workerId, controller);
+    const runStart = this.#workerStart(existingSessionId ? workerId : null);
     const startedAt = Date.now();
     const workerMeta = {
       sessionId: workerId,
@@ -3957,7 +4059,7 @@ export class DotBridgeStore extends EventEmitter {
           signal: controller.signal,
           extraEnv: { PATH: extraPath },
           onEvent: (event) => {
-            if (!event || typeof event !== 'object') return;
+            if (controller.signal.aborted || !event || typeof event !== 'object') return;
             if (event.type === 'tool_start' || event.type === 'tool_done' || event.type === 'text_delta') {
               workerMeta.lastProgressAt = Date.now();
               armStallTimer();
@@ -3984,41 +4086,11 @@ export class DotBridgeStore extends EventEmitter {
             }
           },
         });
-        if (controller.signal.aborted) {
-          if (!this.#steeringWorkerIds.has(workerId)) {
-            this.#saveSession({ id: workerId, status: 'wait', summary: '已按手机指令停止当前执行。' });
-            this.#emitChange();
-          }
-          return { ok: false, aborted: true };
-        }
-        if (res?.sessionId && this.sessionAdapter.hasNativeSession(res.sessionId)) {
-          this.sessionAdapter.syncNativeSession(res.sessionId, {
-            workspacePath: grant?.root,
-            ...(title ? { title } : {}),
-            summary: res.replyText || (!res.ok ? sanitizeForMobileText(res.error, '工作会话需要确认。') : undefined),
-            status: res.ok ? statusFromReason(res.reason) : 'wait',
-            markPresentedDocumentReady: true,
-          });
-        } else {
-          this.#saveSession({
-            id: workerId,
-            status: res?.ok ? 'done' : 'wait',
-            summary: sanitizeForMobileText(res?.replyText || res?.error, '后台工作已完成。'),
-          });
-        }
-        return await this.#onBackgroundWorkerSettled(res?.sessionId || workerId, {
-          ok: Boolean(res?.ok),
-          replyText: res?.replyText,
-          error: res?.error,
-        });
+        if (controller.signal.aborted) return { ok: false, aborted: true };
+        const decision = this.#syncWorker(workerId, res, runStart, { grant, title });
+        return await this.#onBackgroundWorkerSettled(workerId, res, decision);
       } catch (error) {
-        if (controller.signal.aborted) {
-          if (!this.#steeringWorkerIds.has(workerId)) {
-            this.#saveSession({ id: workerId, status: 'wait', summary: '已按手机指令停止当前执行。' });
-            this.#emitChange();
-          }
-          return { ok: false, aborted: true };
-        }
+        if (controller.signal.aborted) return { ok: false, aborted: true };
         this.#saveSession({
           id: workerId,
           status: 'wait',
@@ -4028,9 +4100,11 @@ export class DotBridgeStore extends EventEmitter {
       } finally {
         releaseWorkerPower();
         if (stallTimer) clearTimeout(stallTimer);
-        this.#backgroundWorkerMeta.delete(workerId);
-        this.#backgroundWorkerControllers.delete(workerId);
-        this.#backgroundWorkers.delete(workerId);
+        if (this.#backgroundWorkerControllers.get(workerId) === controller) {
+          this.#backgroundWorkerMeta.delete(workerId);
+          this.#backgroundWorkerControllers.delete(workerId);
+          this.#backgroundWorkers.delete(workerId);
+        }
       }
     })();
     this.#backgroundWorkers.set(workerId, workerPromise);
@@ -4308,6 +4382,9 @@ export class DotBridgeStore extends EventEmitter {
           const out = this.upsertMemoryItem({ id: args.id, remove: true });
           return out.ok ? { ok: true, removedId: args.id } : { ok: false, error: out.error };
         }
+        if (action === 'add' && args.boundaryCorrection === true) {
+          return this.#recordBoundaryCorrection(args, turnId && activeScope?.userMessage);
+        }
         const bucketMap = {
           identity: 'working_style',
           preferences: 'working_style',
@@ -4319,9 +4396,9 @@ export class DotBridgeStore extends EventEmitter {
         const quote = String(args.quote || args.text || '').trim();
         const corpus = new Map();
         for (const msg of this.state.messages.slice(-20)) {
-          if (msg?.role === 'user' && msg?.text) corpus.set(msg.id, msg.text);
+          if (msg?.role === 'user' && msg?.privacyScope !== 'google_isolated' && msg?.text) corpus.set(msg.id, msg.text);
         }
-        if (effectiveScope.userMessage?.id && effectiveScope.userMessage?.text) {
+        if (effectiveScope.userMessage?.id && effectiveScope.userMessage.privacyScope !== 'google_isolated' && effectiveScope.userMessage.text) {
           corpus.set(effectiveScope.userMessage.id, effectiveScope.userMessage.text);
         }
         let quoteSource = effectiveScope.userMessage?.id;
@@ -4809,30 +4886,7 @@ export class DotBridgeStore extends EventEmitter {
       }
 
       if (tool === 'track') {
-        const action = String(args.action || 'list');
-        if (action === 'list') {
-          return {
-            ok: true,
-            items: this.trackingItems.list({ scope: 'local', includeDone: args.includeDone === true }),
-          };
-        }
-        if (action === 'upsert') {
-          const res = this.trackingItems.upsert(args, { scope: 'local' });
-          return { ok: true, created: res.created, item: res.item };
-        }
-        if (action === 'done') {
-          const id = String(args.id || args.idempotencyKey || '').trim();
-          if (!id) return { ok: false, status: 400, error: '请提供 --id' };
-          const res = this.trackingItems.markDone(id, { scope: 'local', note: args.note });
-          return res.ok ? res : { ...res, status: 404 };
-        }
-        if (action === 'remove') {
-          const id = String(args.id || args.idempotencyKey || '').trim();
-          if (!id) return { ok: false, status: 400, error: '请提供 --id' };
-          const res = this.trackingItems.remove(id, { scope: 'local' });
-          return res.ok ? res : { ...res, status: 404 };
-        }
-        return { ok: false, status: 400, error: `未知追踪操作：${action}` };
+        return this.#manageLocalTracking(args, turnId && activeScope?.userMessage);
       }
 
       if (tool === 'microcard') {
@@ -5333,13 +5387,21 @@ export class DotBridgeStore extends EventEmitter {
             : (key === 'durationSeconds' ? formatDurationHuman(value) : value),
         })),
     };
+    const expiresAt = args.expiresAt ?? rawResume?.expiresAt;
+    if (expiresAt != null) {
+      if (!['string', 'number'].includes(typeof expiresAt) || !(new Date(expiresAt).getTime() > Date.now())) {
+        throw new Error('确认请求已过期或截止时间无效，请重新发起。');
+      }
+      action.expiresAt = new Date(expiresAt).toISOString();
+    }
+    action.scopeDigest = approvalScope(action);
     this.state.pendingActions[action.id] = action;
     return buildActionConfirmWidget(action);
   }
 
   listPendingActions() {
     return Object.values(this.state.pendingActions || {})
-      .filter((item) => item && item.status === 'pending' && item.privacyScope !== 'google_isolated')
+      .filter((item) => visibleApproval(item)?.status === 'pending' && item.privacyScope !== 'google_isolated')
       .sort((a, b) => Date.parse(b.createdAt || 0) - Date.parse(a.createdAt || 0))
       .map((item) => ({
         ...buildActionConfirmWidget(item),
@@ -5350,7 +5412,7 @@ export class DotBridgeStore extends EventEmitter {
   }
 
   getPendingAction(actionId) {
-    const item = owned(this.state.pendingActions, String(actionId || '').trim());
+    const item = visibleApproval(owned(this.state.pendingActions, String(actionId || '').trim()));
     if (!item) return null;
     return {
       ...buildActionConfirmWidget(item),
@@ -5362,6 +5424,7 @@ export class DotBridgeStore extends EventEmitter {
   }
 
   async stageMcpApproval({
+    expiresAt = null,
     actionType = 'mcp_approval',
     title = '外部协作拍板请求',
     summary = '',
@@ -5389,6 +5452,7 @@ export class DotBridgeStore extends EventEmitter {
     const effectiveCaller = !rawCaller || rawCaller === 'external_agent' ? '电脑协作工具' : rawCaller;
     const mergedArgs = {
       ...extraPayload,
+      expiresAt: expiresAt ?? extraPayload.expiresAt,
       actionType: cleanType,
       title,
       subtitle: summary || body || '等待手机端确认后继续执行',
@@ -5592,6 +5656,31 @@ export class DotBridgeStore extends EventEmitter {
     };
   }
 
+  #withdrawSessionActions(sessionId, reason) {
+    const resolved = [];
+    let changed = false;
+    for (const action of Object.values(this.state.pendingActions || {})) {
+      if (!belongsToSession(action, sessionId)) continue;
+      if (action.status === 'pending') {
+        action.status = 'cancelled';
+        action.invalidated = true;
+        action.receiptText = reason;
+        action.updatedAt = new Date().toISOString();
+        resolved.push(action);
+        changed = true;
+      } else if (['executing', 'executed'].includes(action.status) && action.resumeContext?.nextPrompt) {
+        // A submitted operation cannot be undone. Keep its actual receipt,
+        // but don't let a later callback restart a stopped worker.
+        action.resumeInvalidated = true;
+        changed = true;
+      }
+    }
+    if (changed) this.#saveState();
+    for (const action of resolved) this.emit('approval_resolved', buildActionConfirmWidget(action));
+    if (resolved.length) void this.#pushWidgetKitIfConfigured();
+    return resolved.length;
+  }
+
   async controlSession({ sessionId, action, callId, approvalId, operationId } = {}) {
     if (!sessionId || !['interrupt', 'approve', 'reject', 'deny'].includes(action)) {
       return { ok: false, error: '请选择可用的会话操作', snapshot: this.getSnapshot() };
@@ -5600,43 +5689,59 @@ export class DotBridgeStore extends EventEmitter {
       await this.refreshDesktopPendingInputs().catch(() => {});
       return { ok: false, error: '该审批已失效或缺少编号，请刷新后再试。', snapshot: this.getSnapshot() };
     }
+    const input = { sessionId, action, callId, approvalId };
+    const out = await this.#operations.run(operationId, () => this.#controlOnce({ ...input, operationId }), {
+      fingerprint: JSON.stringify(['control', input]),
+    });
+    return { ...out, snapshot: this.getSnapshot() };
+  }
+
+  async #controlOnce({ sessionId, action, callId, approvalId, operationId }) {
+    if (!this.getSession(sessionId) || !this.canUseSessionInModel(sessionId)) {
+      return { ok: false, error: '无法在手机上操作该会话。' };
+    }
     let localAborted = false;
-    if (action === 'interrupt' && this.#backgroundWorkerControllers.has(sessionId)) {
-      this.#backgroundWorkerControllers.get(sessionId)?.abort();
-      localAborted = true;
+    let withdrawn = 0;
+    if (action === 'interrupt') {
+      // Withdraw synchronously, before the relay round trip or a queued confirmation.
+      withdrawn = this.#withdrawSessionActions(sessionId, '任务已叫停，原确认请求已失效。');
+      const controller = this.#backgroundWorkerControllers.get(sessionId);
+      if (controller) {
+        controller.abort('interrupt');
+        localAborted = true;
+        this.#saveSession({ id: sessionId, status: 'wait', summary: '已停止本轮跟进。已提交的操作请查看原回执。' });
+        this.#emitChange();
+      }
     }
-    let out = await this.#relayOperation('control', { sessionId, action, callId, approvalId, operationId });
-    if (!out?.ok && localAborted) {
-      out = { ok: true, accepted: true };
+    let out = cleanPublicValue(await this.#desktopRelay().control({ sessionId, action, callId, approvalId, operationId }));
+    if (!out?.ok && localAborted) out = { ok: true, accepted: true, localOnly: true };
+    if (!out?.ok && withdrawn && out?.code === 'gateway_unavailable') {
+      out = { ok: true, accepted: true, localOnly: true, withdrawn };
     }
-      if (out?.ok) {
-        if (action === 'interrupt') {
-          try {
-            this.delegationLedger.record({
-              source: 'worker_session',
-              outcome: 'stalled_90',
-              cause: 'user_takeover',
-              label: this.getSession(sessionId)?.dossier?.title || sessionId,
-              detail: '用户手动中断工作会话',
-            });
-          } catch {}
-        }
-        this.desktopPendingInputs = this.desktopPendingInputs.filter((item) => !(
+    if (out?.ok) {
+      if (action === 'interrupt') {
+        try {
+          this.delegationLedger.record({
+            source: 'worker_session',
+            outcome: 'stalled_90',
+            cause: 'user_takeover',
+            label: this.getSession(sessionId)?.dossier?.title || sessionId,
+            detail: '用户手动中断工作会话',
+          });
+        } catch {}
+      }
+      this.desktopPendingInputs = this.desktopPendingInputs.filter((item) => !(
         item.sessionId === sessionId
         && (action === 'interrupt'
           || (approvalId && item.approvalId === approvalId)
-          || (callId && item.callId === callId)
-          || item.kind === 'approval')
+          || (callId && item.callId === callId))
       ));
       this.#desktopPendingInputsDigest = JSON.stringify(this.desktopPendingInputs.map(({ askedAt: _ignored, ...rest }) => rest));
       this.#emitChange();
-      return { ...out, snapshot: this.getSnapshot() };
+      return out;
     }
     await this.refreshDesktopPendingInputs().catch(() => {});
-    return {
-      ...(out && typeof out === 'object' ? out : { ok: false, error: '桌面审批状态已变化，请刷新后再试。' }),
-      snapshot: this.getSnapshot(),
-    };
+    return out && typeof out === 'object' ? out : { ok: false, error: '桌面审批状态已变化，请刷新后再试。' };
   }
 
   async answerSessionQuestion({ sessionId, callId, questionId, requestId, answers, answer, operationId } = {}) {
@@ -5662,7 +5767,39 @@ export class DotBridgeStore extends EventEmitter {
     return this.#relayOperation('createSchedule', { sessionId: target, schedule: entry, operationId });
   }
 
+  #manageLocalTracking(args, userMessage) {
+    const action = String(args.action || 'list');
+    if (action === 'list') {
+      return {
+        ok: true,
+        items: this.trackingItems.list({ scope: 'local', includeDone: args.includeDone === true }),
+      };
+    }
+    if (action === 'upsert') {
+      const userReschedule = userMessage?.privacyScope !== 'google_isolated'
+        && quotedIn(args.quote, userMessage?.text);
+      const res = this.trackingItems.upsert(args, { scope: 'local', userReschedule });
+      return { ok: true, created: res.created, item: res.item };
+    }
+    if (action === 'done') {
+      const id = String(args.id || args.idempotencyKey || '').trim();
+      if (!id) return { ok: false, status: 400, error: '请提供 --id' };
+      const res = this.trackingItems.markDone(id, { scope: 'local', note: args.note });
+      return res.ok ? res : { ...res, status: 404 };
+    }
+    if (action === 'remove') {
+      const id = String(args.id || args.idempotencyKey || '').trim();
+      if (!id) return { ok: false, status: 400, error: '请提供 --id' };
+      const res = this.trackingItems.remove(id, { scope: 'local' });
+      return res.ok ? res : { ...res, status: 404 };
+    }
+    return { ok: false, status: 400, error: `未知追踪操作：${action}` };
+  }
+
   async #runTurnTool(name, args, scope) {
+    if (name === 'manage_tracking_item' && (!scope.readOnly || args.action === 'list')) {
+      return this.#manageLocalTracking(args, scope.userMessage);
+    }
     if (name === 'workspace_context') return this.#workspaceContext(args);
     if (name === 'manage_reminder' && args.action === 'list') {
       const recent = this.getRecentReminderDispositions({ limit: 12 });
@@ -5717,11 +5854,14 @@ export class DotBridgeStore extends EventEmitter {
       const prompt = args.taskPrompt || args.title;
       if (!prompt?.trim()) return { ok: false, error: '请提供要推进的任务。' };
 
+      const runStart = this.#workerStart();
+      const controller = new AbortController();
       const workerRun = runner({
         dshHome: this.dshHome,
         cwd: grant?.root || os.homedir(),
         sessionId: null,
         prompt,
+        signal: controller.signal,
         onEvent: scope.onEvent,
       });
       let timerId;
@@ -5740,20 +5880,15 @@ export class DotBridgeStore extends EventEmitter {
         if (!res.sessionId || (!res.ok && !this.sessionAdapter.hasNativeSession(res.sessionId))) {
           return { ok: false, error: sanitizeForMobileText(res.error, '工作会话未完成。') };
         }
-        this.sessionAdapter.syncNativeSession(res.sessionId, {
-          workspacePath: grant?.root,
-          title: args.title,
-          summary: res.replyText || (!res.ok ? sanitizeForMobileText(res.error, '工作会话未完成。') : undefined),
-          status: res.ok ? statusFromReason(res.reason) : 'wait',
-          markPresentedDocumentReady: true,
-        });
+        const decision = this.#syncWorker(res.sessionId, res, runStart, { grant, title: args.title });
         if (!this.canUseSessionInModel(res.sessionId)) return { ok: false, error: PROTECTED_SESSION_MESSAGE };
         scope.artifactIds.add(res.sessionId);
         return {
-          ok: true,
+          ok: decision.status !== 'wait',
+          outcome: decision.outcome,
           sessionId: res.sessionId,
           dossier: this.getSession(res.sessionId)?.dossier,
-          ...(!res.ok && { error: sanitizeForMobileText(res.error, '工作会话未完成。') }),
+          ...(decision.status === 'wait' && { error: sanitizeForMobileText(res.error, decision.detail) }),
         };
       }
 
@@ -5771,37 +5906,27 @@ export class DotBridgeStore extends EventEmitter {
       scope.artifactIds.add(trackingId);
       scope.createdArtifactIds.add(trackingId);
 
+      this.#backgroundWorkerControllers.set(trackingId, controller);
       const finishBackground = (async () => {
         try {
           const res = await workerRun;
+          if (controller.signal.aborted) return;
           let targetId = trackingId;
           if (res?.sessionId && this.sessionAdapter.hasNativeSession(res.sessionId)) {
             this.state.dossiers = this.state.dossiers.filter((item) => item.id !== trackingId);
-            this.sessionAdapter.syncNativeSession(res.sessionId, {
-              workspacePath: grant?.root,
-              title: args.title,
-              summary: res.replyText || (!res.ok ? sanitizeForMobileText(res.error, '工作会话需要确认。') : undefined),
-              status: res.ok ? statusFromReason(res.reason) : 'wait',
-              markPresentedDocumentReady: true,
-            });
             targetId = res.sessionId;
-          } else {
-            this.#saveSession({
-              id: trackingId,
-              status: res?.ok ? 'done' : 'wait',
-              summary: sanitizeForMobileText(res?.replyText || res?.error, '后台工作已完成。'),
-            });
           }
-          await this.#onBackgroundWorkerSettled(targetId, {
-            ok: Boolean(res?.ok),
-            replyText: res?.replyText,
-            error: res?.error,
-          });
+          const decision = this.#syncWorker(targetId, res, runStart, { grant, title: args.title });
+          await this.#onBackgroundWorkerSettled(targetId, res, decision);
         } catch (err) {
+          if (controller.signal.aborted) return;
           this.#saveSession({ id: trackingId, status: 'wait', summary: sanitizeForMobileText(err?.message, '后台推进遇到异常') });
           await this.#onBackgroundWorkerSettled(trackingId, { ok: false, error: err?.message });
         } finally {
-          this.#backgroundWorkers.delete(trackingId);
+          if (this.#backgroundWorkerControllers.get(trackingId) === controller) {
+            this.#backgroundWorkerControllers.delete(trackingId);
+            this.#backgroundWorkers.delete(trackingId);
+          }
         }
       })();
       this.#backgroundWorkers.set(trackingId, finishBackground);
@@ -5814,15 +5939,8 @@ export class DotBridgeStore extends EventEmitter {
     if (name === 'manage_memory_or_routine') {
       if (args.kind === 'memory') {
         const quote = args.quote ?? args.text;
-        if (args.boundaryCorrection && args.action === 'add' && quotedIn(quote, scope.userMessage?.text)) {
-          this.#recordMemoryObservation({
-            kind: 'correction',
-            patternKey: sanitizeForMobileText(args.topic, 'explicit-boundary'),
-            summary: sanitizeForMobileText(args.text, quote), quote,
-            quoteSource: scope.userMessage.id, sourceText: scope.userMessage.text,
-            correction: { quietHours: { start: args.quietStart, end: args.quietEnd } },
-          });
-          return { ok: true, pending: true, quote };
+        if (args.boundaryCorrection === true && args.action === 'add') {
+          return this.#recordBoundaryCorrection({ ...args, quote }, scope.userMessage);
         }
         const quoteSource = scope.userMessage?.id;
         const result = this.upsertMemoryItem({
@@ -6263,26 +6381,23 @@ export class DotBridgeStore extends EventEmitter {
           }
           let butlerId = isSelfCheck ? `dot-butler-selfcheck-${crypto.randomUUID()}` : this.state.butlerSessionId;
           const tempButlerDirs = [];
-          let isFirstButlerTurn = isSelfCheck
-            || !this.sessionAdapter.hasNativeConversation(butlerId)
-            || this.state.butlerPromptVersion !== BUTLER_PROMPT_VERSION;
+          let ensured;
           if (primaryGrant) {
             try {
-              const ensured = this.sessionAdapter.ensureButlerSession(butlerId, butlerCwd);
-              if (ensured.created) isFirstButlerTurn = true;
-              if (isSelfCheck && ensured.dir) tempButlerDirs.push(ensured.dir);
+              ensured = this.sessionAdapter.ensureButlerSession(butlerId, butlerCwd);
             } catch {
               butlerId = isSelfCheck
                 ? `dot-butler-selfcheck-${crypto.randomUUID()}`
                 : `dot-butler-${crypto.randomUUID()}`;
               if (!isSelfCheck) this.state.butlerSessionId = butlerId;
-              const ensured = this.sessionAdapter.ensureButlerSession(butlerId, butlerCwd);
-              if (isSelfCheck && ensured.dir) tempButlerDirs.push(ensured.dir);
-              isFirstButlerTurn = true;
+              ensured = this.sessionAdapter.ensureButlerSession(butlerId, butlerCwd);
             }
+            if (isSelfCheck && ensured.dir) tempButlerDirs.push(ensured.dir);
           }
-          const needsHeadlessInit = !injectedRunner && !this.sessionAdapter.hasNativeConversation(butlerId);
-          const compaction = this.sessionAdapter.nativeCompactionState?.(butlerId) ?? { count: 0, lastSeq: -1 };
+          const hasConversation = ensured?.hasConversation ?? this.sessionAdapter.hasNativeConversation(butlerId);
+          const isFirstButlerTurn = isSelfCheck || !hasConversation || this.state.butlerPromptVersion !== BUTLER_PROMPT_VERSION;
+          const needsHeadlessInit = !injectedRunner && !hasConversation;
+          const compaction = ensured?.compaction ?? this.sessionAdapter.nativeCompactionState?.(butlerId) ?? { count: 0, lastSeq: -1 };
           const prevSurfaceSnapshot = isSelfCheck ? null : normalizeButlerSurfaceSnapshot(this.state.butlerSurfaceSnapshot);
           const compactionTriggered = Boolean(
             prevSurfaceSnapshot
@@ -6933,6 +7048,22 @@ export class DotBridgeStore extends EventEmitter {
       const pending = owned(this.state.pendingActions, actionId);
       if (!pending) throw new Error('未找到该待确认动作');
       if (!['approve', 'cancel'].includes(decision)) throw new Error('未知确认操作');
+      const invalid = pending.status === 'pending' && approvalInvalidity(pending);
+      if (invalid) {
+        pending.status = 'cancelled';
+        pending.invalidated = true;
+        pending.receiptText = invalid;
+        pending.updatedAt = new Date().toISOString();
+        this.#saveState();
+        this.emit('approval_resolved', buildActionConfirmWidget(pending));
+        void this.#pushWidgetKitIfConfigured();
+      }
+      if (pending.invalidated && decision === 'approve') {
+        return {
+          ok: false, code: 'approval_expired', status: pending.status, error: pending.receiptText,
+          receiptText: pending.receiptText, snapshot: this.getSnapshot(),
+        };
+      }
       if (pending.status === 'pending') {
         if (decision === 'cancel') {
           pending.status = 'cancelled';
@@ -6944,6 +7075,7 @@ export class DotBridgeStore extends EventEmitter {
           if (!clientExecuted) return { ok: false, error: '等待手机系统写入回执', status: 'pending', snapshot: this.getSnapshot() };
           pending.status = 'executed';
           pending.receiptText = sanitizeForMobileText(receiptText, '手机已回报写入成功');
+          if (typeof receiptText === 'string' && receiptText.trim()) pending.verifiedReceipt = true;
         } else if (pending.actionType === 'micro_card_enable') {
           try {
             const approved = this.microCards.approveCard(pending.payload?.cardId, {
@@ -6956,6 +7088,9 @@ export class DotBridgeStore extends EventEmitter {
             pending.receiptText = sanitizeForMobileText(err?.message, '启用微卡片失败');
           }
         } else if (pending.actionType === 'sp_task_write') {
+          pending.status = 'executing';
+          pending.receiptText = '等待执行回执';
+          this.#saveState();
           try {
             const res = await this.superProductivity.executeApprovedWrite(pending.payload);
             pending.status = res?.ok ? 'executed' : 'failed';
@@ -6990,6 +7125,9 @@ export class DotBridgeStore extends EventEmitter {
             result = { ok: false, error: error.message };
           }
           pending.status = result.ok ? 'executed' : 'failed';
+          if (result.ok && result.verifiedReceipt === true && pending.actionType !== 'superagent_dispatch') {
+            pending.verifiedReceipt = true;
+          }
           pending.receiptText = sanitizeForMobileText(result.receiptText || result.error, '暂无执行回执');
         }
         pending.updatedAt = new Date().toISOString();
@@ -7008,7 +7146,8 @@ export class DotBridgeStore extends EventEmitter {
         void this.#pushWidgetKitIfConfigured();
       }
       let resumeOutcome = null;
-      if (pending.status === 'executed' && pending.resumeContext?.nextPrompt && !pending.resumeDispatched) {
+      if (pending.status === 'executed' && decision === 'approve' && pending.resumeContext?.nextPrompt &&
+          !pending.resumeDispatched && !pending.resumeInvalidated && !approvalInvalidity(pending)) {
         pending.resumeDispatched = true;
         this.#saveState();
         const targetSid = pending.resumeContext.sessionId;
@@ -7027,7 +7166,7 @@ export class DotBridgeStore extends EventEmitter {
               pending.resumeContext.nextPrompt,
               '</sentinel_checkpoint_resumed>',
             ].join('\n'),
-          });
+          }, pending);
           resumeOutcome = {
             resumed: resumed.ok === true,
             checkpointId: pending.resumeContext.checkpointId,
@@ -7214,6 +7353,24 @@ export class DotBridgeStore extends EventEmitter {
     return { ok: true, proactiveSettings: { ...proactiveSettings, ...this.#bridgePrefs() }, snapshot: this.getSnapshot() };
   }
 
+  #recordBoundaryCorrection(args, message) {
+    const quote = args.quote;
+    if (!message?.id || message.privacyScope === 'google_isolated' || !quotedIn(quote, message.text) || quote.length > 320) {
+      return { ok: false, status: 400, error: '纠偏需要本轮用户的完整边界原话' };
+    }
+    const scope = args.correctionScope === 'global' ? 'global' : 'topic';
+    const summary = sanitizeForMobileText(args.text, quote);
+    if (summary.length > 240) return { ok: false, status: 400, error: '请将纠偏摘要控制在 240 字内' };
+    this.#recordMemoryObservation({
+      kind: 'correction',
+      patternKey: scope === 'global' ? 'quiet-hours' : sanitizeForMobileText(args.topic, quote),
+      summary, quote, quoteSource: message.id, sourceText: message.text,
+      correction: { scope, quietHours: { start: args.quietStart, end: args.quietEnd } },
+    });
+    this.#saveState();
+    return { ok: true, pending: true, quote, scope };
+  }
+
   #recordMemoryObservation(observation) {
     const patternKey = observation.patternKey.length <= 160 ? observation.patternKey :
       crypto.createHash('sha256').update(observation.patternKey).digest('hex');
@@ -7330,7 +7487,7 @@ export class DotBridgeStore extends EventEmitter {
   }
 
   async manageRoutine({ id, active, remove, action, text, rawText, title, instruction, triggerKind, scheduleLabel,
-    timeOfDay, weekday, watchQuery, notifyWeChat, silent, scratch, skipIfScratchEmpty, now = new Date() } = {}) {
+    timeOfDay, timeZone, weekday, watchQuery, notifyWeChat, silent, scratch, skipIfScratchEmpty, now = new Date() } = {}) {
     const previous = id ? this.state.routines.find((item) => item.id === id) : null;
     if (id && !previous) throw new Error('未找到该例行');
     if (action === 'run_now' && previous) return this.executeRoutineNow(previous.id, { now });
@@ -7356,6 +7513,7 @@ export class DotBridgeStore extends EventEmitter {
     if (!['daily', 'weekly', 'watch_mail', 'watch_workspace'].includes(trigger)) throw new Error('请选择例行触发条件');
     const work = sanitizeForMobileMarkdown(instruction || description || parsed?.instruction || previous?.instruction);
     if (!work) throw new Error('请输入例行内容');
+    const zone = normalizeRoutineTimeZone(timeZone === undefined ? previous?.timeZone : timeZone);
     const time = timeOfDay || parsed?.timeOfDay || previous?.timeOfDay || '09:00';
     if ((trigger === 'daily' || trigger === 'weekly') && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)) {
       throw new Error('例行时间应为 00:00 至 23:59');
@@ -7365,12 +7523,14 @@ export class DotBridgeStore extends EventEmitter {
     const label = trigger === 'daily' ? `每天 ${time}` : trigger === 'weekly'
       ? `每周${'一二三四五六日'[day - 1]} ${time}`
       : trigger === 'watch_mail' ? '守候邮件回音' : '守候工作区进展';
+    const sameSchedule = trigger === previous?.triggerKind && time === previous.timeOfDay
+      && (trigger !== 'weekly' || day === previous.weekday) && zone === (previous.timeZone ?? null);
     const routine = refreshRoutineRuntimeFields({
       ...previous,
       id: previous?.id || idFor('rtn'),
       title: sanitizeForMobileText(title || parsed?.title || previous?.title, '动态例行'),
       triggerKind: trigger, scheduleLabel: sanitizeForMobileText(scheduleLabel, label),
-      timeOfDay: time, weekday: trigger === 'weekly' ? day : null,
+      timeOfDay: time, timeZone: zone, weekday: trigger === 'weekly' ? day : null,
       watchQuery: sanitizeForMobileText(watchQuery || parsed?.watchQuery || previous?.watchQuery),
       instruction: work, active: active ?? previous?.active ?? true,
       silent: receiptOnly,
@@ -7381,8 +7541,8 @@ export class DotBridgeStore extends EventEmitter {
       lastRunAt: previous?.lastRunAt ?? null, lastResultSummary: previous?.lastResultSummary ?? null,
       lastReceipt: previous?.lastReceipt ?? null, createdAt: previous?.createdAt || now.toISOString(),
       lastCheckedAt: previous?.lastCheckedAt || now.toISOString(),
-      retrySlotAt: trigger === previous?.triggerKind && time === previous.timeOfDay && !weekday ? previous.retrySlotAt : null,
-      nextRunAt: trigger === previous?.triggerKind && time === previous.timeOfDay && !weekday ? previous.nextRunAt : null,
+      retrySlotAt: sameSchedule ? previous.retrySlotAt : null,
+      nextRunAt: sameSchedule ? previous.nextRunAt : null,
     }, now);
     this.state.routines = [routine, ...this.state.routines.filter((item) => item.id !== routine.id)];
     this.#saveState();
@@ -7537,6 +7697,10 @@ export class DotBridgeStore extends EventEmitter {
     return this.#locked(this.#routineRuns, id, async () => {
       const routine = this.state.routines.find((item) => item.id === id);
       if (!routine) return { ok: false, error: '未找到该例行' };
+      if (routine.triggerKind === 'daily' || routine.triggerKind === 'weekly') {
+        try { normalizeRoutineTimeZone(routine.timeZone); }
+        catch (error) { return { ok: false, error: error.message }; }
+      }
       if (source === 'scheduled_pulse') {
         if (execKey && this.state.proactiveLedger?.history?.[execKey]) {
           return { ok: true, routine, silent: true, skipped: 'already_ran', snapshot: this.getSnapshot() };
@@ -7715,32 +7879,37 @@ export class DotBridgeStore extends EventEmitter {
     return { userMessage, assistantMessage };
   }
 
+  #foregroundDelay(nowMs) {
+    if (this.#foregroundBusy()) return FOREGROUND_QUIET_WINDOW_MS;
+    const elapsed = nowMs - this.#lastForegroundActivityMs;
+    if (this.#lastForegroundActivityMs > 0 && elapsed >= 0 && elapsed < FOREGROUND_QUIET_WINDOW_MS) {
+      return Math.max(1000, FOREGROUND_QUIET_WINDOW_MS - elapsed);
+    }
+    return 0;
+  }
+
   async runProactivePulseTick({ now, force = false } = {}) {
+    const { signal } = this.#scheduler;
+    if (signal.aborted) return { triggered: 0, events: [], skipped: 'stopped' };
     if (!force && this.#pulseTickInFlight) {
       return { triggered: 0, events: [], skipped: 'in_flight' };
     }
-    const checkNowMs = now !== undefined ? new Date(now).getTime() : Date.now();
-    if (!force) {
-      if (this.#activeChatRun) {
-        return {
-          triggered: 0,
-          events: [],
-          skipped: 'foreground_quiet_window',
-          retryAfterMs: FOREGROUND_QUIET_WINDOW_MS,
-        };
-      }
-      if (this.#lastForegroundActivityMs > 0) {
-        const elapsedMs = checkNowMs - this.#lastForegroundActivityMs;
-        if (elapsedMs >= 0 && elapsedMs < FOREGROUND_QUIET_WINDOW_MS) {
-          return {
-            triggered: 0,
-            events: [],
-            skipped: 'foreground_quiet_window',
-            retryAfterMs: Math.max(1000, FOREGROUND_QUIET_WINDOW_MS - elapsedMs),
-          };
-        }
-      }
-    }
+    const clock = now === undefined ? Date.now : () => new Date(now).getTime();
+    const started = clock();
+    // Use the same bound as cross-source batching. Repeated foreground turns
+    // must not keep scheduled checks waiting indefinitely. This bypasses only
+    // dispatch priority, never the separate quiet-hours or delivery rules.
+    const catchUp = this.#pulseDeferredSince !== null && started - this.#pulseDeferredSince >= MAX_SETTLE_WAIT_MS;
+    const delay = () => force || catchUp ? 0 : this.#foregroundDelay(clock());
+    const shouldYield = () => {
+      if (signal.aborted) return true;
+      if (!delay()) return false;
+      const at = clock();
+      if (this.#pulseDeferredSince === null || this.#pulseDeferredSince > at) this.#pulseDeferredSince = at;
+      return true;
+    };
+    if (shouldYield()) return { triggered: 0, events: [], skipped: 'foreground_quiet_window', retryAfterMs: delay() };
+    if (!force) this.#pulseDeferredSince = null;
     const run = (async () => {
       const configured = this.getConnectors().contextMode;
       this.state.rhythm.contextMode = configured;
@@ -7750,7 +7919,9 @@ export class DotBridgeStore extends EventEmitter {
         ...(now !== undefined ? { now } : {}),
         force,
         proactive: this.pulse,
+        shouldYield,
       });
+      if (result.yielded || shouldYield()) return result;
       const checkNow = now !== undefined ? new Date(now) : new Date();
       if (checkNow.getHours() < 4) this.dreamProactiveMemory({ now: checkNow });
       if (this.dotMemoryHome && Date.now() - this.#lastWikiSyncMs >= 600_000) {

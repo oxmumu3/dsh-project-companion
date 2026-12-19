@@ -227,11 +227,16 @@ export function runNightlyDreaming({ memory, observations = [], handoffs = [], w
     if (suppressed.has(id) || (!explicit && next.items.some(item => item.id === id))) continue;
     let text = summary;
     const hours = event.correction?.quietHours;
+    let correctedHours = null;
     if (explicit && (hours?.start !== undefined || hours?.end !== undefined)) {
-      const correction = correctedQuietHours(quietHours, hours);
-      if (!correction) continue;
-      quietHours = correction;
-      text = `静音时段 ${quietHours.start}–${quietHours.end}`;
+      if (event.correction.scope === 'global') {
+        correctedHours = correctedQuietHours(quietHours, hours);
+        if (!correctedHours) continue;
+        text = `静音时段 ${correctedHours.start}–${correctedHours.end}`;
+      } else {
+        // A topic-specific correction must retain the boundary in the user's own words.
+        text = quote.length <= TEXT_LENGTH ? quote : summary;
+      }
     }
     if (!explicit) {
       const prior = clues.get(patternKey);
@@ -245,7 +250,10 @@ export function runNightlyDreaming({ memory, observations = [], handoffs = [], w
         provenance: explicit ? '来自你的对话纠偏' : '来自主动提醒反馈', effect: '影响同类事项的提醒方式', quote, quoteSource,
       }, { sourceCorpus: new Map([[quoteSource, sourceText]]), now: endedAt });
       next = result.memory;
-      if (result.item) clues.delete(patternKey);
+      if (result.item) {
+        if (correctedHours) quietHours = correctedHours;
+        clues.delete(patternKey);
+      }
     } catch (error) {
       if (error.code !== 'MEMORY_BUDGET' && error.code !== 'MEMORY_INVALID') throw error;
     }
@@ -253,8 +261,9 @@ export function runNightlyDreaming({ memory, observations = [], handoffs = [], w
 
   // Phase 2: metabolize active_focus from cross-agent handoffs & local workspace progress
   const focusUpdates = new Map();
-  const isGoogle = (obj) => obj && (obj.privacyScope === 'google_isolated' ||
-    ['google_suite', 'gmail', 'calendar', 'drive', 'docs', 'sheets', 'slides'].includes(String(obj.source || '').toLowerCase()));
+  const isGoogle = (obj) => obj && (obj.privacyScope === 'google_isolated' || obj.scope === 'google_isolated' ||
+    [obj.source, obj.sourceKind].some(source =>
+      ['google_suite', 'gmail', 'calendar', 'drive', 'docs', 'sheets', 'slides'].includes(String(source || '').toLowerCase())));
 
   for (const h of handoffs) {
     if (!h || isGoogle(h)) continue;

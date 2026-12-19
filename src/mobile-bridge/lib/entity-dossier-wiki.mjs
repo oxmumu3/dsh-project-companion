@@ -27,7 +27,7 @@ export const ENTITY_TYPES = Object.freeze(['project', 'contact', 'client', 'topi
 export const TRACKED_LIST_KEYS = Object.freeze(['facts', 'openItems', 'decisions']);
 export const HASH_PREFIX_CHARS = 16;
 
-const MAX_LIST_ITEMS = 20;
+export const MAX_LIST_ITEMS = 20;
 const MAX_SUMMARY_CHARS = 3000;
 const MAX_ITEM_CHARS = 500;
 const MAX_CHANGELOG_LINES = 20;
@@ -242,6 +242,11 @@ function parseMarkdownPage(raw) {
     relations: Array.isArray(meta.relations) ? meta.relations : [],
     date: meta.date ?? null,
     sources: meta.sources && typeof meta.sources === 'object' ? meta.sources : {},
+    ...(meta.localSync?.hashes && typeof meta.localSync.hashes === 'object' ? { localSync: {
+      hashes: meta.localSync.hashes,
+      suppressed: Array.isArray(meta.localSync.suppressed) ? meta.localSync.suppressed : [],
+      ...(Number.isFinite(meta.localSync.sourceAt) ? { sourceAt: meta.localSync.sourceAt } : {}),
+    } } : {}),
     summary: sectionMap.Summary ?? '',
     facts: readItems('Facts', meta.itemIds?.facts),
     openItems: readItems('Open Items', meta.itemIds?.openItems),
@@ -333,6 +338,7 @@ function renderMarkdownPage(page) {
     relations: page.relations,
     ...(page.date ? { date: page.date } : {}),
     sources: page.sources,
+    ...(page.localSync ? { localSync: page.localSync } : {}),
     itemIds: {
       facts: page.facts.map((item) => item.id),
       openItems: page.openItems.map((item) => item.id),
@@ -519,7 +525,7 @@ export class EntityDossierWiki {
    * Deterministic JSON -> Markdown upsert with citation conservation, ID-locked lists,
    * optional 16-char SHA-256 hash write fence (`expectedHash`), and silent local Git checkpoint.
    */
-  upsertPage(payload = {}, { now = new Date(), gitCheckpoint = true } = {}) {
+  upsertPage(payload = {}, { now = new Date(), gitCheckpoint = true, localSync = null } = {}) {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       throw new EntityWikiValidationError('INVALID_PAYLOAD', '实体档案提交必须为 JSON 对象');
     }
@@ -679,6 +685,32 @@ export class EntityDossierWiki {
       updatedAt: nowIso,
       nextId: nextIdRef.value,
     };
+
+    // Keep ownership separate from visible markdown. CLI edits, manual retractions
+    // and external text edits must not become targets of the next automatic refresh.
+    if (localSync || prior?.localSync) {
+      const hashes = {};
+      const suppressed = new Set(prior?.localSync?.suppressed || []);
+      const previous = prior?.localSync?.hashes ?? {};
+      const current = new Map([['summary', nextPage.summary], ['title', title]]);
+      for (const key of TRACKED_LIST_KEYS) {
+        for (const item of nextPage[key]) current.set(item.id, item.text);
+      }
+      for (const [id, text] of current) {
+        const digest = hashPrefix(computeContentHash(text));
+        const generated = localSync && (localSync.owned.has(id) ||
+          (ITEM_ID_RE.test(id) && Number(id.slice(1)) >= (prior?.nextId ?? 1)));
+        if (generated || previous[id] === digest) hashes[id] = digest;
+      }
+      for (const [id, digest] of Object.entries(previous)) {
+        if (!hashes[id] && ITEM_ID_RE.test(id) && (!localSync || current.has(id))) suppressed.add(digest);
+      }
+      const sourceAt = localSync?.sourceAt ?? prior?.localSync?.sourceAt;
+      nextPage.localSync = {
+        hashes, suppressed: [...suppressed].slice(-MAX_LIST_ITEMS * TRACKED_LIST_KEYS.length),
+        ...(Number.isFinite(sourceAt) ? { sourceAt } : {}),
+      };
+    }
 
     const filePath = this.#pagePath(type, slug);
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
