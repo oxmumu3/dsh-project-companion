@@ -1,3 +1,4 @@
+import {desktopTranscript} from './desktop-transcript.js';
 /* Extracted verbatim from src/client.js at 7930f43; the window wrapper moved to the build entry. */
 import {createTodayView} from './today.jsx';
 import {createFloatView} from './float.jsx';
@@ -114,7 +115,7 @@ export default function createDotClient(require){
     `;
     injectStyles(globalThis.document,dshTokensCss+dotCss+museCss+museStatusColors);
     const endpoint='/api/project_companion/onboarding';
-    const inject=['slots','uiWorkspace','configForms','layout','sessions'];
+    const inject=['slots','uiWorkspace','configForms','layout','sessions','workspaces'];
     const css=`.pc_setup{display:flex;width:100%;container-type:inline-size;flex-direction:column;gap:18px;padding:0 24px 24px;line-height:1.6}.pc_setup h2,.pc_setup h3,.pc_setup p{margin:0}.pc_setup h2{font-size:21px;font-weight:600}.pc_setup h3{font-size:15px;font-weight:600}.pc_setup .pc_card{border:1px solid var(--dsw-alias-border-l3);border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:10px}.pc_setup .pc_muted{font-size:12px;color:var(--dsw-alias-label-secondary)}.pc_setup .pc_actions{display:flex;gap:10px;flex-wrap:wrap}.pc_setup button{border:1px solid var(--dsw-alias-border-l3);border-radius:8px;background:transparent;color:inherit;font:inherit;font-size:13px;padding:8px 14px;cursor:pointer}.pc_setup button:disabled{opacity:.5;cursor:default}.pc_setup button.pc_primary{background:var(--dot-blue-fill);border-color:transparent;color:var(--dot-on-blue)}.pc_setup button:focus-visible,.pc_setup input:focus-visible{outline:2px solid var(--dot-blue);outline-offset:3px}.pc_setup a{color:var(--dot-blue)}.pc_setup label{display:flex;gap:10px;align-items:flex-start;font-size:14px}.pc_setup input{margin-top:5px}.pc_setup .pc_brief{white-space:pre-wrap;font-size:13px;overflow-wrap:anywhere}.pc_setup .pc_error{color:var(--dsw-alias-state-error-primary);font-size:13px}.pc_setup img{width:200px;height:200px;max-width:100%;align-self:center}.pc_setup .pc_connect_heading{display:flex;justify-content:space-between;align-items:flex-start;gap:16px}.pc_setup .pc_connect_heading h2{margin-bottom:4px}.pc_setup .pc_connect_row{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:16px 0;border-top:1px solid var(--dsw-alias-border-l3)}.pc_setup .pc_connect_row>div{min-width:0}.pc_setup .pc_connect_row button{flex-shrink:0}.pc_setup .pc_connect_status{font-size:12px;margin-top:4px}.pc_setup .pc_connect_badge{font-size:11px;padding:3px 8px;border:1px solid var(--dsw-alias-border-l3);border-radius:20px;white-space:nowrap;color:var(--dot-muted)}.pc_setup .pc_google_connect{background:var(--dsw-alias-bg-layer-2)}.pc_setup .pc_connect_help{font-size:13px;border-top:1px solid var(--dsw-alias-border-l3);padding-top:12px}.pc_setup .pc_connect_help summary{cursor:pointer}.pc_setup [data-google-auth-controls]{display:flex;flex-direction:column;gap:10px}.pc_setup .pc_connect_help p{margin:10px 0}.pc_setup .pc_connect_authorizing,.pc_setup .pc_connect_notice{padding:12px 14px;background:var(--dsw-alias-interactive-bg-hover);border-radius:8px;font-size:13px;overflow-wrap:anywhere}.pc_setup .pc_connect_authorizing a{color:var(--dot-blue);display:inline-block;margin-top:8px}.pc_setup_modal{width:min(620px,100%);max-height:90vh;overflow-y:auto;padding:24px 0 0;background:var(--dot-paper);color:var(--dot-ink)}.pc_setup_modal .pc_setup{padding-top:0}@container(max-width:560px){.pc_setup .pc_connect_heading,.pc_setup .pc_connect_row{align-items:flex-start;flex-direction:column;gap:8px}.pc_setup .pc_connect_row{padding:14px 0}.pc_setup{padding:0 16px 20px}.pc_setup .pc_actions button{flex:1}}`;
 
     // Public ui-theme token pairs form one disposable layer. The font token is
@@ -757,7 +758,7 @@ function createDotGoalBoardViews(React) {
       let observedScopeRevision=null;
       ctx.effect(()=>workspaceScope.subscribe(()=>{const value=workspaceScope.getSnapshot();if(value.summary&&value.summary.revision!==observedScopeRevision){const prior=observedScopeRevision;observedScopeRevision=value.summary.revision;if(prior!==null){logicalProjects.dismiss();void logicalProjects.refresh();}}}));
       ctx.effect(()=>()=>{workspaceScope.close();logicalProjects.close();projectConversations.close();for(const abort of goalRequests)abort.abort();goalRequests.clear();});
-      const CompactViews=createDotConversationViews(React);
+      const CompactViews=desktopTranscript(React,ctx.sessions,createDotConversationViews(React));
       ctx.effect(()=>()=>desktopController.close());
       function DesktopConversation({target,owner='home',projectId=null,SessionProvider,renderSlot,onOpenHistory,onReady,slotName='dot.desktop.conversation'}){
         const [ready,setReady]=React.useState(null),[problem,setProblem]=React.useState('');
@@ -767,7 +768,7 @@ function createDotGoalBoardViews(React) {
           const unsubscribe=projectConversations.subscribe(acquire);acquire();return()=>{live=false;unsubscribe();onReady?.(false);projectConversations.release(projectId,occurrence.current);};
         },[owner,projectId,target.sessionId,target.revision]);
         const reference=ready?.id===target.sessionId&&ready?.revision===target.revision?ready.reference:null;
-        return h('div',{className:'pc_dot_conversation','data-dot-desktop-conversation':target.sessionId},problem?h('div',{role:'status'},h('p',null,problem),h('button',{type:'button',onClick:onOpenHistory},'打开完整对话')):reference?h(SessionProvider,{session:reference},renderSlot(slotName,{})):h('p',{role:'status'},'正在打开对话…'));
+        return h('div',{className:'pc_dot_conversation','data-dot-desktop-conversation':target.sessionId},reference && onOpenHistory && !problem ? h('button',{type:'button',className:'muse-btn-link dot-open-original',onClick:onOpenHistory},'打开完整对话'):null,problem?h('div',{role:'status'},h('p',null,problem),h('button',{type:'button',onClick:onOpenHistory},'打开完整对话')):reference?h(SessionProvider,{session:reference},renderSlot(slotName,{})):h('p',{role:'status'},'正在打开对话…'));
       }
       function DesktopConversationContent({renderFactorySlot}){return renderFactorySlot('conversation.content',{variant:'embedded',phase:'active',hero:false},{slots:{views:CompactViews}});}
       ctx.effect(()=>()=>appearance.close());
@@ -1200,7 +1201,7 @@ function createDotGoalBoardViews(React) {
       // Keep drafts only for this plugin lifetime. No private text is stored in
       // browser storage, and a different owner/binding never inherits the cache.
       const workbenchCache={binding:null,draft:'',selected:'',localConversation:null,memory:new Map(),follow:new Map()};
-      const mainRoute=desktopRoute({sessions:ctx.sessions,controller:desktopController,cache:workbenchCache,post:todayPost});
+      const mainRoute=desktopRoute({sessions:ctx.sessions,workspaces:ctx.workspaces,controller:desktopController,cache:workbenchCache,post:todayPost});
       const newThreads=()=>({selected:null,drafts:{}});
       workbenchCache.threads=newThreads();
       const needsInlineWechatSetup=connection=>connection?.readOnly!==true&&['missing','waiting-qr','scanned','awaiting-message'].includes(connection?.state);
@@ -1251,7 +1252,7 @@ function createDotGoalBoardViews(React) {
           }catch{if(live.current)setProblem('已有桌面对话暂不可用；可以打开工作台核对。');}finally{if(live.current)setLoaded(true);}
         })();return()=>{live.current=false;abort.abort();draftOperation.current?.abort();};},[]);
         const create=async()=>{if(creatingRef.current||typeof ctx.sessions?.create!=='function')return;creatingRef.current=true;setCreating(true);setProblem('');
-          try{const id=await ctx.sessions.create({});if(typeof id!=='string'||!id||id.startsWith('family_'))throw Error('native session unavailable');const created={sessionId:id,revision:`native:${id}`};workbenchCache.localConversation=created;const remembered=await desktopController.remember(id);if(live.current){const operation=new AbortController();draftOperation.current=operation;try{const receipt=await prepareCachedDesktopDraft(created,operation.signal);if(live.current&&receipt.status==='preserved')setProblem('原生对话已有草稿，电脑原文完整保留，可在下方继续处理。');}catch(failure){if(live.current)setProblem('草稿未能带入：原对话或草稿范围暂未确认。原文仍完整保留，可复制后继续。');}finally{draftOperation.current=null;}if(live.current){setTarget(created);if(!remembered)setProblem('本次会话可继续；入口暂未保存，可从原生历史找回。');}}}
+          try{const id=await mainRoute.create();if(typeof id!=='string'||!id||id.startsWith('family_'))throw Error('native session unavailable');const created={sessionId:id,revision:`native:${id}`};workbenchCache.localConversation=created;const remembered=await desktopController.remember(id);if(live.current){const operation=new AbortController();draftOperation.current=operation;try{const receipt=await prepareCachedDesktopDraft(created,operation.signal);if(live.current&&receipt.status==='preserved')setProblem('原生对话已有草稿，电脑原文完整保留，可在下方继续处理。');}catch(failure){if(live.current)setProblem('草稿未能带入：原对话或草稿范围暂未确认。原文仍完整保留，可复制后继续。');}finally{draftOperation.current=null;}if(live.current){setTarget(created);if(!remembered)setProblem('本次会话可继续；入口暂未保存，可从原生历史找回。');}}}
           catch{if(live.current)setProblem('会话暂未创建，请打开完整工作台重试。');}finally{creatingRef.current=false;if(live.current)setCreating(false);}
         };
         const continueCandidate=async()=>{if(creatingRef.current||!candidate)return;creatingRef.current=true;setCreating(true);try{const verified=await desktopController.resolve(candidate);if(!verified)throw Error('candidate unavailable');const remembered=await desktopController.remember(verified.sessionId);if(live.current){workbenchCache.localConversation=verified;setTarget(verified);setCandidate(null);if(!remembered)setProblem('本次对话可继续；入口暂未保存。');}}catch{if(live.current)setProblem('上次对话暂不可用，可新建对话或到原生历史核对。');}finally{creatingRef.current=false;if(live.current)setCreating(false);}};
@@ -1333,7 +1334,7 @@ function createDotGoalBoardViews(React) {
         const [followView,setFollowView]=React.useState(null),[followMode,setFollowMode]=React.useState('once'),[followTime,setFollowTime]=React.useState(''),[cadence,setCadence]=React.useState(60),[reviewFollow,setReviewFollow]=React.useState(false);
         const [taskView,setTaskView]=React.useState(null),[editing,setEditing]=React.useState(null),[memoryText,setMemoryText]=React.useState(''),[forgetReview,setForgetReview]=React.useState(false),[staleMemoryDraft,setStaleMemoryDraft]=React.useState(null);
         const [catalog,setCatalog]=React.useState(null),[catalogQuery,setCatalogQuery]=React.useState(''),[catalogError,setCatalogError]=React.useState(''),[catalogBusy,setCatalogBusy]=React.useState(false),[catalogPreview,setCatalogPreview]=React.useState(null);
-        const [dockOpen,setDockOpen]=React.useState(false),[dockProblem,setDockProblem]=React.useState(''),[dockText,setDockText]=React.useState(''),[undoId,setUndoId]=React.useState('');
+        const [dockOpen,setDockOpen]=React.useState(()=>Boolean(workbenchCache.dockOpen && workbenchCache.localConversation)),[dockProblem,setDockProblem]=React.useState(''),[dockText,setDockText]=React.useState(''),[undoId,setUndoId]=React.useState('');
         const [pendingCards,setPendingCards]=React.useState(()=>new Set());
         const [museTab,setTabState]=React.useState(workbenchCache.tab??'today');
         const setMuseTab=value=>{workbenchCache.tab=value;setTabState(value);};
@@ -1347,7 +1348,8 @@ function createDotGoalBoardViews(React) {
           workbenchCache.capsuleDraft=draft;
           setCapsuleState(draft);
         };
-        const [conversationOpen,setConversationOpen]=React.useState(false);
+        const [conversationOpen,showConversation]=React.useState(()=>Boolean(workbenchCache.dockOpen && workbenchCache.localConversation));
+        const setConversationOpen=value=>{workbenchCache.dockOpen=value;showConversation(value);};
         const [briefOpen,setBriefOpen]=React.useState(false);
         const [mobilePairOpen,setMobilePairOpen]=React.useState(false);
         const [mobilePairData,setMobilePairData]=React.useState(null);
@@ -1589,7 +1591,7 @@ function createDotGoalBoardViews(React) {
           const selectedForHandoff=handoffSelection??selected,scope=scoped(target?.id),desktop=localConversation;let id=desktop?.sessionId??null;
           if(!id&&typeof ctx.sessions?.create!=='function'){setNotice('原生会话入口尚未就绪，请在 Harness 新建一个本地会话继续。输入已保留。');return;}
           setError('');setNotice('');setBusy(true);flight.current=true;const controller=new AbortController();controllers.current.add(controller);let draftOwner=null;
-          try{if(!id){id=await ctx.sessions.create({});if(!validId(id)||id.startsWith('family_'))throw new Error('原生会话创建未完成，输入已保留。');const created={sessionId:id,revision:`native:${id}`};workbenchCache.localConversation=created;if(active.current)setLocalConversation(created);const remembered=await desktopController.remember(id);if(active.current&&!remembered)setNotice('本次会话已创建；入口暂未保存，可从原生历史继续。');}
+          try{if(!id){id=await mainRoute.create();if(!validId(id)||id.startsWith('family_'))throw new Error('原生会话创建未完成，输入已保留。');const created={sessionId:id,revision:`native:${id}`};workbenchCache.localConversation=created;if(active.current)setLocalConversation(created);const remembered=await desktopController.remember(id);if(active.current&&!remembered)setNotice('本次会话已创建；入口暂未保存，可从原生历史继续。');}
             const held=desktopController.getSnapshot();if(held.owner===null){draftOwner=Symbol('main-draft-handoff');await desktopController.acquire(draftOwner,{sessionId:id,revision:desktop?.revision??`native:${id}`});}else if(held.sessionId!==id)throw new Error('原生对话正在切换，输入仍已保留。');
             const result=await prepareDotDraft(ctx,id,promptFor(prompt,target),controller.signal,async()=>{const fresh=await request(workbenchEndpoint);if(!active.current||scope.binding!==bindingOf(fresh)||desktop&&workbenchCache.localConversation?.sessionId!==id||target&&!fresh.projects?.some(p=>p.id===target.id))throw new Error('原微信绑定或项目范围已变化，未放入原生草稿。请刷新后重新核对；输入仍保留。');},()=>{if(value!==undefined&&handoffSelection===undefined||workbenchCache.draft!==prompt||workbenchCache.selected!==selectedForHandoff||workbenchCache.binding!==scope.binding)return;workbenchCache.draft='';if(active.current)setDraftState('');return()=>{if(workbenchCache.draft===''&&workbenchCache.selected===selectedForHandoff&&workbenchCache.binding===scope.binding){workbenchCache.draft=prompt;if(active.current)setDraftState(prompt);}};},Boolean(typeof props.SessionProvider==='function'&&typeof props.renderSlot==='function'));if(active.current&&scope.binding===bindingOf(currentSnapshot.current)&&result.status==='preserved')setNotice('Dot 会话里已有草稿，已为你保留。请先打开会话处理；这里的新问题也保留着。');}
           catch(failure){if(active.current)setError(failure.message||'原生草稿未能准备，请打开 Dot 会话核对。');}
@@ -1762,7 +1764,7 @@ function createDotGoalBoardViews(React) {
             if(!value.ok)return value;
             if(active.current&&target.sessionId===workbenchCache.localConversation?.sessionId){
               setConversationOpen(true);setDockOpen(true);publishWorkbenchSurface({dockOpen:true});
-              setDockProblem(value.mode==='steer'?'已补充到主对话。':'已发到主对话。');
+              setDockProblem('');
             }
             void todayStoreRef.current.refreshNow().catch(()=>{});
             return value;
@@ -2087,12 +2089,8 @@ function createDotGoalBoardViews(React) {
           if(dot)void navigate(dot.sessionId);
           else void workspaceScope.open();
         };
-        const museSample=liveEmpty&&!sampleCleared&&(liveToday?.access?.count??0)===0&&!museState?.dossiers?.length&&!liveToday?.workspaceBrief?.workspaces?.length&&!museState?.workspaceBrief?.workspaces?.length&&!liveToday?.digest?.lastDigest?.text&&!(liveToday?.superagent?.milestones?.length);
-        const museActivity=museSample
-          ?{...sampleActivity(),sample:true,superagent:liveToday?.superagent??museState?.superagent,profile:liveToday?.profile??museState?.profile,digest:liveToday?.digest??museState?.digest,workspaceBrief:null,events:Array.isArray(liveToday?.events)?liveToday.events:[],connection:liveToday?.connection??sampleActivity().connection}
-          :liveToday;
         const museModel=buildMuseViewModel({
-          activity:museActivity,
+          activity:liveToday,
           muse:museState,
           workbench:snapshot,
           contextSnapshot:contextSnap,

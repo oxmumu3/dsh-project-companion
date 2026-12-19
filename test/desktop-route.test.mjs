@@ -32,3 +32,23 @@ test('cold activation creates one desktop conversation and never claims success 
   assert.equal(a,b);
   assert.equal((await main.send('继续',a)).ok,false);
 });
+
+test('fresh Dot main is a standard session in the host default workspace', async () => {
+  const calls=[];
+  const main = desktopRoute({cache:{},controller:{restore:async()=>null, remember:async()=>true},
+    workspaces:{initializeDefault:async()=>({workspaceId:'ws'})},
+    sessions:{create:async options=>{calls.push(options);return 'desk';}}});
+  await main.target();
+  assert.deepEqual(calls,[{workspaceId:'ws', agentPreset:'standard'}]);
+});
+
+test('the recent log shows real text, never tools, synthetic prompts or previous calls', async () => {
+  const {visibleTurns}=await import('../client/desktop-transcript.js');
+  const text = value=>[{type:'text',text:value}];
+  const row=(seq,type,data)=>({type:'event',event:{type,seq,data}});
+  const entries=[row(1,'user/message',{source:{kind:'user'},content:text('甲')}),
+    row(2,'user/message',{source:{kind:'system'},content:text('hidden')}),
+    row(3,'assistant/message',{message:{content:[{type:'thinking',text:'hidden'},...text('乙')]}})];
+  assert.deepEqual(visibleTurns(entries).map(t=>t.text),['甲','乙']);
+  assert.deepEqual(visibleTurns([]),[]);
+});

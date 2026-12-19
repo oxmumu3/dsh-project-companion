@@ -2747,3 +2747,22 @@
 .muse-capsule-failure .muse-btn-link {
   flex-shrink: 0;
 }
+
+/* Keep the host input at the bottom, with one independently scrollable log. */
+.muse-capsule-dock .muse-drawer-sheet {
+  height: min(546px, 68dvh);
+  max-height: calc(100dvh - 100px);
+  background: var(--dot-white);
+  box-shadow: none;
+}
+.muse-drawer-body .pc_dot_conversation { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
+.muse-drawer-body .pc_dot_conversation [data-conversation-content] { flex: 1; min-height: 0; overflow: hidden; }
+.muse-drawer-body .pc_dot_conversation [data-conversation-scroll]:not(:has([data-conversation-composer-overlay])) { flex: 1; overflow-y: auto; min-height: 0; }
+.muse-drawer-body .pc_dot_conversation [data-conversation-scroll]:not(:has([data-conversation-composer-overlay]))>[data-composer-seat] { position: sticky; bottom: 0; order: 0; }
+.muse-drawer-body .pc_dot_conversation [data-conversation-scroll]:not(:has([data-conversation-composer-overlay]))>:not([data-composer-seat]) { flex: 1; min-height: 0; max-height: none; overflow: auto; }
+.pc_dot_conversation .dot-session-log { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 20px; overflow-wrap: anywhere; }
+.dot-session-log small { color: var(--dot-muted); font-size: 12px; }
+.dot-session-log p { margin: 2px 0 14px; white-space: pre-wrap; line-height: 1.6; font-size: 14px; color: var(--dot-ink); }
+.dot-session-log .dot-question { margin-left: 12%; text-align: right; }
+.dot-session-log .dot-question p { text-align: left; display: block; width: fit-content; margin-left: auto; background: var(--dot-paper); padding: 6px 12px; border-radius: 10px; }
+.pc_dot_conversation .dot-open-original { align-self: flex-start; flex: none; padding: 8px 20px; font-size: 12px; }
