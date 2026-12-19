@@ -180,3 +180,37 @@ test('authorized one-shot diagnostics surface numbers and booleans only', async 
   assert.equal(value.probes.gmail.hasMore, false);
   assert.equal(JSON.stringify(value).includes('startAt'), false);
 });
+
+test('desktop submission targets the displayed main conversation even when a different channel is bound', async () => {
+  const sent = [];
+  const controller = createTodayController({
+    ledger: ledgerOf([]),
+    foregroundSession: async () => 'bound',
+    desktopSession: () => 'desktop',
+    promptSession: async (...args) => sent.push(args),
+  });
+  const accepted = await controller.say({text: '继续', desktopSessionId: 'desktop'});
+  assert.equal(accepted.sessionId, 'desktop');
+  assert.equal(accepted.mode, 'queue');
+  for (const desktopSessionId of [null, '', 1, 'other', 'bound']) {
+    const rejected = await controller.say({text: '继续', desktopSessionId});
+    assert.equal(rejected.ok, false);
+  }
+  assert.deepEqual(sent, [['desktop', '继续', {steer: false}]]);
+});
+
+test('a desktop selection change during admission never delivers to the previous or the new target', async () => {
+  let desktop = 'first';
+  const sent = [];
+  const controller = createTodayController({
+    ledger: ledgerOf([]),
+    foregroundSession: async () => 'bound',
+    desktopSession: () => desktop,
+    foregroundBusy: async () => { desktop = 'second'; return true; },
+    promptSession: async (...args) => sent.push(args),
+  });
+  const res = await controller.say({text: '继续', desktopSessionId: 'first'});
+  assert.equal(res.foregroundChanged, true);
+  assert.equal(res.fallback, 'stage_draft');
+  assert.deepEqual(sent, []);
+});

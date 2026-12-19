@@ -2,6 +2,7 @@
 import {createTodayView} from './today.jsx';
 import {createFloatView} from './float.jsx';
 import {createDockView} from './dock.jsx';
+import {desktopRoute} from './desktop-route.js';
 import {createTodayOverlay} from './overlay.jsx';
 import {createUi} from './ui.jsx';
 import {buildToday, inlineResponseAllowed, todayWechatMode} from './today-model.js';
@@ -1199,6 +1200,9 @@ function createDotGoalBoardViews(React) {
       // Keep drafts only for this plugin lifetime. No private text is stored in
       // browser storage, and a different owner/binding never inherits the cache.
       const workbenchCache={binding:null,draft:'',selected:'',localConversation:null,memory:new Map(),follow:new Map()};
+      const mainRoute=desktopRoute({sessions:ctx.sessions,controller:desktopController,cache:workbenchCache,post:todayPost});
+      const newThreads=()=>({selected:null,drafts:{}});
+      workbenchCache.threads=newThreads();
       const needsInlineWechatSetup=connection=>connection?.readOnly!==true&&['missing','waiting-qr','scanned','awaiting-message'].includes(connection?.state);
       let workbenchSurface={page:null,ready:false,target:null,focus:null,suspended:false,navigationPhase:null,projectActive:false,homeVisible:true,overlayActive:false,homeReturnRequested:false,freezeHome:null};
       let nativeNavigation={phase:null,sawAway:false};
@@ -1264,15 +1268,6 @@ function createDotGoalBoardViews(React) {
       }
       function DotTodayOverlay(props={}){
         const activePanelId=typeof props.usePanelInfo==='function'?props.usePanelInfo(info=>info.activePanelId):undefined;
-        const mainTitle=typeof props.useSessions==='function'?props.useSessions(state=>{
-          try{
-            if(state?.phase!=='ready'||!state.byId||!Array.isArray(state.ids))return null;
-            const rows=state.ids.map(id=>state.byId[id]).filter(row=>(row?.retainedBy?.mainView??0)>0);
-            if(rows.length!==1)return null;
-            const title=typeof rows[0].displayTitle==='string'&&rows[0].displayTitle.trim()?rows[0].displayTitle:rows[0].title;
-            return typeof title==='string'&&title.trim()?title.trim().slice(0,80):null;
-          }catch{return null;}
-        }):null;
         const [open,setOpen]=React.useState(false),[ack,setAck]=React.useState(''),[error,setError]=React.useState(''),[pending,setPending]=React.useState(()=>new Set());
         const openRef=React.useRef(false);openRef.current=open;
         const storeRef=React.useRef(null);
@@ -1306,23 +1301,14 @@ function createDotGoalBoardViews(React) {
         const say=async text=>{
           setAck('');setError('');
           try{
-            const value=await todayPost('/api/project_companion/say',{text});
-            if(value?.fallback==='stage_draft'){
-              // The words are actually carried to the Today rail, not just a
-              // status token: the dock stores the exact text and tries the
-              // native draft without clearing an existing one.
-              const switched=value.foregroundChanged===true;
-              publishWorkbenchSurface({openPageToken:Date.now(),dockRequest:Date.now(),dockText:text,...(switched?{dockTextOnly:true}:{})});
-              setAck(switched?'前台会话已经切换；原话带回今天页右栏，没有投到旧会话。':'这句话没有直接投出去；已带回今天页右栏，原话还在。');
-              return {delivered:true,moved:true};
-            }
-            if(value?.ok){setAck(value.text||'收到，我去办。');return {delivered:true};}
+            const value=await mainRoute.send(text,await mainRoute.target());
+            if(value?.ok){setAck('已发到 Dot 主对话。');return {delivered:true};}
             setError(value?.error||'这句话没有发出去。');
             return {delivered:false};
           }catch(failure){setError(failure?.message||'这句话没有发出去。');return {delivered:false};}
           finally{await storeRef.current.refreshNow();}
         };
-        return h(TodayOverlay,{model,open,onToggle:toggle,onAct:act,onSay:say,onOpenToday:openDot,onExpand:expand,sessionLine:mainTitle?`你现在在「${mainTitle}」里`:null,pending,ack,error});
+        return h(TodayOverlay,{model,open,onToggle:toggle,onAct:act,onSay:say,onOpenToday:openDot,onExpand:expand,sessionLine:'发送到 Dot 主对话',pending,ack,error});
       }
       function Workbench(props={}){
         const sessions=typeof props.useSessions==='function'?props.useSessions(s=>s.byId):null;
@@ -1349,12 +1335,18 @@ function createDotGoalBoardViews(React) {
         const [catalog,setCatalog]=React.useState(null),[catalogQuery,setCatalogQuery]=React.useState(''),[catalogError,setCatalogError]=React.useState(''),[catalogBusy,setCatalogBusy]=React.useState(false),[catalogPreview,setCatalogPreview]=React.useState(null);
         const [dockOpen,setDockOpen]=React.useState(false),[dockProblem,setDockProblem]=React.useState(''),[dockText,setDockText]=React.useState(''),[undoId,setUndoId]=React.useState('');
         const [pendingCards,setPendingCards]=React.useState(()=>new Set());
-        const [museTab,setMuseTab]=React.useState('today');
+        const [museTab,setTabState]=React.useState(workbenchCache.tab??'today');
+        const setMuseTab=value=>{workbenchCache.tab=value;setTabState(value);};
         const [museState,setMuseState]=React.useState(null);
         const museRevision=React.useRef(0);
         const [contextSnap,setContextSnap]=React.useState(null);
         const [pinnedFocusKey,setPinnedFocusKey]=React.useState(null);
-        const [capsuleDraft,setCapsuleDraft]=React.useState('');
+        const [capsuleDraft,setCapsuleState]=React.useState(workbenchCache.capsuleDraft??'');
+        const setCapsuleDraft=value=>{
+          const draft=typeof value==='function'?value(workbenchCache.capsuleDraft??''):value;
+          workbenchCache.capsuleDraft=draft;
+          setCapsuleState(draft);
+        };
         const [conversationOpen,setConversationOpen]=React.useState(false);
         const [briefOpen,setBriefOpen]=React.useState(false);
         const [mobilePairOpen,setMobilePairOpen]=React.useState(false);
@@ -1447,6 +1439,7 @@ function createDotGoalBoardViews(React) {
             const nextBinding=bindingOf(value);
             if(workbenchCache.binding!==null&&workbenchCache.binding!==nextBinding){
               clearCatalog();
+              setCapsuleDraft('');workbenchCache.threads=newThreads();
               workbenchCache.memory.clear();workbenchCache.follow.clear();setDraft('');setSelected('');viewEpoch.current++;scopeRef.current=null;setDrawer(null);setCloseReview(false);setEditing(null);setStaleMemoryDraft(null);setFollowView(null);setNotice('微信会话或账号绑定已变化。旧范围的草稿已关闭，请重新核对项目和资料来源。');
             }
             workbenchCache.binding=nextBinding;currentSnapshot.current=value;setSnapshot(value);
@@ -1502,19 +1495,10 @@ function createDotGoalBoardViews(React) {
           catch{if(!opened)resumeDotSurface();if(active.current)setError(opened?'完整会话已打开，页面切换尚未确认。请从原生会话列表继续；原草稿仍保留。':'会话未能打开，请在原项目列表中核对。原草稿仍保留，没有重新提交任务。');}
           finally{controllers.current.delete(operation);flight.current=false;if(active.current)setBusy(false);}
         };
-        const dockTargetOf=()=>localConversation??desktopTargetOf(snapshot);
         const ensureDockTarget=async()=>{
-          const existing=dockTargetOf();if(existing)return existing;
-          if(typeof ctx.sessions?.create!=='function')return null;
-          try{
-            const id=await ctx.sessions.create({});
-            if(!validId(id)||id.startsWith('family_'))return null;
-            const created={sessionId:id,revision:`native:${id}`};
-            workbenchCache.localConversation=created;
-            if(active.current)setLocalConversation(created);
-            await desktopController.remember(id);
-            return created;
-          }catch{return null;}
+          const target=await mainRoute.target();
+          if(active.current&&target)setLocalConversation(target);
+          return target;
         };
         const retainDockText=value=>{
           if(typeof value!=='string'||!value.trim())return;
@@ -1541,6 +1525,7 @@ function createDotGoalBoardViews(React) {
           const surface=workbenchSurface;
           if(surface.dockRequest&&handledSurface.current.dock!==surface.dockRequest){
             handledSurface.current.dock=surface.dockRequest;
+            setMuseTab('today');
             const incoming=typeof surface.dockText==='string'?surface.dockText.trim():'';
             if(incoming){retainDockText(incoming);setDockProblem('原话保留在下方；正在尝试放进原生输入框。');}
             void openDock().then(async target=>{
@@ -1563,11 +1548,6 @@ function createDotGoalBoardViews(React) {
         },[surfaceTick]);
         const projects=snapshot?.projects??[],project=projects.find(p=>p.id===detailProjectId),composerProject=projects.find(p=>p.id===selected),memoryProject=projects.find(p=>p.id===memoryProjectId),jobs=snapshot?.jobs??[],reminders=snapshot?.reminders??[],bound=snapshot?.connection.state==='bound';
         const readOnly=snapshot?.connection?.readOnly===true;
-        const desktopTargetOf=value=>{
-          const row=value?.desktopConversation;
-          if(row)return row.state==='ready'&&validId(row.sessionId)&&!row.sessionId.startsWith('family_')&&row.sessionId!=='family-no-legacy'&&typeof row.revision==='string'?{sessionId:row.sessionId,revision:row.revision}:null;
-          const connection=value?.connection;return connection?.state==='bound'&&connection.readOnly!==true&&validId(connection.sessionId)&&!connection.sessionId.startsWith('family_')?{sessionId:connection.sessionId,revision:revisionOf(value)}:null;
-        };
         const desktopTarget=localConversation;
         const embedded=Boolean(desktopTarget&&typeof props.SessionProvider==='function'&&typeof props.renderSlot==='function'&&typeof ctx.sessions?.retain==='function');
         const contextRevision=snapshot&&Object.hasOwn(snapshot,'contextBindingRevision')?snapshot.contextBindingRevision:revisionOf(snapshot);
@@ -1771,43 +1751,32 @@ function createDotGoalBoardViews(React) {
           }catch(failure){setError(failure?.message||'这次撤销没有完成。');}
         };
         const todaySay=async text=>{
-          setConversationOpen(true);setDockOpen(true);setDockProblem('');publishWorkbenchSurface({dockOpen:true});
-          const target=await ensureDockTarget();
+          setError('');setNotice('');setDockProblem('');
           try{
-            const value=await todayPost('/api/project_companion/say',{text});
-            if(value?.fallback==='stage_draft'){
-              // Documented fallback: keep the exact words, then put them into
-              // the native input in the right rail and focus it. An existing
-              // native draft is never cleared (the host returns `preserved`).
-              retainDockText(text);
-              if(value.foregroundChanged===true){setDockProblem('前台会话已经切换；原话保留在下方，没有投到旧会话。');return;}
-              if(!target){setDockProblem('还没有可用的原生会话；原话保留在下方，不会丢。');return;}
-              try{
-                const receipt=await prepareDotDraft(ctx,target.sessionId,text,AbortSignal.timeout(15000),null,undefined,true);
-                if(receipt?.status==='applied'){
-                  setDockProblem('已放进原生输入框，按回车由你发送；原话也保留在下方。');
-                  desktopController.focus(target);
-                }else{
-                  setDockProblem('原生对话已有草稿，原话保留在下方；没有覆盖。');
-                }
-              }catch{
-                setDockProblem('原生输入框暂不可用；原话保留在下方，可以复制后继续。');
-              }
-              return;
+            const target=await ensureDockTarget();
+            if(!active.current)return {ok:false};
+            if(localConversation && target?.sessionId!==localConversation.sessionId){
+              return {ok:false,error:'主对话已变化，草稿已保留。请核对后再发送。'};
             }
-            if(!value?.ok)throw new Error(value?.error||zh.today.toast.sayFailed);
-            setNotice(value.text||'收到，我去办。');
-            setDockProblem(value.mode==='steer'?'前台正在跑，这句话按插话投递了。':'已投给前台会话；等它接到后的账本回执。');
-            await todayStoreRef.current.refreshNow();
-          }catch(failure){retainDockText(text);setError(failure?.message||zh.today.toast.sayFailed);}
+            const value=await mainRoute.send(text,target);
+            if(!value.ok)return value;
+            if(active.current&&target.sessionId===workbenchCache.localConversation?.sessionId){
+              setConversationOpen(true);setDockOpen(true);publishWorkbenchSurface({dockOpen:true});
+              setDockProblem(value.mode==='steer'?'已补充到主对话。':'已发到主对话。');
+            }
+            void todayStoreRef.current.refreshNow().catch(()=>{});
+            return value;
+          }catch{
+            return {ok:false,error:'发送结果待核对，已保留草稿。请先查看主对话，避免重复发送。'};
+          }
         };
         const focusCapsuleInput=(prefill='')=>{
-          if(typeof prefill==='string'&&prefill)setCapsuleDraft(prefill);
+          if(conversationOpen)closeDock();
+          if(typeof prefill==='string'&&prefill)setCapsuleDraft(previous=>previous.trim()?`${previous.trim()} ${prefill}`:prefill);
           setTimeout(()=>{try{document.querySelector('[data-muse-capsule-input]')?.focus?.();}catch{}},0);
         };
         const carryMusePrompt=prompt=>{
           setCapsuleDraft(previous=>previous.trim()?`${previous.trim()} ${prompt}`:prompt);
-          void openDock();
           focusCapsuleInput();
         };
         const museAct=async(payload={})=>{
@@ -1825,7 +1794,7 @@ function createDotGoalBoardViews(React) {
               setMuseState(previous=>updateMuseSnapshot(previous,value));
             }
             if(!value?.ok){
-              if(active.current)setError(value?.error||'操作没有完成，请刷新核对。');
+              if(active.current&&payload.action!=='session_reply')setError(value?.error||'操作没有完成，请刷新核对。');
               return value;
             }
             if(active.current){
@@ -1837,13 +1806,14 @@ function createDotGoalBoardViews(React) {
                 setUndoBanner(null);
               }
               if(value.undoToken)setNotice('');
-              else if(value.text)setNotice(value.text);
+              else if(value.text&&payload.action!=='session_reply')setNotice(value.text);
             }
             if(['superagent_pending','rhythm_configure','routine_toggle','workspace_brief_refresh','promise_draft_save','promise_draft_reset','dossier_act','dossier_undo','connector_toggle','sources_refresh'].includes(payload.action)){
               await todayStoreRef.current.refreshNow();
             }
             return value;
           }catch(failure){
+            if(payload.action==='session_reply')return {ok:false,error:failure?.message||'还未确认送达，已保留草稿。'};
             if(active.current)setError(failure?.message||'操作没有完成，请刷新核对。');
             return null;
           }finally{
@@ -2235,8 +2205,8 @@ function createDotGoalBoardViews(React) {
         return h('div',{className:'pc_dot_muse_shell',ref:workbenchRoot,'data-dot-workbench':true,style:{display:'flex',flexDirection:'column',height:'100%',minHeight:0,width:'100%',position:'relative'}},
           h(MuseWorkbench,{
             model:museModel,
-            tab:museTab,
-            onTab:next=>{setMuseTab(next);if(next==='connections')setConnectionsSeen(true);},
+            key:workbenchCache.binding??'local',threadCache:workbenchCache.threads,tab:museTab,
+            onTab:next=>{closeDock();setMuseTab(next);if(next==='connections')setConnectionsSeen(true);},
             busy,
             feedback:error?{kind:'error',text:error}:notice?{kind:'info',text:notice,actionLabel:undoId?'撤销':undefined,onAction:todayUndo}:null,
             undoBanner,
@@ -2251,7 +2221,9 @@ function createDotGoalBoardViews(React) {
             onOpenWorkspacePicker:()=>{void workspaceScope.open();},
             onOpenSettings:()=>setSetup(true),
             capsuleDraft,
-            onCapsuleDraft:setCapsuleDraft,
+            onCapsuleDraft:(next,submitted)=>{
+              if(submitted===undefined||workbenchCache.capsuleDraft===submitted)setCapsuleDraft(next);
+            },
             onCarryInsight:carryMusePrompt,
             conversationOpen,
             onToggleConversation:next=>{if(next)void openDock();else closeDock();},
@@ -2291,7 +2263,7 @@ function createDotGoalBoardViews(React) {
                   h('button',{type:'button',className:'muse-btn-link',onClick:()=>setDockText('')},'清空'))):null,
               desktopTarget&&embedded&&!nativeSuspended
                 ?h(DesktopConversation,{target:desktopTarget,owner:'dock',SessionProvider:props.SessionProvider,renderSlot:props.renderSlot,slotName:'dot.desktop.conversation',onOpenHistory:()=>navigate(desktopTarget.sessionId)})
-                :h('p',{className:'muse-rail-empty',style:{padding:16}},desktopTarget?'原生对话要在完整 Harness 窗口中打开；原话和草稿仍保留。':'还没有可用的原生对话。说一句，Dot 会先建一个桌面会话。')),
+                :h('p',{className:'muse-rail-empty',style:{padding:16}},desktopTarget?h('button',{type:'button',className:'muse-btn-link',onClick:()=>navigate(desktopTarget.sessionId)},'打开 Dot 主对话 ›'):'主对话暂不可用，收起后可以重试。')),
             renderConnectionsHost:()=>h('div',{style:{paddingTop:12,display:'flex',flexDirection:'column',gap:14}},
               h(WorkspaceConnection,{controller:workspaceScope}),
               !readOnly?h('div',null,h('button',{type:'button',className:'muse-btn-outline',onClick:()=>setSetup(true)},'管理微信扫码与关注项目')):null),

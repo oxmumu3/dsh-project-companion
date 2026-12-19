@@ -127,6 +127,7 @@ function extractTranscriptSignals(records, {id, cwd, grant, contextMode, through
   const includeDocument = grant && contextMode !== 'curated_only';
   // Pages arrive newest first. Resolve a relative file using the cwd at its event.
   for (const event of events) {
+    if (event.type === 'deliverables/presented' && event.data?.files?.length) signals.hasDeliverables = true;
     if (grant && signals.todoAt === undefined && event.type === 'todo/write' && Array.isArray(event.data?.todos)) {
       signals.checklist = event.data.todos
         .filter(todo => typeof todo?.content === 'string' && todo.content.trim())
@@ -207,6 +208,12 @@ export function projectMuseDossier(row, grant, messages = [], nativeOverlay = {}
   const artifactMarkdown = nativeOverlay.markdown ?? rowDocMarkdown;
   const checklist = artifactMarkdown ? [] : (Array.isArray(nativeOverlay.checklist) ? nativeOverlay.checklist : []);
   const artifactKind = artifactMarkdown ? 'doc' : checklist.length > 0 ? 'todo' : 'none';
+  // Projection only. A completed consultation is neither a live task nor a
+  // user-confirmed completion. Unknown transcript coverage stays visible.
+  const historyOnly = row.state === 'done' && Boolean(row.turnAssistant?.trim()) && !row.needs &&
+    !row.followup && !row.snoozeUntil && (!metadata.origin || metadata.origin === 'user') &&
+    nativeOverlay.checkedForWork === true && !nativeOverlay.hasDeliverables &&
+    !artifactMarkdown && !checklist.some(item => !item.checked);
   const status = archived || (row.state === 'done' && artifactMarkdown) ? 'done'
     : ['needs_you', 'stuck'].includes(row.state) ? 'wait'
     : row.state === 'doing' && metadata.origin !== 'proactive_prebake' ? 'run' : 'quiet';
@@ -216,6 +223,7 @@ export function projectMuseDossier(row, grant, messages = [], nativeOverlay = {}
     state: row.state, status, statusLabel: archived ? '已办妥' : statusLabels[status], archived,
     ...(row.state === 'needs_you' && row.needs?.kind === 'approval'
       ? {pendingApproval: {id: row.needs.id ?? null, callId: row.needs.callId ?? null}} : {}),
+    ...(historyOnly ? {historyOnly: true} : {}),
     artifactKind, artifactMarkdown, checklist,
     artifactWordCount: artifactMarkdown ? [...artifactMarkdown.trim().matchAll(/\p{Script=Han}|[\p{L}\p{N}]+/gu)]
       .reduce((count, [word]) => count + (/\p{Script=Han}/u.test(word) ? [...word].length : 1), 0) : null,
@@ -271,6 +279,7 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
       const grant = selected?.grant;
       const includeDocument = grant && contextMode !== 'curated_only';
       const signals = {messages: []};
+      let checkedForWork = false;
       let beforeSeq;
       // The host caps pages by messages, so native events may precede the newest page.
       while (true) {
@@ -288,6 +297,7 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
         const needsDocument = includeDocument && (signals.documentAt === undefined ||
           (signals.nativeDocumentPath && signals.documentCwd === undefined));
         const needsMessages = includeMessages && signals.messages.length < messageLimit;
+        if (page.hasMore === false && firstSeq !== undefined) checkedForWork = true;
         if (!page.hasMore || !firstSeq || !(needsChecklist || needsDocument || needsMessages)) break;
         beforeSeq = firstSeq;
       }
@@ -300,7 +310,9 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
         workspaceAccess, snapshot: selected.snapshot,
       }) : null;
       const checklist = permitsArtifactCwd(signals.todoCwd ?? header.cwd) ? signals.checklist ?? [] : [];
-      return {messages: signals.messages.reverse(), checklist, markdown};
+      return {messages: signals.messages.reverse(), checklist, markdown,
+        checkedForWork: checkedForWork && (!signals.checklist?.length || checklist.length > 0),
+        hasDeliverables: signals.hasDeliverables === true};
     } catch {
       return emptyTranscript();
     }
@@ -362,7 +374,7 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
       const nowMs = Number.isFinite(parsedClockMs) ? parsedClockMs : Date.now();
       visible.sort((a, b) => Number(b.origin === 'proactive_prebake') - Number(a.origin === 'proactive_prebake') ||
         dossierStatusRank(a, nowMs) - dossierStatusRank(b, nowMs) || (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
-      const carouselCards = visible.filter(row => !row.archived);
+      const carouselCards = visible.filter(row => !row.archived && !row.historyOnly);
       return {dossiers: visible, carouselCards, todayFocus: carouselCards[0] ?? null};
     } catch { return {dossiers: [], carouselCards: [], todayFocus: null}; }
   }

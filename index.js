@@ -698,7 +698,7 @@ export async function installCompanion(ctx,options={}){
     return sessionId;
   };
   const todayController=createTodayController({
-    ledger:sessionLedger,reader:dotSourceReader,foregroundSession:todayForeground,promptSession,createSession:createDotSession,
+    ledger:sessionLedger,reader:dotSourceReader,foregroundSession:todayForeground,desktopSession:ledgerDesktopSession,promptSession,createSession:createDotSession,
     links:dotSources,
     readPromiseDraft:(id,row)=>museIntelligence.getPromiseDraftText(id,row),
     assertPromiseDispatchAllowed:async()=>checkAgentGoogleAllowed(null),

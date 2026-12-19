@@ -16,7 +16,7 @@ const UNDO_TTL_MS = 2 * 60 * 1000;
 const clean = value => typeof value === 'string' ? value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '').trim() : '';
 const cardIdOf = row => createHash('sha256').update(`${row.sessionId}\n${row.revision}\n${row.state}`).digest('hex').slice(0, 32);
 
-export function createTodayController({ledger, reader, foregroundSession = async () => null, foregroundBusy = async () => false, promptSession, createSession, approvals = null, defaultRoot = async () => null, authorizeRoot = async () => true, diagnose = null, links = null, readPromiseDraft = null, assertPromiseDispatchAllowed = null, onPromiseSessionTainted = null, clock = () => new Date(), isClosed = () => false} = {}) {
+export function createTodayController({ledger, reader, foregroundSession = async () => null, desktopSession = () => null, foregroundBusy = async () => false, promptSession, createSession, approvals = null, defaultRoot = async () => null, authorizeRoot = async () => true, diagnose = null, links = null, readPromiseDraft = null, assertPromiseDispatchAllowed = null, onPromiseSessionTainted = null, clock = () => new Date(), isClosed = () => false} = {}) {
   if (!ledger?.internal || !ledger?.setState || typeof promptSession !== 'function') throw new Error('Today controller needs a ledger and a foreground prompt');
   const now = () => new Date(clock());
   // Undo is deliberately short-lived and server-owned: the page never gets a
@@ -53,7 +53,15 @@ export function createTodayController({ledger, reader, foregroundSession = async
       if (isClosed()) return {ok: false, error: 'Dot 已关闭。'};
       const text = clean(input.text);
       if (!text || text.length > 4000) return {ok: false, error: '这句话是空的或太长了，没有发送。'};
-      const sessionId = await foregroundSession();
+      // The desktop composer is pinned to its own native conversation. Never accept a
+      // client-selected target without independently checking the saved selection.
+      const desktop = Object.hasOwn(input, 'desktopSessionId');
+      const resolveTarget = desktop ? desktopSession : foregroundSession;
+      const sessionId = await resolveTarget();
+      if (desktop && (!sessionId || typeof sessionId !== 'string' || sessionId !== input.desktopSessionId)) {
+        return {ok: false, fallback: 'stage_draft', foregroundChanged: true,
+          error: '主对话已变化，这句话还在草稿中。'};
+      }
       if (!sessionId) return {ok: false, fallback: 'stage_draft', error: '还没有可用的前台会话，已把这句话留在输入里。'};
       let busy = false;
       try { busy = await foregroundBusy(sessionId) === true; } catch { busy = false; }
@@ -61,7 +69,7 @@ export function createTodayController({ledger, reader, foregroundSession = async
       // session after the user moved to another one; keep the words for the
       // composer fallback instead.
       let currentForeground = null;
-      try { currentForeground = await foregroundSession(); } catch { currentForeground = null; }
+      try { currentForeground = await resolveTarget(); } catch { currentForeground = null; }
       if (currentForeground !== sessionId) return {ok: false, fallback: 'stage_draft', foregroundChanged: true, sessionId: currentForeground ?? null, error: '前台会话已经切换，原话留在输入里。'};
       try {
         await promptSession(sessionId, text, {steer: busy});

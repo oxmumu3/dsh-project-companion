@@ -571,3 +571,25 @@ test('inline actions prefer the native gateway, pass the exact session and keep 
   assert.deepEqual(controls, [{sessionId: id, action: 'approve', approvalId: 'a2', callId: 'c2'}]);
   assert.equal((await host.readSession(id)).status, 'run');
 });
+
+test('finished consultations move to history only after transcript coverage and keep their native identity', async () => {
+  const {id, ledger, host, append} = await transcriptFixture({pageSize: 2});
+  const scope = {sessionId:id, root:'/work/project'};
+  await ledger.apply({...scope, kind:'assistant', text:'答复已给出'});
+  await ledger.apply({...scope, kind:'turn-end', reason:{kind:'completed'}});
+  assert.equal((await host.snapshot()).todayFocus.id, id, 'no transcript proof');
+  append('assistant/message', 1, {message:{content:[{type:'text',text:'答复已给出'}]}});
+  const after = await host.snapshot();
+  assert.equal(after.todayFocus, null);
+  assert.equal(after.dossiers[0].historyOnly, true);
+  assert.equal(after.dossiers[0].archived, false);
+  assert.equal((await ledger.internal()).sessions[0].state, 'done');
+  append('todo/write', 2, {todos:[{content:'仍需处理',status:'pending'}]});
+  assert.equal((await host.snapshot()).todayFocus.id,id);
+  append('todo/write', 3, {todos:[{content:'已核对',status:'completed'}]});
+  assert.equal((await host.snapshot()).todayFocus,null);
+  append('deliverables/presented', 4, {files:[{path:'output.pdf'}]});
+  assert.equal((await host.snapshot()).todayFocus.id,id,'a non-Markdown handoff still needs review');
+  await ledger.apply({...scope,kind:'start'});
+  assert.equal((await host.snapshot()).todayFocus.state,'doing');
+});

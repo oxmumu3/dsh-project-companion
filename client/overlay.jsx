@@ -14,6 +14,7 @@ export function createTodayOverlay(React) {
 
   function TodayOverlay({model, open, onToggle, onAct, onSay, onOpenToday, onExpand, sessionLine, pending, ack, error}) {
     const [text, setText] = React.useState('');
+    const sending = React.useRef(false);
     const first = model?.needCards?.[0] ?? model?.needRows?.[0] ?? null;
     const worst = model?.urgent?.[0] ?? model?.dots?.find(row => row.state !== 'quiet') ?? null;
     const dotState = model?.blind ? 'none' : worst?.state ?? (model?.counts?.done ? 'done' : 'quiet');
@@ -25,13 +26,12 @@ export function createTodayOverlay(React) {
     const submit = async event => {
       event.preventDefault();
       const value = text.trim();
-      if (!value) return;
+      if (!value || sending.current || event.nativeEvent?.isComposing) return;
+      sending.current = true;
       let result = null;
       try { result = await onSay?.(value); } catch { result = {delivered: false}; }
-      // Only clear the overlay input when the words actually went somewhere we
-      // can point at (session or the retained draft in the right rail). On a
-      // plain failure the original text stays in the input.
-      setText(afterOverlaySay(value, result));
+      sending.current = false;
+      setText(current => current === text ? afterOverlaySay(current, result) : current);
     };
     return h('div', {className: 'dotv2-overlay', 'data-today-overlay': true},
       open ? h('section', {className: 'dotv2-overlay__panel', role: 'dialog', 'aria-label': zh.today.float.title},

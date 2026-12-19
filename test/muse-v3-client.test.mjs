@@ -595,7 +595,7 @@ test('Muse v10 shows the active cards, opens native sessions and restores an arc
   const archive = findAll(tree, item => item.props['data-muse-session-archive'])[0];
   assert.equal(archive.type, 'details');
   assert.equal(archive.props.open, undefined);
-  assert.match(allText(archive), /查看已办妥与全部历史会话/);
+  assert.match(allText(archive), /查看历史会话（1）/);
   findAll(archive, item => item.props['data-muse-session-reopen'] === 'archived')[0].props.onClick();
   assert.deepEqual(opened, ['wait']);
   assert.deepEqual(actions, [
@@ -1209,4 +1209,104 @@ test('threads ledger keeps uniform Regular editorial serif titles and category-h
   assert.doesNotMatch(css, /\.is-conversational/);
   assert.match(css, /\.muse-session-group\s*>\s*:is\(h2,\s*h3\)\s*\{[^}]*border-bottom:\s*1px solid var\(--dot-line\)/);
   assert.match(css, /\.muse-session-row\s*\{[^}]*border-bottom:\s*0/);
+});
+
+test('one composer per active thread, separate drafts and local receipts on late completion', async t => {
+  const {createMuseViews} = await loadMuseViews(t);
+  const {React, expand} = runtime();
+  const {MuseWorkbench} = createMuseViews(React);
+  const model = buildMuseViewModel({muse: {dossiers: [
+    {id:'a', title:'甲', state:'doing'}, {id:'b', title:'乙', state:'doing'},
+  ]}});
+  let resolveReply;
+  const pending = new Promise(resolve => { resolveReply = resolve; });
+  const render = (tab = 'threads', extra = {}) => expand(React.createElement(MuseWorkbench, {
+    model, tab, capsuleDraft: '主对话草稿',
+    onMuseAct: payload => payload.action === 'session_reply' ? pending : {ok:true,session:{id:payload.id,messages:[]}},
+    ...extra,
+  }));
+  const get = (key, id) => findAll(render(), n => n.props['data-muse-' + key] === id)[0];
+  const expandItem = id => get('session-toggle', id).props.onClick();
+  const write = (id, value) => get('session-reply-input', id).props.onChange({target:{value}});
+  await expandItem('a');
+  assert.equal(get('capsule-input', true), undefined);
+  write('a', '甲的修改');
+  const send = get('session-form','a').props.onSubmit({preventDefault() {}});
+  await expandItem('b');
+  write('b', '乙的修改');
+  resolveReply({ok:true, reply:'甲已更新',session:{id:'a',messages:[]}});
+  await send;
+  assert.doesNotMatch(allText(render()), /甲已更新/);
+  assert.equal(get('session-reply-input','b').props.value, '乙的修改');
+  await expandItem('a');
+  assert.match(allText(render()), /甲已更新/);
+  assert.equal(get('session-reply-input','a').props.value, '');
+  await expandItem('b');
+  assert.equal(get('session-reply-input','b').props.value, '乙的修改');
+  await expandItem('b');
+  assert.equal(get('capsule-input',true).props.value,'主对话草稿');
+  assert.equal(findAll(render('today',{conversationOpen:true,renderConversation:()=>React.createElement('input', {'data-native':true})}), n=>n.type==='input').length,1);
+});
+
+test('only completed answers with no outstanding work move to history, without marking them handled', () => {
+  const answer = {state:'done',status:'quiet',summary:'回答完成',artifactKind:'none',historyOnly:true};
+  const model = buildMuseViewModel({muse:{dossiers:[
+    {id:'answered',...answer},
+    {id:'live',...answer,state:'doing'},
+    {id:'doc',...answer,artifactKind:'doc'},
+    {id:'todo',...answer,checklist:[{checked:false}]},
+    {id:'approval',...answer,pendingApproval:{id:'approval'}},
+    {id:'unknown',state:'done',status:'quiet'},
+  ]}});
+  assert.deepEqual(model.archivedSessions.map(row=>row.id), ['answered']);
+  assert.equal(model.archivedSessions[0].archived, false);
+  assert.equal(model.carouselCards.length,5);
+  assert.ok(model.carouselCards.every(row=>row.id!=='answered'));
+});
+
+test('Today opens the same in-progress item, and its failed draft survives switching tabs and returning from native', async t => {
+  const {createMuseViews} = await loadMuseViews(t);
+  const model = buildMuseViewModel({muse:{dossiers:[{id:'work',title:'核对步骤',state:'doing'}]}});
+  const threadCache = {selected:null,drafts:{}};
+  const opened = [];
+  let tab = 'today';
+  const mount = () => {
+    const {React,expand} = runtime();
+    const {MuseWorkbench} = createMuseViews(React);
+    const render = () => expand(React.createElement(MuseWorkbench, {
+      model, tab, threadCache, onTab:next=>{tab=next;}, onOpenSession:id=>opened.push(id),
+      onMuseAct: async()=>({ok:false,error:'尚未送达'}),
+    }));
+    return key => findAll(render(),n=>n.props['data-muse-'+key])[0];
+  };
+  const get = mount();
+  get('session-open').props.onClick();
+  assert.equal(tab,'threads');
+  assert.deepEqual(opened,[]);
+  get('session-reply-input').props.onChange({target:{value:'把日期改到周五'}});
+  await get('session-form').props.onSubmit({preventDefault(){}});
+  assert.match(allText(get('session-thread')),/尚未送达/);
+  tab = 'today';
+  assert.ok(get('capsule-input'));
+  tab = 'threads';
+  get('session-open').props.onClick();
+  assert.deepEqual(opened,['work']);
+  assert.equal(mount()('session-reply-input').props.value,'把日期改到周五');
+});
+
+test('the main capsule submits once and preserves its original draft if the host rejects it', async t => {
+  const {createMuseViews} = await loadMuseViews(t);
+  const {React,expand}=runtime();
+  const {MuseCapsule}=createMuseViews(React);
+  const edits=[], sent=[];
+  const tree = expand(React.createElement(MuseCapsule, {
+    draft:'不要丢失', onDraft:text=>edits.push(text), onSendChat:async text=>{sent.push(text);return {ok:false};},
+  }));
+  const input=findAll(tree,n=>n.props['data-muse-capsule-input'])[0];
+  const enter={key:'Enter',preventDefault(){}};
+  input.props.onKeyDown(enter);
+  input.props.onKeyDown(enter);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(sent,['不要丢失']);
+  assert.deepEqual(edits,[]);
 });

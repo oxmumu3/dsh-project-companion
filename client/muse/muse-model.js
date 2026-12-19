@@ -53,8 +53,11 @@ function sessionModel(row, now) {
   const status = archived ? 'done' : row.origin === 'proactive_prebake' ? 'prebake'
     : Object.hasOwn(SESSION_STATUS, row.status) ? row.status
     : Object.hasOwn(STATE_STATUS, row.state) ? STATE_STATUS[row.state] : 'quiet';
-  const statusLabel = archived ? '已办妥' : SESSION_STATUS[status].label;
   const checklist = Array.isArray(row.checklist) ? row.checklist.filter(Boolean) : [];
+  const historyOnly = row.historyOnly === true && row.state === 'done' && status === 'quiet' &&
+    !row.pendingApproval && !row.needs && !row.followup && !row.artifactMarkdown &&
+    row.artifactKind !== 'doc' && !checklist.some(item => !item.checked);
+  const statusLabel = historyOnly ? '已回复' : archived ? '已办妥' : SESSION_STATUS[status].label;
   let progressLabel = '';
   if (row.artifactKind === 'doc') {
     progressLabel = Number.isFinite(row.artifactWordCount) ? `完整成稿 · ${row.artifactWordCount} 字` : '完整成稿';
@@ -68,6 +71,7 @@ function sessionModel(row, now) {
     title: clean(row.title) || '未命名会话',
     workspaceTitle: workspaceTitle(row.workspaceTitle || row.projectName || row.workspaceRoot),
     archived,
+    historyOnly,
     status,
     statusLabel,
     progressLabel,
@@ -306,9 +310,9 @@ export function buildMuseViewModel({
       (['todo', 'doc'].includes(row.artifactKind) && row.status !== 'run' && row.state !== 'doing'))
     .map(row => sessionModel(row, safeNow));
   const nowMs = safeNow.getTime();
-  const carouselCards = sessions.filter(row => !row.archived)
+  const carouselCards = sessions.filter(row => !row.archived && !row.historyOnly)
     .sort((a, b) => sessionRank(a, nowMs) - sessionRank(b, nowMs) || byNewest(a, b));
-  const archivedSessions = sessions.filter(row => row.archived).sort(byNewest);
+  const archivedSessions = sessions.filter(row => row.archived || row.historyOnly).sort(byNewest);
   const groupedSessions = new Map();
   for (const session of carouselCards) {
     if (!groupedSessions.has(session.workspaceTitle)) groupedSessions.set(session.workspaceTitle, []);

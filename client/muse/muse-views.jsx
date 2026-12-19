@@ -2,6 +2,7 @@
  * DSH Dot Muse desktop views.
  * Pure React.createElement components consuming `buildMuseViewModel`.
  */
+import {version} from '../../package.json';
 import {groupSessionsByStatus, MEMORY_BUCKETS, TRAIT_PRESETS} from './muse-model.js';
 
 export function createMuseViews(React) {
@@ -61,7 +62,7 @@ export function createMuseViews(React) {
   function MuseColophonFooter({tab}) {
     const stageClass = tab === 'today' ? 'muse-stage' : 'muse-stage-narrow';
     return h('footer', {className: `${stageClass} muse-colophon`, 'data-muse-colophon': true},
-      h('span', {className: 'muse-colophon-meta'}, 'DSH Dot v0.45.6 · MIT 开源'),
+      h('span', {className: 'muse-colophon-meta'}, `DSH Dot v${version} · MIT 开源`),
       h('nav', {className: 'muse-colophon-links', 'aria-label': '项目公开链接'},
         h('a', {className: 'muse-colophon-link', href: 'https://github.com/oxmumu3/dsh-project-companion', target: '_blank', rel: 'noopener noreferrer'}, 'GitHub 开源页'),
         h('span', {'aria-hidden': true}, '·'),
@@ -1426,10 +1427,11 @@ export function createMuseViews(React) {
 
   function SessionRow({session, busy, isExpanded, onToggle, onApproved, onOpenSession, onMuseAct}) {
     const {id, archived, approvedOnce, workspaceTitle, progressLabel} = session;
+    const historical = archived || (session.historyOnly && !isExpanded);
     const toggle = () => onToggle(session);
     return h('div', {className: 'muse-session-row', 'data-muse-session-id': id},
-      h('button', {type: 'button', className: archived ? 'muse-session-open' : 'muse-session-open muse-session-toggle muse-dossier-link',
-        ...(archived ? {'data-muse-session-open': id, onClick: () => onOpenSession?.(id)} : {
+      h('button', {type: 'button', className: historical ? 'muse-session-open' : 'muse-session-open muse-session-toggle muse-dossier-link',
+        ...(historical ? {'data-muse-session-open': id, onClick: () => onOpenSession?.(id)} : {
           'data-muse-session-toggle': id, 'aria-expanded': isExpanded,
           'aria-label': `${isExpanded ? '收起' : '打开'}${session.title}的会话`, onClick: toggle,
         }),
@@ -1438,7 +1440,7 @@ export function createMuseViews(React) {
       h('span', {className: 'muse-session-meta'}, [`工作区 ${workspaceTitle}`, approvedOnce && '已允许一次', progressLabel].filter(Boolean).join(' · ')),
       session.whyHere && !approvedOnce ? h('span', {className: 'muse-thread-body muse-session-summary'}, cleanPlainMarkdown(session.whyHere)) : null),
       h('div', {className: 'muse-session-row-actions'},
-        archived ? h('button', {type: 'button', className: 'muse-btn-link muse-compact-button', 'data-muse-session-reopen': id,
+        session.historyOnly ? h('span', {className: 'muse-session-meta'}, '已回复') : archived ? h('button', {type: 'button', className: 'muse-btn-link muse-compact-button', 'data-muse-session-reopen': id,
           disabled: busy, onClick: () => onMuseAct?.({action: 'dossier_act', id, operation: 'reopen'}),
         }, '恢复') : [
           h(SessionPrimaryAction, {key: 'primary', session, busy, onMuseAct, onApproved, onOpenSession}),
@@ -1452,7 +1454,7 @@ export function createMuseViews(React) {
         ]));
   }
 
-  function SessionThread({session, detail, draft, busy, onDraft, onReply, onOpenSession}) {
+  function SessionThread({session, detail, draft, busy, onDraft, onReply, onOpenSession, onClose}) {
     const composingRef = React.useRef(false);
     const formRef = React.useRef(null);
     const sendingRef = React.useRef(false);
@@ -1461,21 +1463,29 @@ export function createMuseViews(React) {
     React.useEffect(() => {
       const form = formRef.current;
       const scroll = form?.closest('.muse-scroll');
-      const dock = scroll?.parentElement?.querySelector('.muse-capsule-dock');
-      if (!dock) return;
-      const overlap = form.getBoundingClientRect().bottom + 32 - dock.getBoundingClientRect().top;
+      if (!scroll) return;
+      const overlap = form.getBoundingClientRect().bottom + 32 - scroll.getBoundingClientRect().bottom;
       if (overlap > 0) scroll.scrollTop += Math.ceil(overlap);
+      else if (form.getBoundingClientRect().top < scroll.getBoundingClientRect().top) {
+        form.scrollIntoView?.({block:'nearest'});
+      }
+      const log = form.parentElement?.querySelector('.muse-session-log');
+      if (log) log.scrollTop = log.scrollHeight;
     }, [id, detail, session.approvedOnce]);
     const composing = event => composingRef.current || event.nativeEvent?.isComposing ||
       event.keyCode === 229 || event.nativeEvent?.keyCode === 229;
     return h('div', {className: 'muse-session-proof', 'data-muse-session-thread': id},
-      h('div', {className: 'muse-session-meta'}, `工作区 ${session.workspaceTitle} · 事项会话`),
+      h('div', {className: 'muse-session-target'},
+        h('span', {className: 'muse-session-meta'}, `正在回复「${session.title}」`),
+        h('button', {type: 'button', className: 'muse-btn-link', onClick: onClose}, '收起')),
+
       session.approvedOnce ? h('p', {className: 'muse-session-execution'}, '已允许一次 · 事项继续推进') : null,
       h('div', {role: 'log', 'aria-label': '最近会话', className: 'muse-session-log'},
-        session.whyHere ? h('p', null, cleanPlainMarkdown(session.whyHere)) : null,
+        session.whyHere && !messages.length ? h('p', null, cleanPlainMarkdown(session.whyHere)) : null,
         ...messages.map((message, index) => h('p', {key: message.id ?? index},
           h('strong', null, message.role === 'user' ? '你' : 'Dot'), ' ', message.text))),
-      detail?.error ? h('p', {role: 'status'}, detail.error) : null,
+      detail?.error ? h('p', {role: 'alert'}, detail.error) : null,
+      detail?.receipt ? h('p', {role: 'status', className: 'muse-session-meta'}, detail.receipt) : null,
       h('form', {className: 'muse-session-inline-form', 'data-muse-session-form': id, ref: formRef,
         onSubmit: async event => {
           event.preventDefault();
@@ -1485,7 +1495,7 @@ export function createMuseViews(React) {
         },
       },
       h('input', {type: 'text', className: 'muse-input', 'data-muse-session-reply-input': id, maxLength: 600,
-        'aria-label': '补充事项会话', placeholder: '接着这件事说…', value: draft, disabled: busy,
+        'aria-label': `回复${session.title}`, placeholder: '接着这件事说…', value: draft, disabled: busy,
         onChange: event => onDraft(id, event.target.value),
         onCompositionStart: () => { composingRef.current = true; },
         onCompositionEnd: () => { composingRef.current = false; },
@@ -1497,36 +1507,56 @@ export function createMuseViews(React) {
         onClick: () => onOpenSession?.(id)}, '打开完整会话 ›')));
   }
 
-  function MuseSessionsView({model, busy, onAsk, onMuseAct, onOpenSession}) {
-    const [expandedId, setExpandedId] = React.useState(null);
-    const [replyDrafts, setReplyDrafts] = React.useState({});
-    const [sessionDetails, setSessionDetails] = React.useState({});
+  function MuseSessionsView({model, busy, onAsk, onMuseAct, onOpenSession, threads}) {
+    const {expandedId, setExpandedId, replyDrafts, setReplyDrafts, sessionDetails, setSessionDetails, reads} = threads;
     const [approvedMap, setApprovedMap] = React.useState({});
     const approvedRequests = React.useRef(new Map());
-    const reads = React.useRef(new Set());
     const onApproved = session => {
       approvedRequests.current.set(session.id, session.pendingApproval);
       setApprovedMap(previous => ({...previous, [session.id]: true}));
     };
     const onDraft = (id, text) => setReplyDrafts(previous => ({...previous, [id]: text}));
-    const onToggle = async session => {
-      const {id} = session;
-      if (expandedId === id) { setExpandedId(null); return; }
-      setExpandedId(id);
-      if (sessionDetails[id]?.messages || reads.current.has(id)) return;
-      reads.current.add(id);
+    const read = async session => {
+      const {id, updatedAt} = session;
+      if ((sessionDetails[id]?.updatedAt === updatedAt && sessionDetails[id]?.messages) || reads.current.has(id)) return;
+      const token = {};
+      reads.current.set(id, token);
       try {
         const result = await onMuseAct?.({action: 'session_read', id});
-        const detail = result?.session ?? {error: result?.error || '暂时读不到会话，可打开完整会话查看。'};
-        // A reply may have returned a newer transcript while the first read was pending.
-        setSessionDetails(previous => previous[id]?.messages ? previous : {...previous, [id]: detail});
-      } finally { reads.current.delete(id); }
+        if (reads.current.get(id) !== token) return;
+        const detail = result?.session?.id === id ? {...result.session, updatedAt}
+          : {error: result?.error || '暂时读不到会话，可打开完整会话查看。'};
+        setSessionDetails(previous => ({...previous, [id]: detail}));
+      } finally { if (reads.current.get(id) === token) reads.current.delete(id); }
     };
+    const onToggle = async session => {
+      if (expandedId === session.id) { setExpandedId(null); return; }
+      setExpandedId(session.id);
+      await read(session);
+    };
+    const current = model.carouselCards.find(row => row.id === expandedId);
+    React.useEffect(() => {
+      if (current && !busy && !sessionDetails[current.id]?.error) void read(current);
+    }, [expandedId, current?.updatedAt, busy]);
     const onReply = async (id, text) => {
-      const result = await onMuseAct?.({action: 'session_reply', id, text});
-      if (!result?.ok) return;
+      reads.current.delete(id);
+      const update = patch => setSessionDetails(prev => ({...prev, [id]: {...prev[id], ...patch}}));
+      update({error: '', receipt: '正在发送…'});
+      let result;
+      try { result = await onMuseAct?.({action: 'session_reply', id, text}); } catch {}
+      if (!result?.ok || (result.session && result.session.id !== id)) {
+        update({receipt: '', error: result?.error || '还未确认送达，草稿已保留。可打开完整会话核对。'});
+        return;
+      }
       setReplyDrafts(previous => previous[id]?.trim() === text ? {...previous, [id]: ''} : previous);
-      if (result.session) setSessionDetails(previous => ({...previous, [id]: result.session}));
+      const messages = result.session?.messages?.length ? [...result.session.messages] : [...(sessionDetails[id]?.messages ?? [])];
+      const hasReply = Boolean(result.reply && messages.at(-1)?.role === 'assistant' && messages.at(-1)?.text === result.reply);
+      if (result.reply && !hasReply) {
+        if (messages.at(-1)?.role !== 'user' || messages.at(-1)?.text !== text) messages.push({role:'user', text});
+        messages.push({role:'assistant', text: result.reply});
+      }
+      update({...result.session, messages, updatedAt: result.session?.updatedAt ?? current?.updatedAt,
+        receipt: result.reply ? '' : '已发送到这条会话。', error: ''});
     };
     // A later approval for the same session must have its own decision.
     const withReceipt = session => {
@@ -1560,7 +1590,7 @@ export function createMuseViews(React) {
         ...group.items.map(session => h('article', {key: session.id},
           h(SessionRow, {session, busy, isExpanded: expandedId === session.id, onToggle, onApproved, onMuseAct, onOpenSession}),
           expandedId === session.id ? h(SessionThread, {session, detail: sessionDetails[session.id],
-            draft: replyDrafts[session.id] ?? '', busy, onDraft, onReply, onOpenSession}) : null))))
+            draft: replyDrafts[session.id] ?? '', busy, onDraft, onReply, onOpenSession, onClose: () => setExpandedId(null)}) : null))))
         : (!synergyMilestones.length ? h('p', {className: 'muse-rail-empty'}, '眼下没有在办会话。') : null),
       synergyMilestones.length ? h('section', {className: 'muse-session-group', 'data-muse-synergy-group': true},
         h('h2', {className: 'muse-session-group-title'}, h(SessionStatus, {session: {status: 'wait', statusLabel: '协同看板事项'}})),
@@ -1580,15 +1610,48 @@ export function createMuseViews(React) {
               }, '聊聊')) : null);
         })) : null,
       h('details', {className: 'muse-more-disclosure', 'data-muse-session-archive': true},
-        h('summary', null, `查看已办妥与全部历史会话（${model.archivedSessions.length}）`),
+        h('summary', null, `查看历史会话（${model.archivedSessions.length}）`),
         model.archivedSessions.length
           ? model.archivedSessions.map(session => h(SessionRow, {key: session.id, session, busy, onOpenSession, onMuseAct}))
-          : h('p', {className: 'muse-rail-empty'}, '还没有已办妥的会话。')));
+          : h('p', {className: 'muse-rail-empty'}, '还没有历史会话。')));
   }
 
-  function MuseThreadsView({model, onAsk, busy, onMuseAct, onOpenSession}) {
+  function useThreadState(model, threadCache, conversationOpen, onToggleConversation) {
+    // Keep one owner across tabs. Drafts and the active id survive navigation to
+    // the host and back. Conversation text is always read from the source.
+    const [selection, select] = React.useState(threadCache?.selected ?? null);
+    const [replyDrafts, saveDrafts] = React.useState(threadCache?.drafts ?? {});
+    const [sessionDetails, setSessionDetails] = React.useState({});
+    const reads = React.useRef(new Map());
+    const selected = (model.carouselCards ?? []).find(row => row.id === selection) ??
+      (model.archivedSessions ?? []).find(row => row.id === selection && row.historyOnly);
+    const expandedId = selected?.id ?? null;
+    const setExpandedId = id => {
+      if (threadCache) threadCache.selected = id;
+      if (id && conversationOpen) onToggleConversation?.(false);
+      select(id);
+    };
+    const setReplyDrafts = update => {
+      if (!threadCache) return saveDrafts(update);
+      threadCache.drafts = update(threadCache.drafts);
+      saveDrafts(threadCache.drafts);
+    };
+    const threads = {expandedId, setExpandedId, replyDrafts, setReplyDrafts, sessionDetails, setSessionDetails, reads};
+    // Keep the last answer readable until the user closes the thread.
+    const threadModel = !selected?.historyOnly ? model : {...model,
+      carouselCards: [selected, ...model.carouselCards], statusGroups: groupSessionsByStatus([selected, ...model.carouselCards]),
+      archivedSessions: model.archivedSessions.filter(row => row.id !== selected.id)};
+    return {threads, threadModel};
+  }
+
+  function StandaloneThreads(props) {
+    const {threads, threadModel} = useThreadState(props.model);
+    return h(MuseSessionsView, {...props, model: threadModel, threads});
+  }
+
+  function MuseThreadsView({model, onAsk, busy, onMuseAct, onOpenSession, threads}) {
     const [filter, setFilter] = React.useState('all');
-    if (model.v10) return h(MuseSessionsView, {model, busy, onAsk, onMuseAct, onOpenSession});
+    if (model.v10) return h(threads ? MuseSessionsView : StandaloneThreads, {model, busy, onAsk, onMuseAct, onOpenSession, threads});
     const filters = [
       {id: 'all', label: '全部脉络'},
       {id: 'attention', label: '等待与承诺'},
@@ -2326,37 +2389,43 @@ export function createMuseViews(React) {
     const composing = React.useRef(false);
     const inputRef = React.useRef(null);
 
-    const submit = async () => {
+    const submitting = React.useRef(false);
+    const [working, setWorking] = React.useState(false);
+    const [failure, setFailure] = React.useState('');
+    const commit = async action => {
       const text = (draft || '').trim();
-      if (!text || busy) return;
-      onDraft?.('');
-      await onSendChat?.(text);
+      if (!text || busy || submitting.current || !action) return;
+      submitting.current = true;
+      setWorking(true);
+      setFailure('');
+      try {
+        const result = await action(text);
+        if (result?.ok) onDraft?.('', draft);
+        else if (action === onSendChat) setFailure(result?.error || '发送未确认，已保留草稿。');
+      } catch {
+        setFailure('操作未确认，已保留草稿。');
+      } finally {
+        submitting.current = false;
+        setWorking(false);
+      }
     };
-
-    const quickNote = async () => {
-      const text = (draft || '').trim();
-      if (!text || busy) return;
-      onDraft?.('');
-      await onSaveNote?.(text);
-    };
-
-    const queueBoard = async () => {
-      const text = (draft || '').trim();
-      if (!text || busy) return;
-      onDraft?.('');
-      await onQueuePending?.(text);
-    };
+    const submit = () => commit(onSendChat);
+    const quickNote = () => commit(onSaveNote);
+    const queueBoard = () => commit(onQueuePending);
 
     return h('div', {className: 'muse-capsule-dock'},
+      failure && draft && !conversationOpen ? h('div', {className: 'muse-capsule-failure', role:'alert'},
+        h('span', null, failure),
+        h('button', {type:'button', className:'muse-btn-link', onClick:()=>onToggleConversation?.(true)}, '查看主对话')) : null,
       conversationOpen
         ? h('section', {className: 'muse-drawer-sheet', 'data-muse-conversation-sheet': true, 'aria-label': '与 Dot 对话'},
           h('header', {className: 'muse-drawer-head'},
-            h('span', null, '与 Dot 对话 · 上下文保留在本机工作台'),
+            h('span', null, 'Dot 主对话'),
             h('button', {type: 'button', className: 'muse-btn-link', onClick: () => onToggleConversation?.(false)}, '收起')),
           h('div', {className: 'muse-drawer-body'},
             renderConversation ? renderConversation() : h('p', {style: {padding: 16}}, '正在准备对话…')))
         : null,
-      liveInsight && !conversationOpen && !(draft || '').trim() ? h('section', {
+      conversationOpen ? null : liveInsight && !(draft || '').trim() ? h('section', {
         className: 'muse-whisper-tray', 'data-muse-live-insight': liveInsight.id, 'aria-label': '参谋轻提醒',
       },
       h('div', {className: 'muse-whisper-copy'},
@@ -2384,7 +2453,8 @@ export function createMuseViews(React) {
           'data-muse-capsule-input': true,
           value: draft || '',
           placeholder: '跟 Dot 说一句…',
-          onChange: event => onDraft?.(event.target.value),
+          'aria-label': '发送到 Dot 主对话', disabled: working, maxLength: 4000,
+          onChange: event => { setFailure(''); onDraft?.(event.target.value); },
           onCompositionStart: () => { composing.current = true; },
           onCompositionEnd: () => { composing.current = false; },
           onKeyDown: event => {
@@ -2419,9 +2489,10 @@ export function createMuseViews(React) {
               type: 'button',
               className: 'muse-capsule-send',
               'data-muse-capsule-send': true,
-              disabled: busy || !(draft || '').trim(),
+              'aria-label': '发送到 Dot 主对话',
+              disabled: busy || working || !(draft || '').trim(),
               onClick: () => void submit(),
-            }, '发送'),
+            }, working ? '发送中…' : '发给 Dot'),
           ]
           : h('button', {
             type: 'button',
@@ -2448,6 +2519,7 @@ export function createMuseViews(React) {
     onOpenSession,
     onOpenWorkspacePicker,
     onOpenSettings,
+    threadCache,
     capsuleDraft = '',
     onCapsuleDraft,
     conversationOpen = false,
@@ -2479,16 +2551,21 @@ export function createMuseViews(React) {
     onDisconnectGoogleMcpAccount,
   }) {
     const scrollRef = React.useRef(null);
+    const {threads, threadModel} = useThreadState(model, threadCache, conversationOpen, onToggleConversation);
+    const {expandedId} = threads;
     const [prebakeDetailId, setPrebakeDetailId] = React.useState(null);
     const [microCardDetailId, setMicroCardDetailId] = React.useState(null);
     const prebakeDetail = model.carouselCards.find(item => item.id === prebakeDetailId && item.status === 'prebake');
     const microCardDetail = (model.microCards || []).find(item => item.id === microCardDetailId);
     const selectSession = id => {
       if (model.carouselCards.some(item => item.id === id && item.status === 'prebake')) setPrebakeDetailId(id);
-      else onOpenSession?.(id);
+      else if (onTab && model.carouselCards.some(item => item.id === id)) {
+        threads.setExpandedId(id);
+        onTab('threads');
+      } else onOpenSession?.(id);
     };
     React.useEffect(() => {
-      if (scrollRef.current) scrollRef.current.scrollTop = 0;
+      if (scrollRef.current && !(tab === 'threads' && expandedId)) scrollRef.current.scrollTop = 0;
     }, [tab]);
 
     return h('div', {className: 'pc_dot_muse', 'data-muse-root': true, 'data-muse-tab-active': tab},
@@ -2537,7 +2614,8 @@ export function createMuseViews(React) {
             onDismissContextHint,
           })
           : tab === 'threads'
-            ? h(MuseThreadsView, {model, onAsk, busy, onMuseAct, onOpenSession})
+            ? h(MuseThreadsView, {model:threadModel, busy, onMuseAct, onOpenSession, threads,
+              onAsk: onAsk && (prompt => { setExpandedId(null); onAsk(prompt); })})
             : tab === 'memory'
               ? h(MuseMemoryView, {
                 model,
@@ -2566,7 +2644,7 @@ export function createMuseViews(React) {
                 renderConnectionsHost,
               }),
         h(MuseColophonFooter, {tab})),
-      h(MuseCapsule, {
+      tab === 'threads' && expandedId ? null : h(MuseCapsule, {
         draft: capsuleDraft,
         onDraft: onCapsuleDraft,
         mode: model.mode,

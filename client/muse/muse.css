@@ -2713,3 +2713,37 @@
     display: none;
   }
 }
+
+.muse-session-target {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+.muse-session-target .muse-session-meta {
+  overflow-wrap: anywhere;
+  color: var(--dot-ink-2);
+}
+.muse-session-target .muse-btn-link {
+  flex-shrink: 0;
+}
+.muse-session-inline-form .muse-input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.muse-capsule-failure {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  max-width: 525px;
+  margin: 0 auto 8px;
+  padding: 8px 12px;
+  font-size: 13px;
+  background: var(--dot-paper);
+  color: var(--dot-error);
+  pointer-events: auto;
+}
+.muse-capsule-failure .muse-btn-link {
+  flex-shrink: 0;
+}
