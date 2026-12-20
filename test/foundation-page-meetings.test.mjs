@@ -266,3 +266,38 @@ test('meeting journal refuses non-audio, swapped attachments and attachment dire
   assert.throws(()=>api.handle({action:'save',fileName}),/recording_unavailable/);
   assert.deepEqual(api.handle({action:'list'}).meetings,[]);
 });
+
+test('an idle page broker does not read pairing state and a failed lookup revokes active pages', t=>{
+  let reads=0, offline=false;
+  const api=createTaskPages({identity:()=>{
+    reads++;
+    if (offline) throw new Error('pairing unavailable');
+    return 'a';
+  }});
+  t.after(api.stop);
+  assert.deepEqual(api.mobile({action:'list'}).pages,[]);
+  assert.equal(reads,0);
+  const {id,producer}=api.producer(open);
+  api.producer({action:'offer',id,producer});
+  offline=true;
+  assert.deepEqual(api.mobile({action:'list'}).pages,[]);
+  assert.throws(()=>api.producer(open));
+  offline=false;
+  assert.throws(()=>api.mobile({action:'claim',id}),/page_unavailable/);
+});
+
+test('a malformed meeting row does not suppress restart of other queued recordings',async t=>{
+  const {stateDir,fileName}=fixture(t);
+  const before=createMeetingRecovery({stateDir});
+  const {id}=before.handle({action:'save',fileName,transcribe:true}).meeting;
+  before.stop();
+  const broken='ab111111-1111-1111-1111-aaaaaaaaaaaa';
+  const file=path.join(stateDir,'meetings',broken+'.json');
+  fs.writeFileSync(file,JSON.stringify({id:broken,fileName:'att-'+broken+'.wav',status:'queued'}));
+  const api=createMeetingRecovery({stateDir,transcribe:async()=>'restored'});
+  t.after(api.stop);
+  api.start();
+  assert.deepEqual(api.handle({action:'list'}).meetings.map(m=>m.id),[id]);
+  await until(()=>api.handle({action:'get',id}).meeting.status==='ready');
+  assert.equal(JSON.parse(fs.readFileSync(file,'utf8')).status,'queued');
+});

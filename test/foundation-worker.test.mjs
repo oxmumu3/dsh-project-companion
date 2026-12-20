@@ -342,7 +342,7 @@ test('changing an approved target or reaching its explicit expiry blocks dispatc
   assert.equal(writes, 0);
 });
 
-test('gateway rejects stale or mixed approval IDs and stopped requests even if still on the wire', async t => {
+function pendingGateway(t) {
   const sid = 'worker-one';
   let needs = { kind: 'approval', id: 'new', callId: 'call-new' };
   const live = () => ({ agentId: sid, event: 'approval/request', eventId: 'wire-' + needs.id, request: { callId: needs.callId } });
@@ -368,6 +368,32 @@ test('gateway rejects stale or mixed approval IDs and stopped requests even if s
     ledger: { internal: async () => ({ sessions: [{ sessionId: sid, state: 'needs_you', needs }] }) },
   });
   const control = request => api.control({ sessionId: sid, action: 'approve', signal: lifecycle.signal, ...request });
+  return {control, requests, api, gateway: services.typertGateway, replace: next=>{needs=next;}};
+}
+
+test('a refused interrupt preserves the active approval, while uncertainty or a successful stop blocks it', async t => {
+  const {control, api, gateway, requests} = pendingGateway(t);
+  let decline, observed;
+  const started = new Promise(resolve=>{observed=resolve;});
+  gateway.invoke = () => new Promise(resolve=>{decline=()=>resolve({accepted:false}); observed();});
+  const interrupt = control({action:'interrupt'});
+  await started;
+  assert.equal((await control({approvalId:'new'})).ok, false);
+  decline();
+  assert.equal((await interrupt).ok,false);
+  assert.equal((await api.health()).pendingInput.length,1);
+  assert.ok((await control({action:'reject',approvalId:'new'})).ok);
+  assert.equal(requests[0].outcome.value, 'rejected');
+  gateway.invoke = async () => {throw new Error('transport lost');};
+  await assert.rejects(control({action:'interrupt'}),/transport lost/);
+  gateway.invoke = async () => ({accepted:false});
+  await control({action:'interrupt'});
+  assert.equal((await control({approvalId:'new'})).ok, false);
+  assert.equal(requests.length,1);
+});
+
+test('gateway rejects stale or mixed approval IDs and stopped requests even if still on the wire', async t => {
+  const {control,requests,api,replace}=pendingGateway(t);
   for (const request of [{}, { approvalId: 'old' }, { callId: 'old', approvalId: 'new' }, { callId: 'call-new', approvalId: 'old' }]) {
     assert.equal((await control(request)).ok, false);
   }
@@ -379,7 +405,7 @@ test('gateway rejects stale or mixed approval IDs and stopped requests even if s
   assert.equal((await control({ callId: 'call-new' })).ok, false);
   assert.equal((await api.health()).pendingInput.length, 0);
   assert.equal(requests.length, 1);
-  needs = { kind: 'approval', id: 'restart', callId: 'call-restart' };
+  replace({ kind: 'approval', id: 'restart', callId: 'call-restart' });
   assert.ok((await control({ approvalId: 'restart', callId: 'call-restart' })).ok);
   assert.equal(requests.length, 2);
 });

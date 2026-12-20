@@ -160,3 +160,23 @@ test('global change needs verified words and a valid quiet interval', () => {
   assert.equal(result([{ ...event, sourceText: '另一件事' }]), '22:30');
   assert.equal(result([{ ...event, correction: { scope: 'global', quietHours: { start: '25:00' } } }]), '22:30');
 });
+
+test('an explicit new time while the sixth wake is running survives its late settlement', async t => {
+  const file = join(temp(t), 'items.json');
+  const items = new TrackingItemsStore(file);
+  const input = {id:'a', content:'等待反馈', followUpAt:+now};
+  for (let n=0;n<5;n++) {
+    items.upsert(input,{now});
+    items.claimDueFollowUp('a',{now});
+  }
+  items.upsert(input,{now});
+  await items.withDueFollowUps(items.dueFollowUps(now),{now},async()=>{
+    const {item}=items.upsert({id:'a',followUpAt:due},{now,userReschedule:true});
+    assert.equal(item.followUpState,'scheduled');
+    return {action:'silent'};
+  });
+  const reopened = new TrackingItemsStore(file);
+  assert.equal(reopened.list()[0].checkCount,0);
+  assert.equal(reopened.list()[0].followUpAt,due);
+  assert.equal(reopened.dueFollowUps(due).length,1);
+});

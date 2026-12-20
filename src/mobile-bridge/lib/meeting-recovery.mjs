@@ -63,7 +63,8 @@ export function createMeetingRecovery({stateDir,transcribe=transcribeLocal}) {
   function load(id) {
     if (typeof id!=='string' || !validId.test(id)) fail('invalid_meeting');
     const row=readOwnedJson(stateDir,journal(id),64*1024);
-    if (row && (row.id!==id || recording.exec(row.fileName)?.[1]!==id)) fail('invalid_recording');
+    if (row && (row.id!==id || recording.exec(row.fileName)?.[1]!==id ||
+        typeof row.createdAt!=='string' || !Number.isFinite(Date.parse(row.createdAt)))) fail('invalid_recording');
     return row;
   }
   function write(row,patch) {

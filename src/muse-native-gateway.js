@@ -78,10 +78,12 @@ export function createNativeMuseGateway({ctx, lifecycle, canRun, foregroundSessi
   let peerPromise;
   const liveApprovals = new Map();
   const withdrawn = new Set();
+  const cancelling = new Set();
   const approvalKeys = (sid, approvalId, callId) =>
     [approvalId, callId].flatMap((id, kind) => validId(id) ? [JSON.stringify([sid, kind, id])] : []);
   const wasWithdrawn = (sid, approvalId, callId) =>
-    approvalKeys(sid, approvalId, callId).some(key => withdrawn.has(key));
+    approvalKeys(sid, approvalId, callId).some(key =>
+      withdrawn.has(key) || [...cancelling].some(request => request.has(key)));
   const recentToolCalls = new Map();
 
   const disposeEvents = typeof ctx?.on === 'function'
@@ -167,6 +169,7 @@ export function createNativeMuseGateway({ctx, lifecycle, canRun, foregroundSessi
     if (typeof disposeEvents === 'function') disposeEvents();
     liveApprovals.clear();
     withdrawn.clear();
+    cancelling.clear();
     recentToolCalls.clear();
     void Promise.resolve().then(() => ownerPeer?.dispose?.()).catch(() => {});
   }, {once: true});
@@ -441,10 +444,22 @@ export function createNativeMuseGateway({ctx, lifecycle, canRun, foregroundSessi
           keys.push(...approvalKeys(sessionId, item.eventId, item.request?.callId));
         }
       }
-      for (const key of keys) withdrawn.add(key);
-      while (withdrawn.size > 2048) withdrawn.delete(withdrawn.values().next().value);
-      const result = await api.invoke('session', 'cancel', {request: {sessionId}}, signal);
-      return result?.accepted === true ? {ok: true, accepted: true} : noResult;
+      // Block only these IDs while cancel is in flight. An explicit refusal
+      // releases this attempt, never an earlier or concurrent stop. A lost
+      // receipt remains uncertain and must not revive an old approval.
+      const request = new Set(keys);
+      cancelling.add(request);
+      let result;
+      try {
+        result = await api.invoke('session', 'cancel', {request: {sessionId}}, signal);
+        return result?.accepted === true ? {ok: true, accepted: true} : noResult;
+      } finally {
+        cancelling.delete(request);
+        if (result?.accepted !== false && !lifecycle?.aborted) {
+          for (const key of request) withdrawn.add(key);
+          while (withdrawn.size > 2048) withdrawn.delete(withdrawn.values().next().value);
+        }
+      }
     }
     if (!['approve', 'reject', 'deny'].includes(action)) return noResult;
     if ((!validId(callId) && !validId(approvalId)) || (callId != null && !validId(callId)) ||

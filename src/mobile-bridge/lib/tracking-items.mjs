@@ -230,7 +230,7 @@ export class TrackingItemsStore {
     }
     const settled = existing?.followUpLease && followUpAt !== existing.followUpAt;
     const checked = (existing?.checkCount ?? 0) + (settled && existing.followUpLease.until > +new Date(now) ? 1 : 0);
-    const resume = userReschedule === true && existing?.checkCount >= MAX_CHECKS
+    const resume = userReschedule === true && checked >= MAX_CHECKS
       && input.followUpAt != null && followUpAt && Date.parse(followUpAt) > Date.parse(nowIso);
     const next = normalizeItem({
       id: existing?.id || idParam || `trk-${crypto.randomUUID().slice(0, 12)}`,

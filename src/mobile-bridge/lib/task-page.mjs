@@ -39,7 +39,15 @@ export function createTaskPages({now=Date.now, identity, announce=()=>{}}) {
     pages.delete(p.id);
   }
   function sweep() {
-    const t=now(), principal=identity();
+    if (!pages.size) return;
+    const t=now();
+    let principal;
+    try { principal=identity(); }
+    catch {
+      // A pairing lookup failure must not crash the periodic sweep or leave an old lease active.
+      for (const p of pages.values()) drop(p);
+      return;
+    }
     for (const p of pages.values()) {
       if (p.principal!==principal || t>=p.expires || t-p.online>=45000) drop(p);
       else if (p.lease && (t-p.lastRead>=30000 || t-p.lastInput>=300000)) release(p);
