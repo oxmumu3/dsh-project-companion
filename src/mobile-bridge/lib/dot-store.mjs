@@ -720,6 +720,12 @@ export class DotBridgeStore extends EventEmitter {
       ? codexHome
       : (isRealHostPath ? (process.env.CODEX_HOME || path.join(os.homedir(), '.codex')) : null);
     this.#codexRolloutCache = new Map();
+    this.#peerSessionExportCache = new Map();
+    this.#peerPublicDossierCache = new Map();
+    this.#handoffFileCache = new Map();
+    this.#peerOutputListCache = null;
+    this.#peerReplicableAttCache = null;
+    this.#peerDirectCodexCache = null;
     this.#lastWikiSyncMs = 0;
     ensureSecureDir(stateDir);
     this.statePath = path.join(stateDir, 'state.json');
@@ -896,14 +902,26 @@ export class DotBridgeStore extends EventEmitter {
     for (const f of files) {
       const dayMs = Date.parse(`${f.slice(0, 10)}T23:59:59Z`);
       if (Number.isFinite(dayMs) && dayMs < cutoffMs) break;
+      const fp = path.join(handoffsDir, f);
       try {
-        const lines = fs.readFileSync(path.join(handoffsDir, f), 'utf8').split('\n');
+        const st = fs.statSync(fp);
+        const sig = `${st.mtimeMs}:${st.size}`;
+        const cached = this.#handoffFileCache.get(fp);
+        if (cached && cached.sig === sig) {
+          out.push(...cached.items);
+          continue;
+        }
+        const parsedItems = [];
+        const lines = fs.readFileSync(fp, 'utf8').split('\n');
         for (const line of lines) {
           if (!line.trim()) continue;
           const item = JSON.parse(line);
           if (!item || item.privacyScope === 'google_isolated' || GOOGLE_PULSE_SOURCES.has(item.source)) continue;
-          out.push(item);
+          parsedItems.push(item);
         }
+        if (this.#handoffFileCache.size > 64) this.#handoffFileCache.clear();
+        this.#handoffFileCache.set(fp, { sig, items: parsedItems });
+        out.push(...parsedItems);
       } catch {}
     }
     return out.sort((a, b) => Date.parse(b.ts || 0) - Date.parse(a.ts || 0)).slice(0, limit);
@@ -1165,6 +1183,12 @@ export class DotBridgeStore extends EventEmitter {
   #pulseTickInFlight = null;
   #lastWikiSyncMs = 0;
   #codexRolloutCache = new Map();
+  #peerSessionExportCache = new Map();
+  #peerPublicDossierCache = new Map();
+  #handoffFileCache = new Map();
+  #peerOutputListCache = null;
+  #peerReplicableAttCache = null;
+  #peerDirectCodexCache = null;
   #operations = new OperationIdLedger();
   #stage4Undos = {};
   #backgroundWorkers = new Map();
@@ -1716,7 +1740,10 @@ export class DotBridgeStore extends EventEmitter {
   #readSession(id) {
     if (typeof id !== 'string' || !id) return null;
     if (this.state.dismissedPrebakeIds.includes(id)) return null;
-    const dossier = this.sessionAdapter.readDossiers().find((item) => item.id === id)
+    const ledgerDossier = typeof this.sessionAdapter.readDossierById === 'function'
+      ? this.sessionAdapter.readDossierById(id)
+      : this.sessionAdapter.readDossiers().find((item) => item.id === id);
+    const dossier = ledgerDossier
       || this.state.dossiers.find((item) => item.id === id)
       || (!this.connectorLedger.isProtectedSession(id)
         ? this.sessionAdapter.readNativeSessionById?.(id, { butlerSessionId: this.state.butlerSessionId })
@@ -1725,7 +1752,13 @@ export class DotBridgeStore extends EventEmitter {
     return dossier && this.#withPrivateDraft(dossier);
   }
 
-  listAllSessions({ localOnly = false } = {}) {
+  listAllSessions({
+    localOnly = false,
+    coldReadBudgetMs = null,
+    coldReadOut = null,
+    usePeerProjectionCache = false,
+    rawNativeOut = null,
+  } = {}) {
     const visible = (item) => item
       && !item.preparing
       && !this.state.dismissedPrebakeIds.includes(item.id)
@@ -1733,15 +1766,30 @@ export class DotBridgeStore extends EventEmitter {
     const native = this.sessionAdapter.readAllNativeSessions?.({
       butlerSessionId: this.state.butlerSessionId || null,
       includeMessages: false,
+      coldReadBudgetMs,
+      coldReadOut,
     }) ?? this.sessionAdapter.readDossiers();
+    if (rawNativeOut) rawNativeOut.list = native;
+    const projectFast = (raw, extraChannel = null) => {
+      if (!usePeerProjectionCache) {
+        return publicDossier({ ...this.#withPrivateDraft(raw), ...(extraChannel ? { sessionChannel: extraChannel } : {}), messages: [] });
+      }
+      const key = `${raw.id}|${raw.updatedAt || ''}|${raw.status || ''}|${raw.statusLabel || ''}|${raw.archived ? 1 : 0}|${raw.artifactKind || ''}|${raw.artifactWordCount ?? ''}|${raw.artifactMarkdown?.length ?? 0}|${raw.checklist?.length ?? 0}|${raw.title || ''}|${raw.summary || ''}|${extraChannel || raw.sessionChannel || ''}`;
+      const hit = this.#peerPublicDossierCache.get(raw.id);
+      if (hit && hit.key === key) return hit.value;
+      const value = publicDossier({ ...this.#withPrivateDraft(raw), ...(extraChannel ? { sessionChannel: extraChannel } : {}), messages: [] });
+      if (this.#peerPublicDossierCache.size > 800) this.#peerPublicDossierCache.clear();
+      this.#peerPublicDossierCache.set(raw.id, { key, value });
+      return value;
+    };
     const byId = new Map();
     for (const item of native) {
       if (!visible(item)) continue;
-      byId.set(item.id, publicDossier({ ...this.#withPrivateDraft(item), messages: [] }));
+      byId.set(item.id, projectFast(item));
     }
     for (const item of this.state.dossiers) {
-      if (!visible(item) || byId.has(item.id)) continue;
-      byId.set(item.id, publicDossier({ ...this.#withPrivateDraft(item), sessionChannel: 'mobile', messages: [] }));
+      if (!visible(item) || item.privacyScope === 'google_isolated' || byId.has(item.id)) continue;
+      byId.set(item.id, projectFast(item, 'mobile'));
     }
     if (!localOnly && this.peerMesh?.hasPeers?.()) {
       for (const peerItem of this.peerMesh.getMergedPeerDossiers()) {
@@ -1750,6 +1798,9 @@ export class DotBridgeStore extends EventEmitter {
       }
     }
     const sessions = [...byId.values()].sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+    if (usePeerProjectionCache) {
+      return { ok: true, totalCount: sessions.length, sessions };
+    }
     return cleanPublicValue({ ok: true, totalCount: sessions.length, sessions });
   }
 
@@ -1776,9 +1827,19 @@ export class DotBridgeStore extends EventEmitter {
   }
 
   canUseSessionInModel(id) {
+    if (typeof id !== 'string' || !id) return false;
+    if (this.connectorLedger.isProtectedSession(id)) return false;
+    const memDossier = this.state.dossiers.find((item) => item.id === id);
+    if (memDossier) {
+      return memDossier.privacyScope !== 'google_isolated'
+        && !GOOGLE_PULSE_SOURCES.has(memDossier.prebakeTrigger?.source);
+    }
+    if (typeof this.sessionAdapter.readSessionPrebakeSource === 'function') {
+      const source = this.sessionAdapter.readSessionPrebakeSource(id);
+      return !GOOGLE_PULSE_SOURCES.has(source);
+    }
     const source = this.#readSession(id)?.prebakeTrigger?.source;
-    return !GOOGLE_PULSE_SOURCES.has(source)
-      && !this.connectorLedger.isProtectedSession(id);
+    return !GOOGLE_PULSE_SOURCES.has(source);
   }
 
   getCompactHistory(id) {
@@ -2036,13 +2097,21 @@ export class DotBridgeStore extends EventEmitter {
       : (fileName ? fileName.replace(/\.[^.]+$/, '') : '');
     if (!fileName && !candidateId) return false;
 
+    const isProtectedSessionFast = this.connectorLedger.compileProtectedSessionCheck?.()
+      ?? ((sid) => this.connectorLedger.isProtectedSession(sid));
+    const isSessionAllowed = (sid) => {
+      if (!sid) return true;
+      if (isProtectedSessionFast(sid)) return false;
+      return this.canUseSessionInModel(sid);
+    };
+
     if (fileName) {
       const meta = readAttachmentSidecarMeta(this.stateDir, fileName);
       if (meta) {
         if (meta.privacyScope === 'google_isolated' || /google_isolated/iu.test(`${meta.sourceTag || ''} ${meta.displayName || ''}`)) {
           return true;
         }
-        if (meta.sessionId && !this.canUseSessionInModel(meta.sessionId)) {
+        if (meta.sessionId && !isSessionAllowed(meta.sessionId)) {
           return true;
         }
       }
@@ -2062,7 +2131,7 @@ export class DotBridgeStore extends EventEmitter {
         return true;
       }
       const linkedSid = msg.briefCard?.dossierId || msg.dossierId || null;
-      if (linkedSid && !this.canUseSessionInModel(linkedSid)) {
+      if (linkedSid && !isSessionAllowed(linkedSid)) {
         return true;
       }
     }
@@ -2071,7 +2140,7 @@ export class DotBridgeStore extends EventEmitter {
       if (!sess) return false;
       const isTainted = sess.privacyScope === 'google_isolated'
         || GOOGLE_PULSE_SOURCES.has(sess.prebakeTrigger?.source)
-        || (sess.id && !this.canUseSessionInModel(sess.id));
+        || (sess.id && !isSessionAllowed(sess.id));
       if (!isTainted) return false;
       if (Array.isArray(sess.attachments) && sess.attachments.some(matchesAttachmentRef)) return true;
       for (const m of sess.messages || []) {
@@ -2095,12 +2164,119 @@ export class DotBridgeStore extends EventEmitter {
       if (!s?.id) continue;
       const isTainted = s.privacyScope === 'google_isolated'
         || GOOGLE_PULSE_SOURCES.has(s.prebakeTrigger?.source)
-        || !this.canUseSessionInModel(s.id);
+        || isProtectedSessionFast(s.id);
       if (!isTainted) continue;
       const full = this.sessionAdapter.readNativeSessionById?.(s.id, { butlerSessionId: this.state.butlerSessionId }) || s;
       if (checkSessionMessages(full)) return true;
     }
     return false;
+  }
+
+  #createBatchAttachmentProtectionChecker({
+    isProtectedSessionFast = null,
+    isSessionAllowedFast = null,
+    coldReadBudgetMs = null,
+    preloadedNativeList = null,
+  } = {}) {
+    const isProtected = isProtectedSessionFast
+      ?? this.connectorLedger.compileProtectedSessionCheck?.()
+      ?? ((sid) => this.connectorLedger.isProtectedSession(sid));
+    const isAllowed = isSessionAllowedFast ?? ((sid) => !sid || (!isProtected(sid) && this.canUseSessionInModel(sid)));
+    const taintedFiles = new Set();
+    const taintedIds = new Set();
+    const taintedTextBlobs = [];
+
+    const recordTaintedAtt = (att) => {
+      if (!att || typeof att !== 'object') return;
+      const fn = this.#normalizeAttachmentFileName(att);
+      if (fn) {
+        taintedFiles.add(fn);
+        taintedIds.add(fn.replace(/\.[^.]+$/, ''));
+      }
+      if (typeof att.id === 'string' && att.id.trim()) taintedIds.add(att.id.trim());
+    };
+
+    for (const msg of this.state.messages || []) {
+      if (!msg || !Array.isArray(msg.attachments) || msg.attachments.length === 0) continue;
+      const linkedSid = msg.briefCard?.dossierId || msg.dossierId || null;
+      const msgTainted = msg.privacyScope === 'google_isolated'
+        || GOOGLE_PULSE_SOURCES.has(msg.proactiveSource)
+        || (linkedSid && !isAllowed(linkedSid));
+      if (msgTainted) {
+        for (const att of msg.attachments) recordTaintedAtt(att);
+      }
+    }
+
+    const indexTaintedSession = (sess) => {
+      if (!sess) return;
+      for (const att of sess.attachments || []) recordTaintedAtt(att);
+      for (const m of sess.messages || []) {
+        for (const att of m?.attachments || []) recordTaintedAtt(att);
+        if (typeof m?.text === 'string' && m.text) taintedTextBlobs.push(m.text);
+      }
+      if (typeof sess.artifactMarkdown === 'string' && sess.artifactMarkdown) {
+        taintedTextBlobs.push(sess.artifactMarkdown);
+      }
+    };
+
+    for (const d of this.state.dossiers || []) {
+      if (!d) continue;
+      const tainted = d.privacyScope === 'google_isolated'
+        || GOOGLE_PULSE_SOURCES.has(d.prebakeTrigger?.source)
+        || (d.id && !isAllowed(d.id));
+      if (tainted) indexTaintedSession(d);
+    }
+
+    const nativeList = preloadedNativeList ?? (
+      this.sessionAdapter.readAllNativeSessions?.({
+        butlerSessionId: this.state.butlerSessionId || null,
+        includeMessages: false,
+        coldReadBudgetMs,
+      }) ?? this.sessionAdapter.readDossiers()
+    );
+    for (const s of nativeList || []) {
+      if (!s?.id) continue;
+      const tainted = s.privacyScope === 'google_isolated'
+        || GOOGLE_PULSE_SOURCES.has(s.prebakeTrigger?.source)
+        || isProtected(s.id);
+      if (!tainted) continue;
+      const full = this.sessionAdapter.readNativeSessionById?.(s.id, { butlerSessionId: this.state.butlerSessionId }) || s;
+      indexTaintedSession(full);
+    }
+
+    const memoByFile = new Map();
+    return (rawInput) => {
+      const rawStr = typeof rawInput === 'object'
+        ? `${rawInput?.fileName || ''} ${rawInput?.previewUrl || ''} ${rawInput?.id || ''} ${rawInput?.sourceTag || ''}`
+        : String(rawInput || '');
+      if (/google_isolated/iu.test(rawStr)) return true;
+      const fileName = this.#normalizeAttachmentFileName(rawInput);
+      const candidateId = !fileName && typeof rawInput === 'string' && /^att-[A-Za-z0-9_-]{6,80}$/i.test(rawInput.trim())
+        ? rawInput.trim()
+        : (fileName ? fileName.replace(/\.[^.]+$/, '') : '');
+      if (!fileName && !candidateId) return false;
+      const memoKey = `${fileName || ''}|${candidateId || ''}`;
+      if (memoByFile.has(memoKey)) return memoByFile.get(memoKey);
+
+      let blocked = false;
+      if ((fileName && taintedFiles.has(fileName)) || (candidateId && taintedIds.has(candidateId))) {
+        blocked = true;
+      } else if (fileName) {
+        const meta = readAttachmentSidecarMeta(this.stateDir, fileName);
+        if (meta) {
+          if (meta.privacyScope === 'google_isolated'
+              || /google_isolated/iu.test(`${meta.sourceTag || ''} ${meta.displayName || ''}`)
+              || (meta.sessionId && !isAllowed(meta.sessionId))) {
+            blocked = true;
+          }
+        }
+        if (!blocked && taintedTextBlobs.length > 0) {
+          blocked = taintedTextBlobs.some((txt) => txt.includes(fileName));
+        }
+      }
+      memoByFile.set(memoKey, blocked);
+      return blocked;
+    };
   }
 
   isKnownLocalOrMirroredAttachment(rawFileName) {
@@ -2118,13 +2294,20 @@ export class DotBridgeStore extends EventEmitter {
     return false;
   }
 
-  listReplicableAttachments({ nowMs = Date.now(), recentWindowMs = 30 * 86_400_000 } = {}) {
+  listReplicableAttachments({
+    nowMs = Date.now(),
+    recentWindowMs = 30 * 86_400_000,
+    isAttProtected = null,
+    isSessionAllowed = null,
+  } = {}) {
     const eligibleByFile = new Map();
     const knownByFile = new Map();
+    const checkAttProtected = isAttProtected ?? this.#createBatchAttachmentProtectionChecker();
+    const checkSessionAllowed = isSessionAllowed ?? ((sid) => this.canUseSessionInModel(sid));
 
     const registerCandidate = (att, { inLibrary = false, createdAtHint = null, forceEligibleMaxBytes = null } = {}) => {
       const fileName = this.#normalizeAttachmentFileName(att);
-      if (!fileName || this.isAttachmentGoogleProtected(fileName)) return;
+      if (!fileName || checkAttProtected(fileName)) return;
       const resolved = resolveAttachmentForStreaming(this.stateDir, fileName);
       const sidecar = readAttachmentSidecarMeta(this.stateDir, fileName);
       const kind = String(resolved?.kind || sidecar?.kind || att?.kind || 'file').toLowerCase();
@@ -2176,7 +2359,7 @@ export class DotBridgeStore extends EventEmitter {
 
     // Rule (a): ALL non-protected libraryStore items (<=20MB regardless of age, or starred videos <= MAX_UPLOAD_ATTACHMENT_BYTES)
     for (const item of this.libraryStore.listRawItems()) {
-      if (this.#isLibraryItemGoogleProtected(item)) continue;
+      if (this.#isLibraryItemGoogleProtected(item, { isAttProtected: checkAttProtected, isSessionAllowed: checkSessionAllowed })) continue;
       const itemCreated = item.updatedAt || item.savedAt || null;
       if (item.primaryAttachment) {
         registerCandidate(item.primaryAttachment, { inLibrary: true, createdAtHint: itemCreated });
@@ -2195,7 +2378,7 @@ export class DotBridgeStore extends EventEmitter {
     for (const msg of this.state.messages || []) {
       if (!msg || msg.privacyScope === 'google_isolated' || GOOGLE_PULSE_SOURCES.has(msg.proactiveSource)) continue;
       const linkedSid = msg.briefCard?.dossierId || msg.dossierId || null;
-      if (linkedSid && !this.canUseSessionInModel(linkedSid)) continue;
+      if (linkedSid && !checkSessionAllowed(linkedSid)) continue;
       for (const att of msg.attachments || []) {
         registerCandidate(att, { inLibrary: false, createdAtHint: msg.createdAt || null });
       }
@@ -2288,26 +2471,28 @@ export class DotBridgeStore extends EventEmitter {
     };
   }
 
-  #isLibraryItemGoogleProtected(item) {
+  #isLibraryItemGoogleProtected(item, { isAttProtected = null, isSessionAllowed = null } = {}) {
     if (!item || typeof item !== 'object') return true;
     if (item.privacyScope === 'google_isolated') return true;
     if (/google_isolated/iu.test(`${item.id || ''} ${item.title || ''} ${item.projectTag || ''} ${item.sourceTitle || ''}`)) {
       return true;
     }
+    const checkAtt = isAttProtected ?? ((att) => this.isAttachmentGoogleProtected(att));
+    const checkSess = isSessionAllowed ?? ((sid) => this.canUseSessionInModel(sid));
     if (item.sourceMessageId) {
       const msg = (this.state.messages || []).find((m) => m?.id === item.sourceMessageId);
       if (msg && (msg.privacyScope === 'google_isolated' || GOOGLE_PULSE_SOURCES.has(msg.proactiveSource))) {
         return true;
       }
       const linkedSid = msg?.briefCard?.dossierId || msg?.dossierId || null;
-      if (linkedSid && !this.canUseSessionInModel(linkedSid)) return true;
+      if (linkedSid && !checkSess(linkedSid)) return true;
     }
-    if (item.primaryAttachment && this.isAttachmentGoogleProtected(item.primaryAttachment)) return true;
+    if (item.primaryAttachment && checkAtt(item.primaryAttachment)) return true;
     for (const att of item.attachments || []) {
-      if (this.isAttachmentGoogleProtected(att)) return true;
+      if (checkAtt(att)) return true;
     }
     for (const ver of item.versions || []) {
-      if (ver?.attachment && this.isAttachmentGoogleProtected(ver.attachment)) return true;
+      if (ver?.attachment && checkAtt(ver.attachment)) return true;
     }
     return false;
   }
@@ -8640,37 +8825,164 @@ export class DotBridgeStore extends EventEmitter {
     return 0;
   }
 
-  exportLocalPeerBundle({ sinceDays = 7, extraHandoffs = [] } = {}) {
+  exportLocalPeerBundle({ sinceDays = 7, extraHandoffs = [], coldReadBudgetMs = 25 } = {}) {
+    const exportStartMs = performance.now();
     const workspaces = this.listAuthorizedWorkspaces({ localOnly: true })
       .filter((w) => w && !/google_isolated/iu.test(`${w.id} ${w.title}`));
-    const allSafeLocalSessions = this.listAllSessions({ localOnly: true }).sessions
-      .filter(
-        (d) => d
-          && d.privacyScope !== 'google_isolated'
-          && !/^dot-butler-/i.test(d.id)
-          && this.canUseSessionInModel(d.id),
-      );
+
+    const isProtectedSessionFast = this.connectorLedger.compileProtectedSessionCheck?.()
+      ?? ((sid) => this.connectorLedger.isProtectedSession(sid));
+    const memDossierById = new Map((this.state.dossiers || []).filter((d) => d?.id).map((d) => [d.id, d]));
+    const sessionAllowedMemo = new Map();
+    let isSessionAllowedFast = (sid, sessionHint = null) => {
+      if (typeof sid !== 'string' || !sid) return true;
+      if (sessionAllowedMemo.has(sid)) return sessionAllowedMemo.get(sid);
+      let allowed = true;
+      const memDos = memDossierById.get(sid);
+      if (isProtectedSessionFast(sid)) {
+        allowed = false;
+      } else if (memDos && (memDos.privacyScope === 'google_isolated' || GOOGLE_PULSE_SOURCES.has(memDos.prebakeTrigger?.source))) {
+        allowed = false;
+      } else if (sessionHint && (sessionHint.privacyScope === 'google_isolated' || GOOGLE_PULSE_SOURCES.has(sessionHint.prebakeTrigger?.source))) {
+        allowed = false;
+      } else if (!sessionHint && !memDos) {
+        allowed = this.canUseSessionInModel(sid);
+      }
+      sessionAllowedMemo.set(sid, allowed);
+      return allowed;
+    };
+
+    const coldReadOut = { deferred: false };
+    const rawNativeOut = { list: null };
+    const listedAllLocal = this.listAllSessions({
+      localOnly: true,
+      coldReadBudgetMs,
+      coldReadOut,
+      usePeerProjectionCache: true,
+      rawNativeOut,
+    }).sessions;
+    if (!coldReadOut.deferred && Array.isArray(rawNativeOut.list)) {
+      const nativeById = new Map(rawNativeOut.list.filter((s) => s?.id).map((s) => [s.id, s]));
+      for (const [sid, s] of nativeById.entries()) {
+        if (!sessionAllowedMemo.has(sid)) {
+          sessionAllowedMemo.set(
+            sid,
+            !isProtectedSessionFast(sid)
+              && s.privacyScope !== 'google_isolated'
+              && !GOOGLE_PULSE_SOURCES.has(s.prebakeTrigger?.source),
+          );
+        }
+      }
+      const prevFn = isSessionAllowedFast;
+      isSessionAllowedFast = (sid, hint = null) => {
+        if (typeof sid !== 'string' || !sid) return true;
+        if (sessionAllowedMemo.has(sid)) return sessionAllowedMemo.get(sid);
+        if (!memDossierById.has(sid) && !nativeById.has(sid)) {
+          const ok = !isProtectedSessionFast(sid);
+          sessionAllowedMemo.set(sid, ok);
+          return ok;
+        }
+        return prevFn(sid, hint);
+      };
+    }
+    const allSafeLocalSessions = listedAllLocal.filter(
+      (d) => d
+        && d.privacyScope !== 'google_isolated'
+        && !/^dot-butler-/i.test(d.id)
+        && isSessionAllowedFast(d.id, d),
+    );
+
+    if (this.#peerSessionExportCache.size > 600) {
+      const keepIds = new Set(allSafeLocalSessions.map((d) => d.id));
+      for (const key of this.#peerSessionExportCache.keys()) {
+        if (!keepIds.has(key)) this.#peerSessionExportCache.delete(key);
+      }
+    }
+
+    const isDocCandidate = (d) => Boolean(
+      d.artifactKind === 'doc' || d.hasDeliverable || d.realMarkdown || d.artifactMarkdown,
+    );
+    const TOP_RECENT_WITH_MESSAGES = 36;
+    const MAX_COLD_SESSION_READS = 24;
+    const COLD_SESSION_DEADLINE_MS = exportStartMs + 55;
+    let coldSessionReads = 0;
+    let deferredColdSessionReads = false;
+
+    const resolvePeerSessionCached = (d, { needMessages = false, needDoc = false } = {}) => {
+      if (!needMessages && !needDoc) {
+        return { messages12: [], fullDossier: d };
+      }
+      if (!needMessages && needDoc && (d.realMarkdown || d.artifactMarkdown)) {
+        return { messages12: [], fullDossier: d };
+      }
+      const versionKey = `${d.updatedAt || ''}|${d.artifactKind || ''}|${d.artifactWordCount ?? ''}|${d.status || ''}`;
+      const cached = this.#peerSessionExportCache.get(d.id);
+      if (cached && cached.versionKey === versionKey) {
+        return cached;
+      }
+      if (coldSessionReads >= MAX_COLD_SESSION_READS || (coldSessionReads >= 4 && performance.now() >= COLD_SESSION_DEADLINE_MS)) {
+        deferredColdSessionReads = true;
+        return { messages12: [], fullDossier: d };
+      }
+      coldSessionReads += 1;
+      const full = this.getSession(d.id, { localOnly: true });
+      const messages12 = (full?.messages || [])
+        .filter((m) => m && m.privacyScope !== 'google_isolated')
+        .slice(-12);
+      const fullDossier = full?.dossier ? { ...d, ...full.dossier } : d;
+      const entry = {
+        updatedAt: d.updatedAt,
+        artifactKind: d.artifactKind,
+        versionKey,
+        messages12,
+        fullDossier,
+      };
+      this.#peerSessionExportCache.set(d.id, entry);
+      return entry;
+    };
+
+    // Prioritize deliverable/doc sessions first so outputs never miss markdown, never calling getSession() on historical non-doc sessions!
+    const fullSessionsForOutputs = [];
+    for (const d of allSafeLocalSessions) {
+      if (!isDocCandidate(d)) continue;
+      const { fullDossier } = resolvePeerSessionCached(d, { needMessages: false, needDoc: true });
+      fullSessionsForOutputs.push(fullDossier);
+    }
+
     const localSessions = allSafeLocalSessions
       .slice(0, 120)
-      .map((d) => {
-        const full = this.getSession(d.id, { localOnly: true });
+      .map((d, idx) => {
+        const needMessages = idx < TOP_RECENT_WITH_MESSAGES;
+        const needDoc = isDocCandidate(d);
+        if (!needMessages && !needDoc) {
+          return { ...d, messages: [] };
+        }
+        const { messages12, fullDossier } = resolvePeerSessionCached(d, { needMessages, needDoc });
         return {
-          ...d,
-          messages: (full?.messages || [])
-            .filter((m) => m && m.privacyScope !== 'google_isolated')
-            .slice(-12),
+          ...(needDoc ? fullDossier : d),
+          messages: needMessages ? messages12 : [],
         };
       });
-    const fullSessionsForOutputs = allSafeLocalSessions.map((d) => {
-      if (d.realMarkdown || d.artifactMarkdown) return d;
-      const full = this.getSession(d.id, { localOnly: true });
-      return full?.dossier ? { ...d, ...full.dossier } : d;
+
+    if (coldReadOut.deferred || deferredColdSessionReads) {
+      void this.warmReadCacheAsync().then((res) => {
+        if (res?.warmed) this.peerMesh?.scheduleOutboundPush?.();
+      }).catch(() => {});
+      this.peerMesh?.scheduleOutboundPush?.();
+    }
+
+    const isAttProtected = this.#createBatchAttachmentProtectionChecker({
+      isProtectedSessionFast,
+      isSessionAllowedFast,
+      coldReadBudgetMs,
+      preloadedNativeList: rawNativeOut.list,
     });
+
     const safeMessages = this.state.messages.filter((m) => {
       if (!m || m.privacyScope === 'google_isolated' || GOOGLE_PULSE_SOURCES.has(m.proactiveSource)) return false;
       const linkedDossierId = m.briefCard?.dossierId || m.dossierId || null;
-      if (linkedDossierId && !this.canUseSessionInModel(linkedDossierId)) return false;
-      if (Array.isArray(m.attachments) && m.attachments.some((att) => this.isAttachmentGoogleProtected(att))) return false;
+      if (linkedDossierId && !isSessionAllowedFast(linkedDossierId)) return false;
+      if (Array.isArray(m.attachments) && m.attachments.some((att) => isAttProtected(att))) return false;
       return true;
     });
     const safeSoloDocuments = list(this.state.soloDocuments)
@@ -8687,45 +8999,114 @@ export class DotBridgeStore extends EventEmitter {
       .filter((doc) => doc.id && doc.markdown.trim());
     const wikiPages = this.entityWiki.listPages()
       .filter((p) => p && !String(p.key || '').includes('google_isolated'));
-    const outputList = buildOutputArchive({
-      dossiers: fullSessionsForOutputs,
-      messages: safeMessages,
-      wikiPages,
-      soloDocuments: safeSoloDocuments,
-      limit: 1000,
-    }).map((item) => {
-      const detail = findOutputDetail({
-        outputId: item.id,
+
+    const outputCacheKey = [
+      fullSessionsForOutputs.map((d) => `${d.id}:${d.updatedAt || ''}:${d.artifactWordCount ?? ''}`).join(','),
+      `${safeMessages.length}:${safeMessages.at(-1)?.id || ''}:${safeMessages.at(-1)?.createdAt || ''}`,
+      wikiPages.map((p) => `${p.key}:${p.updatedAt || ''}`).join(','),
+      safeSoloDocuments.map((s) => `${s.id}:${s.updatedAt || ''}:${s.markdown.length}`).join(','),
+    ].join('||');
+    let outputList;
+    if (this.#peerOutputListCache && this.#peerOutputListCache.key === outputCacheKey) {
+      outputList = this.#peerOutputListCache.items;
+    } else {
+      outputList = buildOutputArchive({
         dossiers: fullSessionsForOutputs,
         messages: safeMessages,
         wikiPages,
         soloDocuments: safeSoloDocuments,
-      });
-      return detail?.markdown ? { ...item, markdown: String(detail.markdown).slice(0, 65_536) } : item;
-    });
+        limit: 1000,
+        includeMarkdown: true,
+      }).map((item) => (
+        item.markdown ? { ...item, markdown: String(item.markdown).slice(0, 65_536) } : item
+      ));
+      this.#peerOutputListCache = { key: outputCacheKey, items: outputList };
+    }
+
     const rawHandoffs = this.#readLocalHandoffs({ limit: 120, sinceDays });
-    const directCodex = readCodexDirectSessions({
-      codexHome: this.codexHome,
-      sinceDays,
-      cache: this.#codexRolloutCache,
-    });
+    const nowCodexMs = Date.now();
+    let directCodex;
+    if (
+      this.#peerDirectCodexCache &&
+      this.#peerDirectCodexCache.codexHome === this.codexHome &&
+      this.#peerDirectCodexCache.sinceDays === sinceDays &&
+      nowCodexMs - this.#peerDirectCodexCache.atMs < 2_000
+    ) {
+      directCodex = this.#peerDirectCodexCache.items;
+    } else {
+      directCodex = readCodexDirectSessions({
+        codexHome: this.codexHome,
+        sinceDays,
+        cache: this.#codexRolloutCache,
+      });
+      this.#peerDirectCodexCache = {
+        codexHome: this.codexHome,
+        sinceDays,
+        atMs: nowCodexMs,
+        items: directCodex,
+      };
+    }
     const handoffs = [...mergeDirectCodexSessions(rawHandoffs, directCodex), ...extraHandoffs]
       .filter(
         (h) => h
           && h.privacyScope !== 'google_isolated'
           && !/google_isolated/iu.test(`${h.workspace || ''} ${h.title || ''}`)
-          && (!h.sessionId || !this.connectorLedger.isProtectedSession(h.sessionId)),
+          && (!h.sessionId || !isProtectedSessionFast(h.sessionId)),
       );
+    let connectorsCache = null;
+    const isSourceConnectorEnabled = (sourceKind) => {
+      if (!['workspace', 'flomo'].includes(sourceKind)) return true;
+      if (!connectorsCache) connectorsCache = this.getConnectors().connectors;
+      const cid = sourceKind === 'workspace' ? 'workspace_grants' : 'flomo';
+      return connectorsCache.some((c) => c.id === cid && c.enabled);
+    };
     const stage4Items = this.#stage4Memory().items
-      .filter(
-        (item) => item
-          && this.#canUseMemorySource(item)
-          && !/google_isolated/iu.test(`${item.provenance || ''} ${item.text || ''}`),
-      );
+      .filter((item) => {
+        if (!item || item.quotedInVerified !== true) return false;
+        if (/google_isolated/iu.test(`${item.provenance || ''} ${item.text || ''}`)) return false;
+        if (typeof item.quoteSource === 'string' && item.quoteSource.trim()) {
+          const rawSrc = item.quoteSource.trim();
+          const cleanSrc = rawSrc.replace(/^(?:session|dossier|chat):/i, '');
+          if (isProtectedSessionFast(rawSrc) || isProtectedSessionFast(cleanSrc) || !isSessionAllowedFast(cleanSrc)) {
+            return false;
+          }
+        }
+        return isSourceConnectorEnabled(item.sourceKind);
+      });
     const portableLibrary = this.libraryStore.exportPortableLibrary({
-      isProtectedItem: (item) => this.#isLibraryItemGoogleProtected(item),
+      isProtectedItem: (item) => this.#isLibraryItemGoogleProtected(item, {
+        isAttProtected,
+        isSessionAllowed: isSessionAllowedFast,
+      }),
     });
-    const { eligibleAttachments, knownAttachments } = this.listReplicableAttachments();
+
+    const attDir = this.#attachmentsDir();
+    const attDirStat = readOptional(() => fs.statSync(attDir));
+    const giPath = this.dshHome ? path.join(path.resolve(this.dshHome), 'storages', 'project_companion_google_isolation.json') : null;
+    const giStat = giPath ? readOptional(() => fs.statSync(giPath)) : null;
+    const attCacheKey = [
+      attDirStat ? `${attDirStat.mtimeMs}:${attDirStat.ctimeMs}` : 'no-att-dir',
+      giStat ? `${giStat.mtimeMs}:${giStat.size}` : 'no-gi',
+      `${portableLibrary.items.length}:${portableLibrary.items[0]?.updatedAt || ''}`,
+      `${safeMessages.length}:${safeMessages.at(-1)?.id || ''}`,
+      `${(this.state.dossiers || []).length}:${(this.state.dossiers || []).at(-1)?.id || ''}`,
+      String(Math.floor(Date.now() / 60_000)),
+    ].join('|');
+    let eligibleAttachments;
+    let knownAttachments;
+    if (this.#peerReplicableAttCache && this.#peerReplicableAttCache.key === attCacheKey) {
+      ({ eligibleAttachments, knownAttachments } = this.#peerReplicableAttCache.value);
+    } else {
+      ({ eligibleAttachments, knownAttachments } = this.listReplicableAttachments({
+        isAttProtected,
+        isSessionAllowed: isSessionAllowedFast,
+      }));
+      this.#peerReplicableAttCache = {
+        key: attCacheKey,
+        value: { eligibleAttachments, knownAttachments },
+      };
+    }
+
     const portableContext = {
       messages: safeMessages
         .filter((m) => m.role === 'user' || m.role === 'assistant')
@@ -8748,7 +9129,7 @@ export class DotBridgeStore extends EventEmitter {
       pendingInputs: list(this.desktopPendingInputs).filter(
         (p) => p
           && p.privacyScope !== 'google_isolated'
-          && (!p.sessionId || this.canUseSessionInModel(p.sessionId)),
+          && (!p.sessionId || isSessionAllowedFast(p.sessionId)),
       ),
       handoffs,
       portableContext,

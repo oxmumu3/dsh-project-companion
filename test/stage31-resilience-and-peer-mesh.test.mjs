@@ -911,3 +911,268 @@ test('Stage 31.3: Desktop MuseConnectionsView folded Advanced section & createMu
   assert.equal(pinGen.ok, true);
   assert.match(pinGen.peerPin.pin, /^\d{6}$/);
 });
+
+test('Stage 31.5: Instant exchangePin, 12s cold exportLocalPeerBundle non-blocking pairPeer (<3s) + immediate push mirror, TimeoutError distinction & bounded session export cache', async (t) => {
+  const root = makeTempDir('dot-s31-cold-pair-');
+  const miniState = path.join(root, 'mini-state');
+  const miniDsh = path.join(root, 'mini-dsh');
+  const mbpState = path.join(root, 'mbp-state');
+  const mbpDsh = path.join(root, 'mbp-dsh');
+  const mbpMemory = path.join(root, 'mbp-dot-memory');
+  const mbpWorkspace = path.join(root, 'cold-workstation');
+  for (const dir of [miniState, miniDsh, mbpState, mbpDsh, path.join(mbpMemory, 'handoffs'), mbpWorkspace]) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+  writeWorkspaceGrant(mbpDsh, mbpWorkspace, 'cold-workstation');
+
+  // 1. Verify exportLocalPeerBundle bounded getSession() cap (<=24 cold, 0 warm, never scans 160 historical non-doc sessions)
+  const mbpSrv = createDotMobileServer({
+    stateDir: mbpState,
+    dshHome: mbpDsh,
+    dotMemoryHome: mbpMemory,
+    port: 0,
+    enableBonjour: false,
+    enableTunnel: false,
+    enableRendezvous: false,
+    enableNotifications: false,
+    peerOptions: {
+      pushDebounceMs: 60_000,
+      syncIntervalMs: 60_000,
+    },
+    modelStep: async () => ({ role: 'assistant', content: '冷启动配对验证回复' }),
+  });
+  const miniSrv = createDotMobileServer({
+    stateDir: miniState,
+    dshHome: miniDsh,
+    port: 0,
+    enableBonjour: false,
+    enableTunnel: false,
+    enableRendezvous: false,
+    enableNotifications: false,
+    peerOptions: {
+      pushDebounceMs: 60_000,
+      syncIntervalMs: 60_000,
+    },
+  });
+
+  const mbpStarted = await mbpSrv.start({ host: '127.0.0.1' });
+  const miniStarted = await miniSrv.start({ host: '127.0.0.1' });
+  t.after(async () => {
+    try { await miniSrv.stop(); } catch {}
+    try { await mbpSrv.stop(); } catch {}
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const mbpBase = `http://127.0.0.1:${mbpStarted.port}`;
+  const mbpAuth = { Authorization: `Bearer ${mbpStarted.config.bearerToken}`, 'Content-Type': 'application/json' };
+  const miniBase = `http://127.0.0.1:${miniStarted.port}`;
+  const miniAuth = { Authorization: `Bearer ${miniStarted.config.bearerToken}`, 'Content-Type': 'application/json' };
+
+  const baseNow = Date.now();
+  for (let i = 0; i < 160; i += 1) {
+    mbpSrv.store.state.dossiers.push({
+      id: `dos-hist-${String(i).padStart(3, '0')}`,
+      title: `历史普通会话 ${i}`,
+      summary: `非文档开发会话 ${i}`,
+      workspaceTitle: 'cold-workstation',
+      status: 'quiet',
+      artifactKind: 'none',
+      updatedAt: new Date(baseNow - (i + 10) * 60_000).toISOString(),
+      messages: [{ id: `m-h-${i}`, role: 'user', text: `历史提问 ${i}`, createdAt: new Date(baseNow - (i + 10) * 60_000).toISOString() }],
+    });
+  }
+  for (let d = 0; d < 3; d += 1) {
+    mbpSrv.store.state.dossiers.push({
+      id: `dos-doc-${d}`,
+      title: `核心交付文档 ${d}`,
+      summary: `完整交付成果 ${d}`,
+      workspaceTitle: 'cold-workstation',
+      status: 'done',
+      artifactKind: 'doc',
+      artifactMarkdown: `# 核心交付文档 ${d}\n完整正文内容不可丢失（段落 ${d}）。`,
+      artifactWordCount: 32,
+      updatedAt: new Date(baseNow - (200 + d) * 60_000).toISOString(),
+      messages: [{ id: `m-d-${d}`, role: 'assistant', text: `已生成文档 ${d}`, createdAt: new Date(baseNow - (200 + d) * 60_000).toISOString() }],
+    });
+  }
+
+  let getSessionCalls = [];
+  const origGetSession = mbpSrv.store.getSession.bind(mbpSrv.store);
+  mbpSrv.store.getSession = (id, opts) => {
+    getSessionCalls.push(id);
+    return origGetSession(id, opts);
+  };
+
+  const coldExport1 = mbpSrv.store.exportLocalPeerBundle({});
+  assert.ok(getSessionCalls.length <= 24, `cold export must cap getSession() reads <= 24, got ${getSessionCalls.length}`);
+  assert.equal(
+    getSessionCalls.some((id) => {
+      const m = id.match(/^dos-hist-(\d+)$/);
+      return m && Number(m[1]) >= 36;
+    }),
+    false,
+    'getSession() must NEVER be called on historical non-doc sessions beyond top 36',
+  );
+  assert.equal(
+    coldExport1.recentOutputs.filter((o) => o.id.startsWith('out-doc-dos-doc-')).length,
+    3,
+    'all 3 deliverable doc outputs must be exported with markdown in O(N)',
+  );
+  assert.ok(coldExport1.recentOutputs.find((o) => o.id === 'out-doc-dos-doc-0')?.markdown?.includes('核心交付文档 0'));
+
+  getSessionCalls = [];
+  mbpSrv.store.exportLocalPeerBundle({});
+  assert.ok(getSessionCalls.length <= 24, `second export fills remaining top-36 within cap, got ${getSessionCalls.length}`);
+
+  getSessionCalls = [];
+  mbpSrv.store.exportLocalPeerBundle({});
+  assert.equal(getSessionCalls.length, 0, 'warm exportLocalPeerBundle must hit #peerSessionExportCache with 0 getSession() calls');
+  mbpSrv.store.getSession = origGetSession;
+
+  // Seed chat, reminder, handoff & attachment on MBP before pairing
+  await fetch(`${mbpBase}/api/command`, {
+    method: 'POST',
+    headers: mbpAuth,
+    body: JSON.stringify({ text: '12秒冷缓存配对后应通过异步推送完整镜像到常驻机', clientRequestId: 'cold-12s-chat-1' }),
+  });
+  await fetch(`${mbpBase}/api/reminders`, {
+    method: 'POST',
+    headers: mbpAuth,
+    body: JSON.stringify({ action: 'add', text: '冷启动异步镜像提醒事项', timeLabel: '18:30' }),
+  });
+  const sampleMd = path.join(root, 'cold-mirror-note.md');
+  fs.writeFileSync(sampleMd, '# Cold Cache Attachment\nMirrored after 12s cold bundle scan.\n', 'utf8');
+  await execFileAsync(
+    process.execPath,
+    [DOT_SEND_BIN, 'article', sampleMd, '冷启动附件双端镜像', '--json'],
+    {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        DOT_BRIDGE_STATE_DIR: mbpState,
+        DOT_BRIDGE_PORT: String(mbpStarted.port),
+      },
+    },
+  );
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const coldCodexId = randomUUID();
+  fs.writeFileSync(
+    path.join(mbpMemory, 'handoffs', `${todayKey}.jsonl`),
+    `${JSON.stringify({
+      id: 'h-cold-cx-1',
+      ts: new Date().toISOString(),
+      agent: 'codex',
+      sessionId: coldCodexId,
+      workspace: 'cold-workstation',
+      status: 'running',
+      title: '1000条冷Codex会话扫描场景验证',
+      summary: '配对绝不超时阻塞',
+    })}\n`,
+  );
+
+  // 2. Verify TimeoutError vs peer_unreachable classification
+  const origPairFetch = globalThis.fetch;
+  const timeoutMeshRes = await (async () => {
+    const slowStub = http.createServer((_req, _res) => {
+      // Intentionally never respond
+    });
+    await new Promise((resolve) => slowStub.listen(0, '127.0.0.1', resolve));
+    const stubPort = slowStub.address().port;
+    try {
+      globalThis.fetch = async (url, init) => {
+        if (String(url).includes(`127.0.0.1:${stubPort}/api/peers/exchange`)) {
+          const err = new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+          throw err;
+        }
+        return origPairFetch(url, init);
+      };
+      return await miniSrv.store.peerMesh.pairPeer({
+        baseUrl: `http://127.0.0.1:${stubPort}`,
+        pin: '123456',
+      });
+    } finally {
+      globalThis.fetch = origPairFetch;
+      await new Promise((resolve) => slowStub.close(resolve));
+    }
+  })();
+  assert.equal(timeoutMeshRes.ok, false);
+  assert.equal(timeoutMeshRes.status, 504);
+  assert.equal(timeoutMeshRes.code, 'peer_timeout');
+  assert.match(timeoutMeshRes.error, /超时/);
+
+  const unreachableRes = await miniSrv.store.peerMesh.pairPeer({
+    baseUrl: 'http://127.0.0.1:1',
+    pin: '123456',
+  });
+  assert.equal(unreachableRes.ok, false);
+  assert.equal(unreachableRes.status, 502);
+  assert.equal(unreachableRes.code, 'peer_unreachable');
+
+  // 3. Simulate a 12s cold exportLocalPeerBundle during pairPeer():
+  //    pairPeer() MUST succeed in < 3s and receive full mirror + attachment binary via immediate follow-up push!
+  const origExport = mbpSrv.store.exportLocalPeerBundle.bind(mbpSrv.store);
+  let coldDelayCalls = 0;
+  mbpSrv.store.exportLocalPeerBundle = async (opts) => {
+    coldDelayCalls += 1;
+    if (coldDelayCalls === 1) {
+      await new Promise((resolve) => setTimeout(resolve, 12_000));
+    }
+    return origExport(opts);
+  };
+
+  const pinRes = await (await fetch(`${mbpBase}/api/peers/pin`, {
+    method: 'POST',
+    headers: mbpAuth,
+    body: JSON.stringify({ rotate: true }),
+  })).json();
+  assert.equal(pinRes.ok, true);
+
+  const tPair0 = performance.now();
+  const pairRes = await (await fetch(`${miniBase}/api/peers/pair`, {
+    method: 'POST',
+    headers: miniAuth,
+    body: JSON.stringify({
+      baseUrl: mbpBase,
+      pin: pinRes.pin,
+      label: '冷缓存 MacBook Pro',
+    }),
+  })).json();
+  const pairElapsedMs = performance.now() - tPair0;
+
+  assert.equal(pairRes.ok, true, `pairPeer must succeed even during 12s cold scan, got: ${JSON.stringify(pairRes)}`);
+  assert.ok(pairElapsedMs < 3_000, `pairPeer must complete in < 3000ms despite 12s cold scan, took ${Math.round(pairElapsedMs)}ms`);
+  assert.equal(pairRes.peer.online, true);
+  assert.ok(pairRes.peer.workspaces.includes('cold-workstation'));
+
+  // Wait for the single in-flight 12s cold scan to finish and land via the immediate post-exchange /api/peer-node/push
+  // (note: syncIntervalMs is 60_000ms, so ONLY the immediate post-exchange push can deliver within ~13.5s!)
+  let fullMirrorArrived = false;
+  let mirroredAttachmentUrl = null;
+  for (let i = 0; i < 65; i += 1) {
+    const [miniBoot, miniCross, miniOut] = await Promise.all([
+      (await fetch(`${miniBase}/api/bootstrap`, { headers: miniAuth })).json(),
+      (await fetch(`${miniBase}/api/cross-agent/sessions`, { headers: miniAuth })).json(),
+      (await fetch(`${miniBase}/api/outputs/archive`, { headers: miniAuth })).json(),
+    ]);
+    const msgs = miniBoot.snapshot?.messages || [];
+    const hasChat = msgs.some((m) => m.text?.includes('12秒冷缓存配对后应通过异步推送完整镜像到常驻机'));
+    const inboxMsg = msgs.find((m) => m.proactiveTitle === '冷启动附件双端镜像');
+    const attUrl = inboxMsg?.attachments?.[0]?.previewUrl || null;
+    const attOnDisk = attUrl ? fs.existsSync(path.join(miniState, 'attachments', path.basename(attUrl))) : false;
+    const hasRem = (miniBoot.snapshot?.reminders || []).some((r) => r.text === '冷启动异步镜像提醒事项');
+    const hasCodex = (miniCross.sessions || []).some((s) => s.id === `ext:codex:${coldCodexId}`);
+    const hasDoc = (miniOut.items || []).some((o) => o.id === 'out-doc-dos-doc-0');
+    if (hasChat && attOnDisk && hasRem && hasCodex && hasDoc) {
+      fullMirrorArrived = true;
+      mirroredAttachmentUrl = attUrl;
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 220));
+  }
+  assert.equal(fullMirrorArrived, true, 'Full portable mirror, outputs, handoffs, and attachment binary must arrive via immediate follow-up push right after 12s cold scan completes');
+  assert.equal(coldDelayCalls, 1, 'Coalesced activityPayloadInFlight must invoke cold 12s exportLocalPeerBundle only ONCE');
+
+  const dlAtt = await fetch(`${miniBase}${mirroredAttachmentUrl}`, { headers: miniAuth });
+  assert.equal(dlAtt.status, 200);
+  assert.match(await dlAtt.text(), /Mirrored after 12s cold bundle scan/);
+});

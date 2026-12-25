@@ -796,8 +796,10 @@ export function createPeerMesh({
   let stopped = false;
   let periodicTimer = null;
   let pushDebounceTimer = null;
+  let postExchangeSyncTimer = null;
   let storeListenerAttached = false;
   let syncInFlight = null;
+  let activityPayloadInFlight = null;
   let applyingMirrorOrMerge = false;
   let lastStandbyGcMs = 0;
   const binaryPullInFlight = new Set();
@@ -1236,56 +1238,66 @@ export function createPeerMesh({
   }
 
   async function buildLocalActivityPayload({ sinceDays = 7, goingOffline = false } = {}) {
-    const selfInfo = buildSelfPeerInfo();
-    const [attachedAg, qoder] = await Promise.all([
-      localLiveDesk ? localLiveDesk.attachedAg().catch(() => []) : Promise.resolve([]),
-      probeLocalQoderSessions(),
-    ]);
-    const agCfgLoaded = agConfig ? Boolean(readLocalServiceConfig(agConfig)) : false;
-    const exported = store.exportLocalPeerBundle({
-      sinceDays,
-      extraHandoffs: [...attachedAg, ...qoder.sessions],
-    });
-    const handoffs = exported.handoffs;
-    const countByAgent = (name) => {
-      const ids = new Set();
-      for (const h of handoffs) {
-        if (h.agent === name && h.sessionId) ids.add(h.sessionId);
-      }
-      return ids.size;
-    };
-    const agCount = countByAgent('antigravity');
-    const codexCount = countByAgent('codex');
-    const claudeCount = countByAgent('claude-code');
-    const codexConfigured = Boolean(store.codexHome && fs.existsSync(store.codexHome));
+    const canCoalesce = !goingOffline && Number(sinceDays) === 7;
+    if (canCoalesce && activityPayloadInFlight) return activityPayloadInFlight;
 
-    return {
-      peerId: state.instanceId,
-      deviceName: selfInfo.deviceName,
-      version,
-      ts: new Date().toISOString(),
-      goingOffline: Boolean(goingOffline),
-      directUrls: selfInfo.reachableUrls,
-      capabilities: {
-        liveAntigravity: Boolean(attachedAg.length > 0 || agCfgLoaded || localLiveDesk),
-        liveCodex: Boolean(codexConfigured || codexCount > 0),
-        qoderBridge: qoder.online,
-        nativeDshSessions: true,
-        readonlyWorkspaces: exported.workspaces.length > 0,
-      },
-      agents: {
-        antigravity: { online: Boolean(attachedAg.length > 0 || agCfgLoaded), sessionCount: agCount },
-        codex: { online: Boolean(codexConfigured || codexCount > 0), sessionCount: codexCount },
-        qoder: { online: qoder.online, ...(qoder.port ? { port: qoder.port } : {}), sessionCount: qoder.sessions.length },
-        claudeCode: { online: claudeCount > 0, sessionCount: claudeCount },
-      },
-      workspaces: exported.workspaces,
-      dossiers: exported.dossiers,
-      recentOutputs: exported.recentOutputs,
-      pendingInputs: exported.pendingInputs,
-      handoffs,
-      portableContext: exported.portableContext,
-    };
+    const run = (async () => {
+      const selfInfo = buildSelfPeerInfo();
+      const [attachedAg, qoder] = await Promise.all([
+        localLiveDesk ? localLiveDesk.attachedAg().catch(() => []) : Promise.resolve([]),
+        probeLocalQoderSessions(),
+      ]);
+      const agCfgLoaded = agConfig ? Boolean(readLocalServiceConfig(agConfig)) : false;
+      const exported = await store.exportLocalPeerBundle({
+        sinceDays,
+        extraHandoffs: [...attachedAg, ...qoder.sessions],
+      });
+      const handoffs = exported.handoffs;
+      const countByAgent = (name) => {
+        const ids = new Set();
+        for (const h of handoffs) {
+          if (h.agent === name && h.sessionId) ids.add(h.sessionId);
+        }
+        return ids.size;
+      };
+      const agCount = countByAgent('antigravity');
+      const codexCount = countByAgent('codex');
+      const claudeCount = countByAgent('claude-code');
+      const codexConfigured = Boolean(store.codexHome && fs.existsSync(store.codexHome));
+
+      return {
+        peerId: state.instanceId,
+        deviceName: selfInfo.deviceName,
+        version,
+        ts: new Date().toISOString(),
+        goingOffline: Boolean(goingOffline),
+        directUrls: selfInfo.reachableUrls,
+        capabilities: {
+          liveAntigravity: Boolean(attachedAg.length > 0 || agCfgLoaded || localLiveDesk),
+          liveCodex: Boolean(codexConfigured || codexCount > 0),
+          qoderBridge: qoder.online,
+          nativeDshSessions: true,
+          readonlyWorkspaces: exported.workspaces.length > 0,
+        },
+        agents: {
+          antigravity: { online: Boolean(attachedAg.length > 0 || agCfgLoaded), sessionCount: agCount },
+          codex: { online: Boolean(codexConfigured || codexCount > 0), sessionCount: codexCount },
+          qoder: { online: qoder.online, ...(qoder.port ? { port: qoder.port } : {}), sessionCount: qoder.sessions.length },
+          claudeCode: { online: claudeCount > 0, sessionCount: claudeCount },
+        },
+        workspaces: exported.workspaces,
+        dossiers: exported.dossiers,
+        recentOutputs: exported.recentOutputs,
+        pendingInputs: exported.pendingInputs,
+        handoffs,
+        portableContext: exported.portableContext,
+      };
+    })().finally(() => {
+      if (activityPayloadInFlight === run) activityPayloadInFlight = null;
+    });
+
+    if (canCoalesce) activityPayloadInFlight = run;
+    return run;
   }
 
   async function signedFetchJson(candidateUrls, pathname, {
@@ -2046,13 +2058,44 @@ export function createPeerMesh({
     };
     persist();
     ensureBackgroundLoops();
-    const initialSync = await buildLocalActivityPayload();
+    const selfPeerInfo = buildSelfPeerInfo();
+    const lightWorkspaces = (store?.listAuthorizedWorkspaces?.({ localOnly: true }) || [])
+      .filter((w) => w && !containsGoogleIsolated(w));
+    const initialSync = {
+      peerId: state.instanceId,
+      deviceName: selfPeerInfo.deviceName,
+      version,
+      ts: new Date(now).toISOString(),
+      goingOffline: false,
+      directUrls: selfPeerInfo.reachableUrls,
+      workspaces: lightWorkspaces,
+      dossiers: [],
+      recentOutputs: [],
+      pendingInputs: [],
+      handoffs: [],
+    };
+    if (postExchangeSyncTimer) clearTimeout(postExchangeSyncTimer);
+    postExchangeSyncTimer = setTimeout(() => {
+      postExchangeSyncTimer = null;
+      if (stopped || !hasPairedHub()) return;
+      void syncWithPairedHub()
+        .then((res) => {
+          if (!res?.ok && !stopped && hasPairedHub()) {
+            const retryTimer = setTimeout(() => {
+              if (!stopped && hasPairedHub()) void syncWithPairedHub().catch(() => {});
+            }, 250);
+            retryTimer.unref?.();
+          }
+        })
+        .catch(() => {});
+    }, 50);
+    postExchangeSyncTimer.unref?.();
     return {
       ok: true,
       status: 200,
       peerToken,
       fingerprint,
-      peerInfo: buildSelfPeerInfo(),
+      peerInfo: selfPeerInfo,
       initialSync,
     };
   }
@@ -2083,10 +2126,23 @@ export function createPeerMesh({
           preferPeerForWorkstation: preferPeerForWorkstation !== false,
           hubInfo: buildSelfPeerInfo(),
         }),
-        signal: AbortSignal.timeout(8_000),
+        signal: AbortSignal.timeout(25_000),
       });
       data = await res.json();
-    } catch {
+    } catch (err) {
+      const errName = String(err?.name || '');
+      const errMsg = String(err?.message || '');
+      const isTimeout = errName === 'TimeoutError'
+        || errName === 'AbortError'
+        || /timed?\s*out|aborted\s+due\s+to\s+timeout/i.test(errMsg);
+      if (isTimeout) {
+        return {
+          ok: false,
+          status: 504,
+          code: 'peer_timeout',
+          error: `连接目标电脑（${cleanBase}）等待响应超时，请确认目标电脑未处于休眠或高负载卡顿后重试`,
+        };
+      }
       return {
         ok: false,
         status: 502,
@@ -2110,7 +2166,7 @@ export function createPeerMesh({
     const peerId = String(data.peerInfo.instanceId);
     const cleanLabel = sanitizeCrossAgentText(label, '', 48) || null;
     const reachableUrls = normalizeUrlList(data.peerInfo.reachableUrls, cleanBase);
-    const sanitizedInitial = sanitizeIncomingSnapshot(data.initialSync || {});
+    let sanitizedInitial = sanitizeIncomingSnapshot(data.initialSync || {});
     const peerRecord = {
       peerId,
       deviceName: cleanDeviceName(data.peerInfo.deviceName || '随身工作电脑'),
@@ -2133,13 +2189,36 @@ export function createPeerMesh({
     } else {
       state.peers.push(peerRecord);
     }
+    persist();
+    ensureBackgroundLoops();
+
+    // Fast best-effort warm pull (<=1.5s budget): lands full initial mirror synchronously on warm Macs,
+    // while never blocking pairPeer() (>1.5s cold caches finish asynchronously via Peer's immediate /api/peer-node/push).
+    if (!sanitizedInitial.portableContext) {
+      const warmRes = await signedFetchJson(reachableUrls, '/api/peer-node/activity', {
+        peerToken: data.peerToken,
+        method: 'GET',
+        query: '?sinceDays=7',
+        timeoutMs: 1_500,
+      }).catch(() => null);
+      if (warmRes?.ok && warmRes.data) {
+        const syncedIso = new Date().toISOString();
+        sanitizedInitial = sanitizeIncomingSnapshot(warmRes.data);
+        peerRecord.cachedSnapshot = sanitizedInitial;
+        peerRecord.lastSeenAt = syncedIso;
+        peerRecord.lastSyncAt = syncedIso;
+        if (Array.isArray(warmRes.data.directUrls) && warmRes.data.directUrls.length) {
+          peerRecord.reachableUrls = normalizeUrlList(warmRes.data.directUrls, peerRecord.baseUrl);
+        }
+      }
+    }
+
     if (sanitizedInitial.portableContext) {
       applyMirrorFromPrimary(peerRecord, sanitizedInitial.portableContext);
       await syncMissingAttachmentsFromPeer(peerRecord, sanitizedInitial.portableContext.eligibleAttachments).catch(() => {});
     }
     maybeRunStandbyRollingGc();
     persist();
-    ensureBackgroundLoops();
     onMeshChanged();
     return {
       ok: true,
@@ -4309,6 +4388,10 @@ export function createPeerMesh({
     if (pushDebounceTimer) {
       clearTimeout(pushDebounceTimer);
       pushDebounceTimer = null;
+    }
+    if (postExchangeSyncTimer) {
+      clearTimeout(postExchangeSyncTimer);
+      postExchangeSyncTimer = null;
     }
     if (hasPairedHub()) {
       await syncWithPairedHub({ goingOffline: true }).catch(() => {});

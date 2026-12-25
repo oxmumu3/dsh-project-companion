@@ -176,6 +176,7 @@ export function buildOutputArchive({
   kind = null,
   workspace = null,
   query = '',
+  includeMarkdown = false,
 } = {}) {
   const safeLimit = Math.max(1, Math.min(1000, Number(limit) || 200));
   const normKind = typeof kind === 'string' && ['document', 'brief', 'wiki'].includes(kind.trim())
@@ -195,7 +196,11 @@ export function buildOutputArchive({
       return true;
     })
     .slice(0, safeLimit)
-    .map(({ markdown: _omitted, ...meta }) => meta);
+    .map((entry) => {
+      if (includeMarkdown) return entry;
+      const { markdown: _omitted, ...meta } = entry;
+      return meta;
+    });
 
   return filtered;
 }

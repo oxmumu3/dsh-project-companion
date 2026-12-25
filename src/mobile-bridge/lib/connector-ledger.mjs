@@ -225,9 +225,9 @@ export function createConnectorLedger({
       return false;
     }, false);
   }
-  function isProtectedSession(sessionId) {
-    if (!identity(sessionId)) return false;
+  function compileProtectedSessionCheck() {
     try {
+      const protectedSet = new Set();
       const taint = readDomain(home, GOOGLE_ISOLATION).row;
       if (taint !== null) {
         const valid = objectWithKeys(taint, ['id', 'version', 'sessions']) && taint.id === 'profile' &&
@@ -235,18 +235,32 @@ export function createConnectorLedger({
           taint.sessions.every(row => objectWithKeys(row, ['sessionId', 'sources', 'taintedAt']) && identity(row.sessionId) &&
             Array.isArray(row.sources) && row.sources.length > 0 && row.sources.length <= 6 &&
             row.sources.every(source => GOOGLE.includes(source)) && Boolean(isoDate(row.taintedAt)));
-        if (!valid || taint.sessions.some(row => row.sessionId === sessionId)) return true;
+        if (!valid) return (sessionId) => identity(sessionId);
+        for (const row of taint.sessions) protectedSet.add(row.sessionId);
       }
       const legacy = readDomain(home, LEGACY_CONTEXT).row;
       if (legacy !== null) {
-        if (!Array.isArray(legacy.sources) || legacy.id !== 'profile' || legacy.version !== 1) return true;
-        if (legacy.sources.some(row => GOOGLE.includes(row?.source) && row.sessionId === sessionId)) return true;
+        if (!Array.isArray(legacy.sources) || legacy.id !== 'profile' || legacy.version !== 1) {
+          return (sessionId) => identity(sessionId);
+        }
+        for (const row of legacy.sources) {
+          if (GOOGLE.includes(row?.source) && identity(row.sessionId)) protectedSet.add(row.sessionId);
+        }
       }
-      return sources().row.sources.some(row => GOOGLE.includes(row.source) &&
-        row.allowedSessions.some(session => session.sessionId === sessionId));
+      for (const row of sources().row.sources) {
+        if (!GOOGLE.includes(row.source)) continue;
+        for (const session of row.allowedSessions) {
+          if (identity(session?.sessionId)) protectedSet.add(session.sessionId);
+        }
+      }
+      return (sessionId) => identity(sessionId) && protectedSet.has(sessionId);
     } catch {
-      return true;
+      return (sessionId) => identity(sessionId);
     }
+  }
+  function isProtectedSession(sessionId) {
+    if (!identity(sessionId)) return false;
+    return compileProtectedSessionCheck()(sessionId);
   }
   function readSuperProductivityState() {
     const disk = superProductivityProbe ? superProductivityProbe() : readSuperProductivityConfigSync(spStateDir);
@@ -356,5 +370,5 @@ export function createConnectorLedger({
     const files = [WORKSPACE_ACCESS, DOT_SOURCES, LEGACY_CONTEXT, GOOGLE_ISOLATION].map(name => path.join(stores, name + '.json'));
     return watchStorage(home, [workspaceFile, ...files, ...wechatFiles, spConfigFile], callback);
   }
-  return { read, authorizedWorkspaces, isProtectedSession, toggle, watch };
+  return { read, authorizedWorkspaces, isProtectedSession, compileProtectedSessionCheck, toggle, watch };
 }

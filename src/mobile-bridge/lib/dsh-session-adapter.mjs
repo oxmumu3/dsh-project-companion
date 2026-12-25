@@ -461,11 +461,17 @@ export function createDshSessionAdapter({
   const homeRoot = () => cachedRealDir(os.homedir()) || os.homedir();
   const rawCache = new Map();
   const rawProjectionCache = new Map();
+  let nativeListSnapshotCache = null;
+  let dirIndexCache = null;
   function clearProjectionCaches() {
     rawProjectionCache.clear();
     realDirCache.clear();
+    nativeListSnapshotCache = null;
+    dirIndexCache = null;
   }
   function invalidateSessionCache(dir = null) {
+    nativeListSnapshotCache = null;
+    dirIndexCache = null;
     if (dir) {
       rawCache.delete(dir);
       rawProjectionCache.delete(`${dir}|0`);
@@ -486,8 +492,8 @@ export function createDshSessionAdapter({
     }
     return null;
   }
-  function statFindEntry(dir, version = null) {
-    const picked = readOptional(() => {
+  function pickLogFileStat(dir, version = null) {
+    return readOptional(() => {
       const entries = fs.readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isFile())
         .map(entry => ({ name: entry.name, match: sessionLogName.exec(entry.name) }))
         .filter(entry => entry.match && (version === null || Number(entry.match[1]) === version))
@@ -505,6 +511,8 @@ export function createDshSessionAdapter({
         size: st.size,
       };
     });
+  }
+  function peekCachedRawEntry(dir, picked) {
     if (!picked) return null;
     const cached = rawCache.get(dir);
     if (
@@ -517,6 +525,13 @@ export function createDshSessionAdapter({
     ) {
       return cached;
     }
+    return null;
+  }
+  function statFindEntry(dir, version = null, prePicked = null) {
+    const picked = prePicked ?? pickLogFileStat(dir, version);
+    if (!picked) return null;
+    const cached = peekCachedRawEntry(dir, picked);
+    if (cached) return cached;
     const native = findLog(home, dir, picked.version);
     if (!native) return null;
     const parsed = parseTranscript(native);
@@ -535,7 +550,11 @@ export function createDshSessionAdapter({
     rawCache.set(dir, entry);
     return entry;
   }
-  function index() {
+  function index(forceRefresh = false) {
+    const nowMs = Date.now();
+    if (!forceRefresh && dirIndexCache && nowMs - dirIndexCache.atMs < 400) {
+      return dirIndexCache.candidates;
+    }
     const candidates = new Map();
     for (const project of sessionDirs(sessionRoot)) {
       const parent = path.join(sessionRoot, project.name);
@@ -545,11 +564,17 @@ export function createDshSessionAdapter({
         candidates.set(session.name, known);
       }
     }
+    dirIndexCache = { atMs: nowMs, candidates };
     return candidates;
+  }
+  function dirsForSegment(segment) {
+    const first = index().get(segment);
+    if (first?.length) return first;
+    return index(true).get(segment) ?? [];
   }
   function locateNative(id) {
     if (!validId(id) || familySession(id)) return null;
-    for (const dir of index().get(sessionSegment(id)) ?? []) {
+    for (const dir of dirsForSegment(sessionSegment(id))) {
       const native = findLog(home, dir, 4);
       if (native?.header.id === id && !childSession(native.header)) return { dir, native };
     }
@@ -640,6 +665,34 @@ export function createDshSessionAdapter({
       const projected = project(row, linked, now, linked.parsed ?? undefined);
       return [prebake ? { ...projected, origin: prebake.origin, prebakeTrigger: prebake.prebakeTrigger } : projected];
     });
+  }
+  function readDossierById(id) {
+    if (!validId(id) || hiddenInternalSession(id)) return null;
+    const data = readOptional(ledger);
+    if (!data) return null;
+    const row = data.row.sessions.find(item => item.sessionId === id);
+    if (!row) return null;
+    const proactive = readSharedProactive();
+    const prebake = proactive && Object.hasOwn(proactive.prebakes, row.sessionId)
+      ? proactive.prebakes[row.sessionId] : null;
+    if (prebake?.hidden === true) return null;
+    const linked = locate(row, grants(), index());
+    if (!linked) return null;
+    const projected = project(row, linked, nowIso(), linked.parsed ?? undefined);
+    return prebake ? { ...projected, origin: prebake.origin, prebakeTrigger: prebake.prebakeTrigger } : projected;
+  }
+  function readSessionPrebakeSource(id) {
+    if (!validId(id) || familySession(id)) return null;
+    const proactive = readSharedProactive();
+    const prebake = proactive && Object.hasOwn(proactive.prebakes, id) ? proactive.prebakes[id] : null;
+    if (prebake?.prebakeTrigger?.source) return prebake.prebakeTrigger.source;
+    for (const dir of index().get(sessionSegment(id)) ?? []) {
+      const sidecarPath = path.join(dir, SIDECAR);
+      if (!fs.existsSync(sidecarPath)) continue;
+      const meta = metaOf(dir, id);
+      if (validPrebakeTrigger(meta.prebakeTrigger)) return meta.prebakeTrigger.source;
+    }
+    return null;
   }
   function readCompactHistory(id) {
     if (!validId(id) || hiddenInternalSession(id)) return null;
@@ -1440,39 +1493,130 @@ export function createDshSessionAdapter({
     });
   }
 
-  function readAllNativeSessions({ butlerSessionId = null, includeMessages = false } = {}) {
+  function readAllNativeSessions({
+    butlerSessionId = null,
+    includeMessages = false,
+    coldReadBudgetMs = null,
+    coldReadOut = null,
+  } = {}) {
     if (!fs.existsSync(sessionRoot)) return [];
     const workspaces = grants();
     const workspaceSig = workspaces.map(w => `${w?.id || ''}:${w?.root || ''}`).join('|');
     const contextMode = getContextMode();
+    const useColdBudget = Number.isFinite(coldReadBudgetMs) && coldReadBudgetMs > 0;
+    const nowWallMs = Date.now();
+    const ledgerStatSig = readOptional(() => {
+      const st = fs.statSync(path.join(stores, `${LEDGER}.json`));
+      return `${st.mtimeMs}:${st.size}`;
+    }, 'none');
+    const proactiveStatSig = readOptional(() => {
+      const st = fs.statSync(path.join(stores, `${PROACTIVE}.json`));
+      return `${st.mtimeMs}:${st.size}`;
+    }, 'none');
+    const sessionRootStatSig = readOptional(() => {
+      const st = fs.statSync(sessionRoot);
+      return `${st.mtimeMs}`;
+    }, 'none');
+    const listCacheKey = `${butlerSessionId || ''}|${includeMessages ? 1 : 0}|${workspaceSig}|${contextMode}|${ledgerStatSig}|${proactiveStatSig}|${sessionRootStatSig}`;
+    if (
+      !includeMessages &&
+      nativeListSnapshotCache &&
+      nativeListSnapshotCache.key === listCacheKey &&
+      !nativeListSnapshotCache.deferred &&
+      nowWallMs - nativeListSnapshotCache.atMs < 1_200
+    ) {
+      return nativeListSnapshotCache.results;
+    }
+
     const dirs = index();
-    const rowById = new Map((readOptional(ledger)?.row.sessions ?? []).map(row => [row.sessionId, row]));
+    const ledgerSessions = readOptional(ledger)?.row.sessions ?? [];
+    const rowById = new Map(ledgerSessions.map(row => [row.sessionId, row]));
+    const ledgerSegmentSet = new Set(ledgerSessions.map(row => sessionSegment(row.sessionId)));
     const proactive = readSharedProactive();
     const now = nowIso();
     const results = [];
     const butlerSeg = butlerSessionId ? sessionSegment(butlerSessionId) : null;
+
+    const pushProjected = (dir, entry) => {
+      if (!entry) return;
+      const id = entry.native.header.id;
+      const prebake = proactive && Object.hasOwn(proactive.prebakes, id) ? proactive.prebakes[id] : null;
+      if (prebake?.hidden === true) return;
+      const row = rowById.get(id) ?? null;
+      const projected = projectRawEntry(dir, entry, row, workspaces, now, {
+        butlerSessionId,
+        includeMessages,
+        workspaceSig,
+        contextMode,
+      });
+      if (!projected) return;
+      results.push(prebake ? { ...projected, origin: prebake.origin, prebakeTrigger: prebake.prebakeTrigger } : projected);
+    };
+
+    if (!useColdBudget) {
+      for (const [segment, dirList] of dirs.entries()) {
+        if (familySession(segment) || (butlerSession(segment) && (!butlerSeg || segment !== butlerSeg))) {
+          continue;
+        }
+        for (const dir of dirList) {
+          pushProjected(dir, statFindEntry(dir));
+        }
+      }
+      const sortedFull = results.sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+      if (!includeMessages) {
+        nativeListSnapshotCache = { key: listCacheKey, atMs: Date.now(), deferred: false, results: sortedFull };
+      }
+      return sortedFull;
+    }
+
+    const coldCandidates = [];
     for (const [segment, dirList] of dirs.entries()) {
       if (familySession(segment) || (butlerSession(segment) && (!butlerSeg || segment !== butlerSeg))) {
         continue;
       }
+      const inLedger = ledgerSegmentSet.has(segment);
       for (const dir of dirList) {
-        const entry = statFindEntry(dir);
-        if (!entry) continue;
-        const id = entry.native.header.id;
-        const prebake = proactive && Object.hasOwn(proactive.prebakes, id) ? proactive.prebakes[id] : null;
-        if (prebake?.hidden === true) continue;
-        const row = rowById.get(id) ?? null;
-        const projected = projectRawEntry(dir, entry, row, workspaces, now, {
-          butlerSessionId,
-          includeMessages,
-          workspaceSig,
-          contextMode,
-        });
-        if (!projected) continue;
-        results.push(prebake ? { ...projected, origin: prebake.origin, prebakeTrigger: prebake.prebakeTrigger } : projected);
+        const picked = pickLogFileStat(dir);
+        if (!picked) continue;
+        const cached = peekCachedRawEntry(dir, picked);
+        if (cached) {
+          pushProjected(dir, cached);
+        } else {
+          coldCandidates.push({ dir, picked, inLedger });
+        }
       }
     }
-    return results.sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+
+    let anyDeferred = false;
+    if (coldCandidates.length > 0) {
+      coldCandidates.sort((a, b) => {
+        if (a.inLedger !== b.inLedger) return a.inLedger ? -1 : 1;
+        return b.picked.mtimeMs - a.picked.mtimeMs;
+      });
+      const coldStartMs = performance.now();
+      let coldReadsDone = 0;
+      const COLD_LARGE_LOG_BYTES = 1536 * 1024;
+      for (const cand of coldCandidates) {
+        const elapsed = performance.now() - coldStartMs;
+        if (coldReadsDone >= 4 && elapsed >= coldReadBudgetMs) {
+          anyDeferred = true;
+          if (coldReadOut) coldReadOut.deferred = true;
+          break;
+        }
+        if (cand.picked.size > COLD_LARGE_LOG_BYTES && coldReadsDone >= 2) {
+          anyDeferred = true;
+          if (coldReadOut) coldReadOut.deferred = true;
+          continue;
+        }
+        pushProjected(cand.dir, statFindEntry(cand.dir, null, cand.picked));
+        coldReadsDone += 1;
+      }
+    }
+    const sortedBudgeted = results.sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+    if (!includeMessages && !anyDeferred) {
+      nativeListSnapshotCache = { key: listCacheKey, atMs: Date.now(), deferred: false, results: sortedBudgeted };
+    }
+    return sortedBudgeted;
   }
 
   function readNativeSessionById(id, { butlerSessionId = null } = {}) {
@@ -1485,7 +1629,7 @@ export function createDshSessionAdapter({
     if (prebake?.hidden === true) return null;
     const row = readOptional(ledger)?.row.sessions.find(item => item.sessionId === id) ?? null;
     const now = nowIso();
-    for (const dir of index().get(sessionSegment(id)) ?? []) {
+    for (const dir of dirsForSegment(sessionSegment(id))) {
       const entry = statFindEntry(dir);
       if (entry?.native.header.id !== id || childSession(entry.native.header)) continue;
       const projected = projectRawEntry(dir, entry, row, workspaces, now, { butlerSessionId, includeMessages: true });
@@ -1540,7 +1684,7 @@ export function createDshSessionAdapter({
   }
 
   return {
-    readDossiers, readAllNativeSessions, readNativeSessionById, resolveSessionWorkspace, warmRawCacheChunked,
+    readDossiers, readDossierById, readSessionPrebakeSource, readAllNativeSessions, readNativeSessionById, resolveSessionWorkspace, warmRawCacheChunked,
     readMemoryItems, saveMemoryItem, save, transition, watch, workspaceRootForSession, syncNativeSession,
     warmButlerSession, ensureButlerSession, seedWorkerSession, upgradeLegacyDossierToNative,
     readStage4Profile, saveStage4Profile, readCompactHistory, readNeedsUserInput,
