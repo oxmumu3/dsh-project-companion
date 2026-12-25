@@ -2813,8 +2813,18 @@ export class DotBridgeStore extends EventEmitter {
     return normalizeStage4Memory(profile?.stage4Memory ?? this.state.stage4Memory);
   }
 
-  #canUseMemorySource({ sourceKind, quotedInVerified }) {
+  #canUseMemorySource({ sourceKind, quotedInVerified, quoteSource } = {}) {
     if (quotedInVerified !== true) return false;
+    if (typeof quoteSource === 'string' && quoteSource.trim()) {
+      const rawSrc = quoteSource.trim();
+      const cleanSrc = rawSrc.replace(/^(?:session|dossier|chat):/i, '');
+      if (this.connectorLedger.isProtectedSession(rawSrc) || this.connectorLedger.isProtectedSession(cleanSrc)) {
+        return false;
+      }
+      if (this.hasLocalSession(cleanSrc) && !this.canUseSessionInModel(cleanSrc)) {
+        return false;
+      }
+    }
     if (!['workspace', 'flomo'].includes(sourceKind)) return true;
     const id = sourceKind === 'workspace' ? 'workspace_grants' : 'flomo';
     return this.getConnectors().connectors.some((connector) => connector.id === id && connector.enabled);
@@ -3603,7 +3613,7 @@ export class DotBridgeStore extends EventEmitter {
       const item = projectStage4MemoryItems(result.memory).find((entry) => entry.id === result.item?.id) ?? null;
       if (input.remove && input.id) {
         this.peerMesh?.recordStandbyMutation?.('memory_remove', { id: input.id });
-      } else if (result.item) {
+      } else if (result.item && this.#canUseMemorySource(result.item)) {
         this.peerMesh?.recordStandbyMutation?.('memory_upsert', result.item);
       }
       return { ok: true, item: cleanPublicValue(item), undoToken, snapshot: this.getSnapshot() };
@@ -3637,7 +3647,7 @@ export class DotBridgeStore extends EventEmitter {
     this.#saveState();
     if (input.remove) {
       this.peerMesh?.recordStandbyMutation?.('memory_remove', { id });
-    } else if (item) {
+    } else if (item && this.#canUseMemorySource(item)) {
       this.peerMesh?.recordStandbyMutation?.('memory_upsert', item);
     }
     return { ok: true, item: cleanPublicValue(item), undoToken, snapshot: this.getSnapshot() };
@@ -3832,7 +3842,11 @@ export class DotBridgeStore extends EventEmitter {
   #appendSessionMessage(sessionId, message) {
     if (!sessionId) {
       this.state.messages.push(message);
-      if (message?.privacyScope !== 'google_isolated') {
+      const linkedDossierId = message?.briefCard?.dossierId || message?.dossierId || null;
+      if (
+        message?.privacyScope !== 'google_isolated'
+        && (!linkedDossierId || this.canUseSessionInModel(linkedDossierId))
+      ) {
         this.peerMesh?.recordStandbyMutation?.('message', message);
       }
       return;
@@ -3950,7 +3964,11 @@ export class DotBridgeStore extends EventEmitter {
       createdAt: new Date().toISOString(),
     };
     this.#saveState();
-    if (updated && updated.privacyScope !== 'google_isolated') {
+    if (
+      updated
+      && updated.privacyScope !== 'google_isolated'
+      && this.canUseSessionInModel(updated.id || workerId)
+    ) {
       this.peerMesh?.recordStandbyMutation?.('dossier_upsert', updated);
     }
     try {
@@ -5387,15 +5405,17 @@ export class DotBridgeStore extends EventEmitter {
     scope.artifactIds.add(id);
     if (!previous) scope.createdArtifactIds.add(id);
     const pub = publicDossier(dossier);
-    this.peerMesh?.recordStandbyMutation?.('dossier_upsert', pub);
-    this.peerMesh?.recordStandbyMutation?.('document_upsert', {
-      id: pub.id,
-      title: pub.title,
-      summary: pub.summary,
-      workspaceTitle: pub.workspaceTitle,
-      markdown,
-      updatedAt: pub.updatedAt,
-    });
+    if (pub.privacyScope !== 'google_isolated' && this.canUseSessionInModel(pub.id)) {
+      this.peerMesh?.recordStandbyMutation?.('dossier_upsert', pub);
+      this.peerMesh?.recordStandbyMutation?.('document_upsert', {
+        id: pub.id,
+        title: pub.title,
+        summary: pub.summary,
+        workspaceTitle: pub.workspaceTitle,
+        markdown,
+        updatedAt: pub.updatedAt,
+      });
+    }
     return pub;
   }
 
@@ -8246,7 +8266,12 @@ export class DotBridgeStore extends EventEmitter {
     const workspaces = this.listAuthorizedWorkspaces({ localOnly: true })
       .filter((w) => w && !/google_isolated/iu.test(`${w.id} ${w.title}`));
     const localSessions = this.listAllSessions({ localOnly: true }).sessions
-      .filter((d) => d && d.privacyScope !== 'google_isolated' && !/^dot-butler-/i.test(d.id))
+      .filter(
+        (d) => d
+          && d.privacyScope !== 'google_isolated'
+          && !/^dot-butler-/i.test(d.id)
+          && this.canUseSessionInModel(d.id),
+      )
       .slice(0, 36)
       .map((d) => {
         const full = this.getSession(d.id, { localOnly: true });
@@ -8257,11 +8282,17 @@ export class DotBridgeStore extends EventEmitter {
             .slice(-12),
         };
       });
+    const safeMessages = this.state.messages.filter((m) => {
+      if (!m || m.privacyScope === 'google_isolated') return false;
+      const linkedDossierId = m.briefCard?.dossierId || m.dossierId || null;
+      if (linkedDossierId && !this.canUseSessionInModel(linkedDossierId)) return false;
+      return true;
+    });
     const wikiPages = this.entityWiki.listPages()
       .filter((p) => p && !String(p.key || '').includes('google_isolated'));
     const outputList = buildOutputArchive({
       dossiers: localSessions,
-      messages: this.state.messages.filter((m) => m?.privacyScope !== 'google_isolated'),
+      messages: safeMessages,
       wikiPages,
       soloDocuments: this.state.soloDocuments,
       limit: 20,
@@ -8269,7 +8300,7 @@ export class DotBridgeStore extends EventEmitter {
       const detail = findOutputDetail({
         outputId: item.id,
         dossiers: localSessions,
-        messages: this.state.messages.filter((m) => m?.privacyScope !== 'google_isolated'),
+        messages: safeMessages,
         wikiPages,
         soloDocuments: this.state.soloDocuments,
       });
@@ -8282,12 +8313,21 @@ export class DotBridgeStore extends EventEmitter {
       cache: this.#codexRolloutCache,
     });
     const handoffs = [...mergeDirectCodexSessions(rawHandoffs, directCodex), ...extraHandoffs]
-      .filter((h) => h && h.privacyScope !== 'google_isolated' && !/google_isolated/iu.test(`${h.workspace || ''} ${h.title || ''}`));
+      .filter(
+        (h) => h
+          && h.privacyScope !== 'google_isolated'
+          && !/google_isolated/iu.test(`${h.workspace || ''} ${h.title || ''}`)
+          && (!h.sessionId || !this.connectorLedger.isProtectedSession(h.sessionId)),
+      );
     const stage4Items = this.#stage4Memory().items
-      .filter((item) => item && !/google_isolated/iu.test(`${item.provenance || ''} ${item.text || ''}`));
+      .filter(
+        (item) => item
+          && this.#canUseMemorySource(item)
+          && !/google_isolated/iu.test(`${item.provenance || ''} ${item.text || ''}`),
+      );
     const portableContext = {
-      messages: this.state.messages
-        .filter((m) => m && m.privacyScope !== 'google_isolated' && (m.role === 'user' || m.role === 'assistant'))
+      messages: safeMessages
+        .filter((m) => m.role === 'user' || m.role === 'assistant')
         .slice(-50),
       stage4Memory: stage4Items,
       removedMemoryIds: list(this.state.hiddenMemoryIds),
@@ -8300,7 +8340,11 @@ export class DotBridgeStore extends EventEmitter {
       workspaces,
       dossiers: localSessions,
       recentOutputs: outputList,
-      pendingInputs: list(this.desktopPendingInputs).filter((p) => p && p.privacyScope !== 'google_isolated'),
+      pendingInputs: list(this.desktopPendingInputs).filter(
+        (p) => p
+          && p.privacyScope !== 'google_isolated'
+          && (!p.sessionId || this.canUseSessionInModel(p.sessionId)),
+      ),
       handoffs,
       portableContext,
     };

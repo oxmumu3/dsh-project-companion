@@ -478,7 +478,7 @@ test('Stage 31.2: Live 2-Node Primary (MBP) <-> Standby (Mac Mini) Mirror, Feder
   });
   await mbpSrv.store.waitForBackgroundWorkers();
 
-  // Inject a google_isolated message into MBP to prove it NEVER leaks to Mini
+  // Inject a google_isolated message AND a project_companion_google_isolation tainted native dossier + memory + output into MBP to prove ZERO leaks!
   mbpSrv.store.state.messages.push({
     id: 'msg-google-secret-1',
     role: 'assistant',
@@ -486,6 +486,45 @@ test('Stage 31.2: Live 2-Node Primary (MBP) <-> Standby (Mac Mini) Mirror, Feder
     privacyScope: 'google_isolated',
     createdAt: new Date().toISOString(),
   });
+  const taintedSessionId = 'native-gmail-tainted-999';
+  fs.writeFileSync(
+    path.join(mbpDsh, 'storages', 'project_companion_google_isolation.json'),
+    JSON.stringify({
+      unit: { name: 'project_companion_google_isolation', version: 1 },
+      global: null,
+      tables: {
+        state: {
+          profile: {
+            id: 'profile',
+            version: 1,
+            sessions: [{ sessionId: taintedSessionId, sources: ['gmail'], taintedAt: new Date().toISOString() }],
+          },
+        },
+      },
+    }),
+    { mode: 0o600 },
+  );
+  mbpSrv.store.state.dossiers.push({
+    id: taintedSessionId,
+    title: 'GMAIL_TAINTED_DOSSIER_NEVER_MIRROR',
+    summary: 'GMAIL_TAINTED_SUMMARY',
+    workspaceTitle: 'alpha-workstation',
+    status: 'done',
+    artifactKind: 'doc',
+    artifactMarkdown: '# GMAIL_TAINTED_DELIVERABLE_BODY\nConfidential Gmail digest.',
+    artifactWordCount: 54,
+    updatedAt: new Date().toISOString(),
+    messages: [{ id: 'tm-1', role: 'assistant', text: 'GMAIL_TAINTED_MESSAGE', createdAt: new Date().toISOString() }],
+  });
+  mbpSrv.store.upsertMemoryItem({
+    bucket: 'active_focus',
+    text: 'GMAIL_TAINTED_MEMORY_QUOTE_LEAK_TRAP',
+    quote: 'GMAIL_TAINTED_MEMORY_QUOTE_LEAK_TRAP',
+    quoteSource: taintedSessionId,
+  }, { fromDialogue: true, sourceCorpus: new Map([[taintedSessionId, 'GMAIL_TAINTED_MEMORY_QUOTE_LEAK_TRAP']]) });
+  mbpSrv.store.desktopPendingInputs = [
+    { id: 'pi-tainted-1', sessionId: taintedSessionId, title: 'GMAIL_TAINTED_PENDING_INPUT', kind: 'approval' },
+  ];
 
   // --- Step A: Pair Mini <-> MBP via 6-Digit One-Time PIN ---
   const pinRes = await (await fetch(`${mbpBase}/api/peers/pin`, {
@@ -542,11 +581,27 @@ test('Stage 31.2: Live 2-Node Primary (MBP) <-> Standby (Mac Mini) Mirror, Feder
   // Verify Mini immediately mirrored MBP's portable context + unified project surfaces with ZERO path or Google leaks!
   const miniBoot1 = await (await fetch(`${miniBase}/api/bootstrap`, { headers: miniAuth })).json();
   const miniCross1 = await (await fetch(`${miniBase}/api/cross-agent/sessions`, { headers: miniAuth })).json();
-  const serializedMini1 = JSON.stringify({ miniBoot1, miniCross1 });
+  const miniSessions1 = await (await fetch(`${miniBase}/api/sessions`, { headers: miniAuth })).json();
+  const miniOutputs1 = await (await fetch(`${miniBase}/api/outputs/archive`, { headers: miniAuth })).json();
+  const serializedMini1 = JSON.stringify({ miniBoot1, miniCross1, miniSessions1, miniOutputs1 });
 
   assert.equal(serializedMini1.includes('/Users/'), false, 'zero /Users/... path leaks allowed');
   assert.equal(serializedMini1.includes('GOOGLE_ISOLATED_CONFIDENTIAL_PAYLOAD'), false);
   assert.equal(serializedMini1.includes('TOP_SECRET_GOOGLE_MAIL_THREAD'), false);
+  assert.equal(serializedMini1.includes('GMAIL_TAINTED_'), false, 'project_companion_google_isolation tainted session/output/memory/pendingInput must NEVER cross machines');
+
+  // Direct peer-node output detail read for a Google-tainted native session MUST fail closed 403
+  const miniMeshRaw = JSON.parse(fs.readFileSync(path.join(miniState, 'peer-mesh.json'), 'utf8'));
+  const taintedOutPath = `/api/peer-node/outputs/${encodeURIComponent(`out-doc-${taintedSessionId}`)}`;
+  const taintedOutRes = await fetch(`${mbpBase}${taintedOutPath}`, {
+    headers: signPeerRequest({
+      peerToken: miniMeshRaw.peers[0].peerToken,
+      instanceId: miniMeshRaw.instanceId,
+      method: 'GET',
+      pathname: taintedOutPath,
+    }),
+  });
+  assert.equal(taintedOutRes.status, 403);
 
   assert.equal(miniBoot1.snapshot.messages.some((m) => m.text.includes('早上先核对一下今天的发版节奏')), true);
   assert.equal(miniBoot1.snapshot.reminders.some((r) => r.id === seedRemId && r.text === '给客户发测试包说明'), true);

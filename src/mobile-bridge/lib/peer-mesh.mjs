@@ -2147,6 +2147,10 @@ export function createPeerMesh({
         return;
       }
       if (op === 'command') {
+        if (pl.sessionId && !store.canUseSessionInModel(pl.sessionId)) {
+          sendJson(res, 403, { ok: false, code: 'google_isolated_forbidden', error: '受保护隔离会话禁止跨机转发' }, req);
+          return;
+        }
         const out = await store.handleCommand({ ...pl, localOnly: true });
         scheduleOutboundPush();
         sendJson(res, 200, {
@@ -2438,7 +2442,10 @@ export function createPeerMesh({
         sendJson(res, 404, { ok: false, error: '未找到该成品文稿' }, req);
         return;
       }
-      if (containsGoogleIsolated(item)) {
+      if (
+        containsGoogleIsolated(item)
+        || (item.sourceId && store.hasLocalSession?.(item.sourceId) && !store.canUseSessionInModel(item.sourceId))
+      ) {
         sendJson(res, 403, { ok: false, code: 'google_isolated_forbidden', error: '受保护隔离文稿禁止跨机读取' }, req);
         return;
       }
