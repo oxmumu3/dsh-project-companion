@@ -1437,7 +1437,12 @@ export function createMuseViews(React) {
         }),
       },
       h('span', {className: 'muse-thread-title'}, session.title),
-      h('span', {className: 'muse-session-meta'}, [`工作区 ${workspaceTitle}`, approvedOnce && '已允许一次', progressLabel].filter(Boolean).join(' · ')),
+      h('span', {className: 'muse-session-meta'}, [
+        `工作区 ${workspaceTitle}`,
+        session.peerDeviceName && `${session.peerDeviceName}${session.peerOnline === false ? '（待机休眠）' : ''}`,
+        approvedOnce && '已允许一次',
+        progressLabel,
+      ].filter(Boolean).join(' · ')),
       session.whyHere && !approvedOnce ? h('span', {className: 'muse-thread-body muse-session-summary'}, cleanPlainMarkdown(session.whyHere)) : null),
       h('div', {className: 'muse-session-row-actions'},
         session.historyOnly ? h('span', {className: 'muse-session-meta'}, '已回复') : archived ? h('button', {type: 'button', className: 'muse-btn-link muse-compact-button', 'data-muse-session-reopen': id,
@@ -2037,6 +2042,175 @@ export function createMuseViews(React) {
     const macConnected = model.connectorGroups[0].items.find(row => row.id === 'mac_bridge')?.connected === true;
     const paired = model.mobile?.paired === true;
     const pairCount = model.mobile?.pairedCount || 1;
+    const hostAdv = model.hostAdvanced ?? {powerGuard: {enabled: true, alwaysOnAc: false}, peers: []};
+    const [peerUrlDraft, setPeerUrlDraft] = React.useState('');
+    const [peerPinDraft, setPeerPinDraft] = React.useState('');
+    const [peerLabelDraft, setPeerLabelDraft] = React.useState('');
+    const [generatedPinInfo, setGeneratedPinInfo] = React.useState(null);
+    const [peerNotice, setPeerNotice] = React.useState(null);
+    const peerComposingRef = React.useRef(false);
+
+    const handleGeneratePeerPin = async () => {
+      setPeerNotice(null);
+      const res = await onMuseAct?.({action: 'peer_pin_generate', rotate: true});
+      if (res?.ok && res?.peerPin?.pin) {
+        setGeneratedPinInfo(res.peerPin);
+      } else if (res?.error) {
+        setPeerNotice({tone: 'error', text: res.error});
+      }
+    };
+
+    const handlePairPeer = async event => {
+      event?.preventDefault?.();
+      if (peerComposingRef.current) return;
+      const cleanUrl = peerUrlDraft.trim();
+      const cleanPin = peerPinDraft.replace(/\D/g, '').slice(0, 6);
+      if (!cleanUrl || cleanPin.length !== 6) return;
+      setPeerNotice(null);
+      const res = await onMuseAct?.({
+        action: 'peer_pair',
+        baseUrl: cleanUrl,
+        pin: cleanPin,
+        label: peerLabelDraft.trim(),
+      });
+      if (res?.ok) {
+        setPeerUrlDraft('');
+        setPeerPinDraft('');
+        setPeerLabelDraft('');
+        setPeerNotice({tone: 'info', text: res.text || '已关联随身工作电脑。'});
+      } else {
+        setPeerNotice({tone: 'error', text: res?.error || '关联未通过，请核对地址与 6 位协同码。'});
+      }
+    };
+
+    const renderHostAdvancedDisclosure = () => h('details', {
+      className: 'muse-more-disclosure muse-host-advanced',
+      'data-muse-host-advanced': true,
+    },
+      h('summary', null, '高级设置 · 电源防休眠与随身工作电脑协同'),
+      h('div', {className: 'muse-host-advanced-body'},
+        h('div', {className: 'muse-source-row', 'data-muse-power-always-on-row': true},
+          h('div', {className: 'muse-hairline-main'},
+            h('div', {className: 'muse-hairline-title'}, '常驻电脑防休眠（接电源时）'),
+            h('div', {className: 'muse-hairline-sub'}, '适合常开主机；随身笔记本建议关闭以省电')),
+          h('label', {className: 'muse-hairline-actions'},
+            h('input', {
+              type: 'checkbox',
+              'aria-label': '常驻电脑防休眠（接电源时）',
+              'data-muse-power-always-on-ac': true,
+              checked: hostAdv.powerGuard.alwaysOnAc === true,
+              disabled: busy,
+              onChange: event => onMuseAct?.({action: 'power_guard_update', alwaysOnAc: event.target.checked}),
+            }),
+            h('span', {className: 'muse-section-note'}, hostAdv.powerGuard.alwaysOnAc ? '已开启' : '已关闭'))),
+        h('div', {className: 'muse-peer-collab-block', 'data-muse-peer-collab': true},
+          h('div', {className: 'muse-peer-collab-head'},
+            h('div', {className: 'muse-hairline-main'},
+              h('div', {className: 'muse-hairline-title'}, '随身工作电脑协同'),
+              h('div', {className: 'muse-hairline-sub'}, '关联随身笔记本后，手机在主力电脑合盖离线时可无缝切至常驻电脑继续对话与跟进，唤醒重连后自动合并新增记录。')),
+            h('button', {
+              type: 'button',
+              className: 'muse-btn-outline muse-compact-button',
+              'data-muse-peer-generate-pin': true,
+              disabled: busy,
+              onClick: handleGeneratePeerPin,
+            }, '生成本机 6 位协同码')),
+          generatedPinInfo?.pin
+            ? h('div', {className: 'muse-peer-pin-banner', role: 'status', 'data-muse-peer-generated-pin': generatedPinInfo.pin},
+              h('span', {className: 'muse-section-note'}, '本机一次性 6 位协同码（10 分钟内有效）：'),
+              h('strong', {className: 'muse-peer-pin-digits'}, `${generatedPinInfo.pin.slice(0, 3)} · ${generatedPinInfo.pin.slice(3)}`))
+            : null,
+          peerNotice?.text
+            ? h('p', {
+              className: `muse-notice-line${peerNotice.tone === 'info' ? ' info' : ''}`,
+              role: peerNotice.tone === 'error' ? 'alert' : 'status',
+              'data-muse-peer-notice': peerNotice.tone,
+            }, peerNotice.text)
+            : null,
+          hostAdv.peers.length > 0
+            ? h('div', {className: 'muse-peer-list', 'data-muse-peer-list': true},
+              ...hostAdv.peers.map(peer => h('div', {
+                key: peer.peerId,
+                className: 'muse-source-row muse-peer-row',
+                'data-muse-peer-row': peer.peerId,
+              },
+                h('div', {className: 'muse-hairline-main'},
+                  h('div', {className: 'muse-conn-title-row'},
+                    h('span', {className: `muse-session-dot ${peer.online ? 'is-done' : 'is-quiet'}`, 'aria-hidden': true}),
+                    h('span', {className: 'muse-hairline-title'}, peer.label || peer.deviceName),
+                    h('span', {className: `muse-conn-badge${peer.online ? ' is-soft' : ''}`}, peer.statusLabel)),
+                  h('div', {className: 'muse-hairline-sub muse-tabular'}, [
+                    peer.workspaces.length > 0 ? `工作区 ${peer.workspaces.join(' · ')}` : (peer.baseUrl || '已建立协同关联'),
+                    peer.queuedOutboxCount > 0 ? `待唤醒执行 ${peer.queuedOutboxCount} 项` : null,
+                  ].filter(Boolean).join(' · '))),
+                h('div', {className: 'muse-hairline-actions'},
+                  h('button', {
+                    type: 'button',
+                    className: 'muse-btn-outline muse-compact-button',
+                    'data-muse-peer-probe': peer.peerId,
+                    disabled: busy,
+                    onClick: async () => {
+                      const res = await onMuseAct?.({action: 'peer_probe', peerId: peer.peerId});
+                      if (res?.text) setPeerNotice({tone: 'info', text: res.text});
+                    },
+                  }, '测试连通'),
+                  h('button', {
+                    type: 'button',
+                    className: 'muse-btn-link danger',
+                    'data-muse-peer-unpair': peer.peerId,
+                    disabled: busy,
+                    onClick: async () => {
+                      const res = await onMuseAct?.({action: 'peer_unpair', peerId: peer.peerId});
+                      if (res?.text) setPeerNotice({tone: 'info', text: res.text});
+                    },
+                  }, '解除')))))
+            : null,
+          h('form', {className: 'muse-peer-pair-form', onSubmit: handlePairPeer},
+            h('input', {
+              type: 'text',
+              className: 'muse-input muse-peer-input muse-tabular',
+              'aria-label': '电脑连接地址',
+              'data-muse-peer-url-input': true,
+              placeholder: '电脑连接地址（如 http://192.168.1.20:58471）',
+              value: peerUrlDraft,
+              disabled: busy,
+              onChange: event => setPeerUrlDraft(event.target.value),
+            }),
+            h('input', {
+              type: 'text',
+              inputMode: 'numeric',
+              maxLength: 6,
+              className: 'muse-input muse-peer-pin-input muse-tabular',
+              'aria-label': '6 位协同码',
+              'data-muse-peer-pin-input': true,
+              placeholder: '6 位协同码',
+              value: peerPinDraft,
+              disabled: busy,
+              onChange: event => setPeerPinDraft(event.target.value.replace(/\D/g, '').slice(0, 6)),
+            }),
+            h('input', {
+              type: 'text',
+              className: 'muse-input muse-peer-label-input',
+              'aria-label': '备注名称',
+              'data-muse-peer-label-input': true,
+              placeholder: '备注名称（选填）',
+              value: peerLabelDraft,
+              disabled: busy,
+              onCompositionStart: () => { peerComposingRef.current = true; },
+              onCompositionEnd: () => { peerComposingRef.current = false; },
+              onKeyDown: event => {
+                if (event.key === 'Enter' && (peerComposingRef.current || event.nativeEvent?.isComposing || event.keyCode === 229)) {
+                  event.preventDefault();
+                }
+              },
+              onChange: event => setPeerLabelDraft(event.target.value),
+            }),
+            h('button', {
+              type: 'submit',
+              className: 'muse-btn-primary muse-compact-button',
+              'data-muse-peer-pair-submit': true,
+              disabled: busy || !peerUrlDraft.trim() || peerPinDraft.replace(/\D/g, '').length !== 6,
+            }, '关联电脑')))));
     const modeOptions = [
       {id: 'full_local', label: '已授权目录内的工作背景'},
       {id: 'curated_only', label: '工作区记忆文件'},
@@ -2275,6 +2449,7 @@ export function createMuseViews(React) {
       ...group.items
         .filter(row => !(group.id === 'external_apps' && hasMcpGoogleCard && row.id === 'google_suite'))
         .map(renderRow),
+      group.id === 'mac_base' ? renderHostAdvancedDisclosure() : null,
       group.id === 'external_apps' ? renderGoogleMcpCard() : null,
       group.id === 'external_apps' && renderConnectionsHost
         ? h('details', {className: 'muse-more-disclosure'},

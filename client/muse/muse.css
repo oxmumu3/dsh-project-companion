@@ -1013,6 +1013,73 @@
   user-select: none;
 }
 
+.muse-host-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+  color: var(--dot-ink);
+  font-size: 13.5px;
+}
+
+.muse-peer-collab-block {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 2px 4px;
+  border-top: 1px solid var(--dot-line);
+}
+
+.muse-peer-collab-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.muse-peer-pin-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--dot-surface-soft);
+  border: 1px solid var(--dot-line-strong);
+  border-radius: 10px;
+}
+
+.muse-peer-pin-digits,
+.muse-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.muse-peer-pin-digits {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--dot-ink);
+}
+
+.muse-peer-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.muse-peer-pair-form {
+  display: grid;
+  grid-template-columns: minmax(200px, 1.8fr) minmax(110px, 0.8fr) minmax(130px, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+@container muse (max-width: 740px) {
+  .muse-peer-pair-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .muse-session-group {
   margin-bottom: 24px;
 }

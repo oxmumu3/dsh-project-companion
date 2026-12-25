@@ -82,6 +82,8 @@ function sessionModel(row, now) {
     whyHere: clean(row.whyHere || row.summary || row.what),
     updatedAt,
     relativeTime: clean(row.relativeTime) || atText(updatedAt, now),
+    peerDeviceName: clean(row.peerDeviceName) || null,
+    peerOnline: typeof row.peerOnline === 'boolean' ? row.peerOnline : null,
   };
 }
 
@@ -369,6 +371,29 @@ export function buildMuseViewModel({
 
   const workspaceBrief = activity?.workspaceBrief ?? muse?.workspaceBrief ?? null;
   const mobileRaw = muse?.mobile ?? activity?.mobile ?? null;
+  const rawPowerGuard = muse?.powerGuard ?? activity?.powerGuard ?? null;
+  const rawPeers = [muse?.peers, activity?.peers].find(Array.isArray) ?? [];
+  const hostAdvanced = {
+    powerGuard: {
+      enabled: rawPowerGuard?.enabled !== false,
+      alwaysOnAc: rawPowerGuard?.alwaysOnAc === true,
+      holding: rawPowerGuard?.holding === true,
+      mode: clean(rawPowerGuard?.mode) || (rawPowerGuard?.alwaysOnAc === true ? 'always_on_ac' : 'task_scoped'),
+    },
+    peers: rawPeers
+      .filter(p => p && typeof p === 'object' && clean(p.peerId))
+      .map(p => ({
+        peerId: clean(p.peerId),
+        deviceName: clean(p.deviceName) || '随身工作电脑',
+        label: clean(p.label) || '',
+        baseUrl: clean(p.baseUrl) || '',
+        online: p.online === true,
+        statusLabel: p.online === true ? '在线' : '待机休眠',
+        preferPeerForWorkstation: p.preferPeerForWorkstation !== false,
+        queuedOutboxCount: Math.max(0, Number(p.queuedOutboxCount) || 0),
+        workspaces: Array.isArray(p.workspaces) ? p.workspaces.map(clean).filter(Boolean) : [],
+      })),
+  };
   const mobile = mobileRaw
     ? {
       available: mobileRaw.available !== false,
@@ -839,6 +864,7 @@ export function buildMuseViewModel({
         ? activity.staleProjectMemories
         : [],
     mobile,
+    hostAdvanced,
     events,
     stage4Timeline,
     stage4Agenda,

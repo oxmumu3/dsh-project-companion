@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { MAX_INBOX_ATTACHMENTS } from '../lib/media-inbox.mjs';
+import { computeStreamingUploadSha256, readPeerMeshConfigSafe, signPeerRequest } from '../lib/peer-mesh.mjs';
 
 const SUPPORTED_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'heic']);
 const naturalCompare = new Intl.Collator('zh-Hans-u-kn-true', { numeric: true, sensitivity: 'base' }).compare;
@@ -80,8 +81,17 @@ function loadBridgeConfig() {
   const stateDir = getStateDir();
   const cfgPath = path.join(stateDir, 'config.json');
   const cfg = readJsonOptional(cfgPath);
-  const token = process.env.DOT_BRIDGE_TOKEN?.trim() || String(cfg?.bearerToken || '').trim();
-  if (!token) throw new Error(`未找到 DSH Dot Bridge 凭证: ${cfgPath}`);
+  const mesh = readPeerMeshConfigSafe(stateDir);
+  const rawHubUrl = process.env.DOT_SEND_HUB_URL?.trim() || (typeof mesh?.hubUrl === 'string' ? mesh.hubUrl.trim() : '');
+  const hubUrl = rawHubUrl ? rawHubUrl.replace(/\/+$/, '') : null;
+
+  const peerAuth = hubUrl && mesh?.pairedHub?.peerToken && mesh?.instanceId
+    ? { instanceId: mesh.instanceId, peerToken: mesh.pairedHub.peerToken }
+    : null;
+  const token = process.env.DOT_SEND_HUB_TOKEN?.trim()
+    || process.env.DOT_BRIDGE_TOKEN?.trim()
+    || String(cfg?.bearerToken || '').trim();
+  if (!token && !peerAuth) throw new Error(`未找到 DSH Dot Bridge 凭证: ${cfgPath}`);
 
   let port = Number(process.env.DOT_BRIDGE_PORT || 0);
   if (!port) {
@@ -100,7 +110,7 @@ function loadBridgeConfig() {
     }
   }
   if (!port) port = Number(process.env.DOT_MOBILE_PORT || cfg?.port || 58471);
-  return { stateDir, port, token };
+  return { stateDir, port, token, hubUrl, peerAuth };
 }
 
 function usage(code = 0) {
@@ -168,13 +178,26 @@ function parseArgs(argv) {
 }
 
 async function callBridge(cfg, pathname, method = 'GET', body = null) {
-  const url = `http://127.0.0.1:${cfg.port}${pathname}`;
-  const headers = { Authorization: `Bearer ${cfg.token}` };
-  if (body !== null) headers['Content-Type'] = 'application/json';
+  const baseUrl = cfg.hubUrl || `http://127.0.0.1:${cfg.port}`;
+  const url = `${baseUrl}${pathname}`;
+  const bodyStr = body !== null ? JSON.stringify(body) : null;
+  let headers;
+  if (cfg.hubUrl && pathname.startsWith('/api/peer-node/') && cfg.peerAuth) {
+    headers = signPeerRequest({
+      peerToken: cfg.peerAuth.peerToken,
+      instanceId: cfg.peerAuth.instanceId,
+      method,
+      pathname,
+      bodyBytes: bodyStr || '',
+    });
+  } else {
+    headers = { Authorization: `Bearer ${cfg.token}` };
+  }
+  if (bodyStr !== null) headers['Content-Type'] = 'application/json';
   const res = await fetch(url, {
     method,
     headers,
-    ...(body !== null ? { body: JSON.stringify(body) } : {}),
+    ...(bodyStr !== null ? { body: bodyStr } : {}),
   });
   const text = await res.text();
   let parsed;
@@ -187,6 +210,42 @@ async function callBridge(cfg, pathname, method = 'GET', body = null) {
     throw new Error(parsed?.error || `HTTP ${res.status}`);
   }
   return parsed;
+}
+
+async function uploadRemoteFileToHub(cfg, item) {
+  const bytes = fs.readFileSync(item.filePath);
+  const pathname = '/api/peer-node/inbox-upload';
+  const encodedName = encodeURIComponent(item.displayName || path.basename(item.filePath));
+  const extraHeaders = {
+    'X-File-Name': encodedName,
+    'X-Attachment-Kind': String(item.kind || 'auto'),
+    'X-Source-Tag': String(item.sourceTag || 'dot-send'),
+    'Content-Type': 'application/octet-stream',
+    'Content-Length': String(bytes.length),
+  };
+  const uploadSha = computeStreamingUploadSha256({
+    'x-file-name': encodedName,
+    'content-length': String(bytes.length),
+  });
+  const authHeaders = cfg.peerAuth
+    ? signPeerRequest({
+        peerToken: cfg.peerAuth.peerToken,
+        instanceId: cfg.peerAuth.instanceId,
+        method: 'POST',
+        pathname,
+        bodySha256Override: uploadSha,
+      })
+    : { Authorization: `Bearer ${cfg.token}` };
+  const res = await fetch(`${cfg.hubUrl}${pathname}`, {
+    method: 'POST',
+    headers: { ...authHeaders, ...extraHeaders },
+    body: bytes,
+  });
+  const parsed = await res.json();
+  if (!res.ok || !parsed?.ok || !parsed.attachment) {
+    throw new Error(parsed?.error || `跨机附件上传失败 (HTTP ${res.status})`);
+  }
+  return parsed.attachment;
 }
 
 function extractMarkdownTitle(markdown, fallbackName) {
@@ -320,17 +379,38 @@ async function main() {
     throw new Error(`未知子命令: ${cmd}（支持 send / image / images / video / audio / file / html / article / status）`);
   }
 
-  const out = await callBridge(cfg, '/api/inbox/push', 'POST', {
-    title,
-    text,
-    surface: flags.whisper ? 'whisper' : 'card',
-    quickReplies: flags.quickReplies,
-    files,
-    urgent: Boolean(flags.urgent),
-    skipWeChatFallback: !flags['wechat-fallback'],
-    source: sourceTag,
-    dryRun: Boolean(flags['dry-run']),
-  });
+  let out;
+  if (cfg.hubUrl) {
+    const uploadedAttachments = [];
+    if (!flags['dry-run']) {
+      for (const item of files) {
+        uploadedAttachments.push(await uploadRemoteFileToHub(cfg, item));
+      }
+    }
+    out = await callBridge(cfg, '/api/peer-node/inbox-push', 'POST', {
+      title,
+      text,
+      surface: flags.whisper ? 'whisper' : 'card',
+      quickReplies: flags.quickReplies,
+      attachments: uploadedAttachments,
+      urgent: Boolean(flags.urgent),
+      skipWeChatFallback: !flags['wechat-fallback'],
+      source: sourceTag,
+      dryRun: Boolean(flags['dry-run']),
+    });
+  } else {
+    out = await callBridge(cfg, '/api/inbox/push', 'POST', {
+      title,
+      text,
+      surface: flags.whisper ? 'whisper' : 'card',
+      quickReplies: flags.quickReplies,
+      files,
+      urgent: Boolean(flags.urgent),
+      skipWeChatFallback: !flags['wechat-fallback'],
+      source: sourceTag,
+      dryRun: Boolean(flags['dry-run']),
+    });
+  }
 
   if (flags.json) {
     console.log(JSON.stringify(out, null, 2));

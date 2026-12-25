@@ -108,13 +108,19 @@ export function createMuseController({
     const microCards = Array.isArray(proactiveState?.microCards) && proactiveState.microCards.length
       ? proactiveState.microCards
       : (Array.isArray(companionExtras?.microCards) ? companionExtras.microCards : []);
+    const mergedDossiers = Array.isArray(companionExtras?.peerDossiers) && companionExtras.peerDossiers.length
+      ? mergeByIdOrKey(sessionRows?.dossiers, companionExtras.peerDossiers, item => item?.id)
+      : sessionRows?.dossiers;
     return {
       ...connections,
       ...sessionRows,
+      ...(mergedDossiers ? { dossiers: mergedDossiers } : {}),
       ...proactiveState,
       reminders,
       scheduleItems,
       microCards,
+      powerGuard: companionExtras?.powerGuard ?? null,
+      peers: Array.isArray(companionExtras?.peers) ? companionExtras.peers : [],
       ok: true,
       ...await buildMuseMemorySnapshot({personalProfile, museIntelligence}),
       ...projectMuseDigest(dailyDigest?.desktopSummary?.()),
@@ -321,6 +327,39 @@ export function createMuseController({
             operation: input.operation,
           });
         }
+      } else if (action === 'power_guard_update') {
+        if (typeof mobileCompanion?.actDesktopPowerGuard !== 'function') {
+          result = { ok: false, code: 'UNAVAILABLE', error: '防休眠设置服务暂不可用。' };
+        } else {
+          result = await mobileCompanion.actDesktopPowerGuard({
+            alwaysOnAc: input.alwaysOnAc,
+            enabled: input.enabled,
+          });
+        }
+      } else if (action === 'peer_pin_generate') {
+        result = await mobileCompanion?.actDesktopPeers?.({ operation: 'pin', rotate: input.rotate !== false })
+          ?? { ok: false, code: 'UNAVAILABLE', error: '多电脑协同服务暂不可用。' };
+      } else if (action === 'peer_pair') {
+        result = await mobileCompanion?.actDesktopPeers?.({
+          operation: 'pair',
+          baseUrl: input.baseUrl,
+          pin: input.pin,
+          label: input.label,
+          preferPeerForWorkstation: input.preferPeerForWorkstation,
+        }) ?? { ok: false, code: 'UNAVAILABLE', error: '多电脑协同服务暂不可用。' };
+      } else if (action === 'peer_probe') {
+        result = await mobileCompanion?.actDesktopPeers?.({ operation: 'probe', peerId: input.peerId })
+          ?? { ok: false, code: 'UNAVAILABLE', error: '多电脑协同服务暂不可用。' };
+      } else if (action === 'peer_update') {
+        result = await mobileCompanion?.actDesktopPeers?.({
+          operation: 'update',
+          peerId: input.peerId,
+          preferPeerForWorkstation: input.preferPeerForWorkstation,
+          label: input.label,
+        }) ?? { ok: false, code: 'UNAVAILABLE', error: '多电脑协同服务暂不可用。' };
+      } else if (action === 'peer_unpair') {
+        result = await mobileCompanion?.actDesktopPeers?.({ operation: 'unpair', peerId: input.peerId })
+          ?? { ok: false, code: 'UNAVAILABLE', error: '多电脑协同服务暂不可用。' };
       } else {
         return { ok: false, code: 'UNKNOWN_ACTION', error: '不支持这项操作，没有改动任何内容。' };
       }

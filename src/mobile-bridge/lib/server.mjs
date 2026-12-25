@@ -27,8 +27,14 @@ import { ensureCloudflaredBinary, findCloudflaredBinary, startQuickTunnel } from
 import { DeviceToolHub, READ_ONLY_BLOCKED_DEVICE_TOOLS } from './device-tool-hub.mjs';
 import { DotBridgeStore, sanitizeForMobileText } from './dot-store.mjs';
 import { MAX_UPLOAD_ATTACHMENT_BYTES, streamAttachmentResponse } from './media-inbox.mjs';
+import { createPeerMesh } from './peer-mesh.mjs';
 
-const { version } = createRequire(import.meta.url)('../../../package.json');
+const requirePkg = createRequire(import.meta.url);
+const { version } = fs.existsSync(new URL('../package.json', import.meta.url))
+  ? requirePkg('../package.json')
+  : requirePkg('../../../package.json');
+
+const CORS_ALLOW_HEADERS = 'Authorization, Content-Type, X-File-Name, X-Attachment-Kind, X-Source-Tag, X-Dot-Peer-Id, X-Dot-Peer-Ts, X-Dot-Peer-Nonce, X-Dot-Peer-Signature';
 
 function sendJson(res, status, payload, req = null) {
   const raw = Buffer.from(JSON.stringify(payload), 'utf8');
@@ -37,7 +43,7 @@ function sendJson(res, status, payload, req = null) {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-File-Name, X-Attachment-Kind, X-Source-Tag',
+    'Access-Control-Allow-Headers': CORS_ALLOW_HEADERS,
     'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
   };
   if (raw.length >= 1024 && /\bgzip\b/.test(acceptEncoding)) {
@@ -128,12 +134,18 @@ const REMOTE_MOBILE_EXACT_ROUTES = Object.freeze({
     '/api/workers/status',
     '/api/actions/pending',
     '/api/device/capabilities',
+    '/api/settings/power-guard',
+    '/api/peers',
   ]),
   POST: new Set([
     '/api/task-page',
     '/api/meetings',
     '/api/pair',
     '/api/pair/request-pin',
+    '/api/settings/power-guard',
+    '/api/peers/pin',
+    '/api/peers/pair',
+    '/api/peers/exchange',
     '/api/attachments/upload',
     '/api/onboarding/accept-proposal',
     '/api/library/save',
@@ -184,6 +196,10 @@ const REMOTE_MOBILE_PATTERN_ROUTES = Object.freeze([
   { methods: new Set(['POST']), pattern: /^\/api\/sessions\/[^/]+\/(control|questions\/answer)$/ },
   { methods: new Set(['POST']), pattern: /^\/api\/dossiers\/[^/]+\/(steer|act)$/ },
   { methods: new Set(['POST']), pattern: /^\/api\/actions\/[^/]+\/confirm$/ },
+  { methods: new Set(['POST', 'DELETE']), pattern: /^\/api\/peers\/[^/]+$/ },
+  { methods: new Set(['POST']), pattern: /^\/api\/peers\/[^/]+\/probe$/ },
+  { methods: new Set(['GET', 'POST']), pattern: /^\/api\/peers\/[^/]+\/outbox$/ },
+  { methods: new Set(['GET', 'POST']), pattern: /^\/api\/peer-node\/(?:health|activity|delta|delta-ack|merge-back|chat|push|outbox-deliver|outbox-ack|sessions|outputs|live|workspaces|inbox-upload|inbox-push|unpair)(?:\/[^/]+)?$/ },
 ]);
 
 export function isAllowedRemoteMobileRoute(method, pathname) {
@@ -280,6 +296,7 @@ export function createDotMobileServer({
   dotMemoryHome = undefined,
   codexHome = undefined,
   liveOptions = {},
+  peerOptions = {},
   streamKeepaliveMs = 15_000,
 } = {}) {
   const loaded = loadOrCreateBridgeConfig(stateDir);
@@ -328,10 +345,30 @@ export function createDotMobileServer({
     codexHome,
     deviceToolHub,
   });
-  // A separate Harness profile must not discover the user's personal AG bridge.
+  // A separate Harness profile must not discover the user's personal AG/Qoder bridge unless explicitly pointed via env/options.
   const useHostAg = dshHome && path.resolve(dshHome) === path.resolve(os.homedir(), '.dsh');
-  const liveDesk = createLiveDesk({ agConfig:useHostAg ? undefined : null, ...liveOptions, stateDir: resolvedStateDir, getToken: () => ensureLatestConfig().bearerToken,
-    codexHome: store.codexHome });
+  const explicitAgDir = process.env.AG_MOBILE_STATE_DIR && path.resolve(process.env.AG_MOBILE_STATE_DIR) !== path.resolve(os.homedir(), '.gemini', 'ag-mobile-bridge')
+    ? path.resolve(process.env.AG_MOBILE_STATE_DIR)
+    : null;
+  const defaultAgConfig = useHostAg
+    ? path.join(process.env.AG_MOBILE_STATE_DIR || path.join(os.homedir(), '.gemini', 'ag-mobile-bridge'), 'config.json')
+    : (explicitAgDir ? path.join(explicitAgDir, 'config.json') : null);
+  const resolvedAgConfig = liveOptions.agConfig !== undefined ? liveOptions.agConfig : defaultAgConfig;
+  const explicitQoderDir = process.env.QODER_MOBILE_STATE_DIR && path.resolve(process.env.QODER_MOBILE_STATE_DIR) !== path.resolve(os.homedir(), '.qoder-mobile-bridge')
+    ? path.resolve(process.env.QODER_MOBILE_STATE_DIR)
+    : null;
+  const defaultQoderConfig = useHostAg
+    ? path.join(process.env.QODER_MOBILE_STATE_DIR || path.join(os.homedir(), '.qoder-mobile-bridge'), 'config.json')
+    : (explicitQoderDir ? path.join(explicitQoderDir, 'config.json') : null);
+  const resolvedQoderConfig = peerOptions.qoderConfig !== undefined ? peerOptions.qoderConfig : defaultQoderConfig;
+
+  const liveDesk = createLiveDesk({
+    agConfig: resolvedAgConfig,
+    ...liveOptions,
+    stateDir: resolvedStateDir,
+    getToken: () => ensureLatestConfig().bearerToken,
+    codexHome: store.codexHome,
+  });
   const meetings = createMeetingRecovery({stateDir:resolvedStateDir});
   const taskPages = createTaskPages({
     identity: () => {
@@ -355,6 +392,7 @@ export function createDotMobileServer({
   };
 
   let boundPort = listenPort;
+  let boundHost = '::';
   const butlerEndpointPath = path.join(resolvedStateDir, 'butler-endpoint.json');
   const actualPort = () => boundPort;
   const connectionUrls = () => {
@@ -417,6 +455,31 @@ export function createDotMobileServer({
   store.on(store.supportsDirtyEvent ? 'dirty' : 'change', broadcastSnapshot);
   store.on('approval_staged', (widget) => broadcastSseEvent('approval_staged', widget));
   store.on('approval_resolved', (widget) => broadcastSseEvent('approval_resolved', widget));
+
+  const peerMesh = createPeerMesh({
+    stateDir: resolvedStateDir,
+    version,
+    getSelfInfo: () => ({
+      deviceName: ensureLatestConfig().deviceName,
+      port: actualPort(),
+      loopbackBound: boundHost === '127.0.0.1' || boundHost === '::1',
+      ...connectionUrls(),
+    }),
+    getHubBearerToken: () => ensureLatestConfig().bearerToken,
+    store,
+    localLiveDesk: liveDesk,
+    agConfig: resolvedAgConfig,
+    qoderConfig: resolvedQoderConfig,
+    qoderBridgeUrl: peerOptions.qoderBridgeUrl || null,
+    qoderBridgeToken: peerOptions.qoderBridgeToken || null,
+    fetchImpl: peerOptions.fetchImpl || fetchImpl,
+    ...(peerOptions.syncIntervalMs !== undefined ? { syncIntervalMs: peerOptions.syncIntervalMs } : {}),
+    ...(peerOptions.pushDebounceMs !== undefined ? { pushDebounceMs: peerOptions.pushDebounceMs } : {}),
+    ...(peerOptions.leaseTtlMs !== undefined ? { leaseTtlMs: peerOptions.leaseTtlMs } : {}),
+    ...(peerOptions.probeTimeoutMs !== undefined ? { probeTimeoutMs: peerOptions.probeTimeoutMs } : {}),
+    onMeshChanged: broadcastSnapshot,
+  });
+  store.attachPeerMesh(peerMesh);
 
   let beaconSyncPromise = Promise.resolve();
   const runSyncBeacons = async (remoteUrlOverride) => {
@@ -484,7 +547,7 @@ export function createDotMobileServer({
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-File-Name, X-Attachment-Kind, X-Source-Tag',
+        'Access-Control-Allow-Headers': CORS_ALLOW_HEADERS,
         'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
       });
       res.end();
@@ -742,10 +805,112 @@ export function createDotMobileServer({
         return;
       }
 
+      // Peer one-time 6-digit PIN exchange (rate-limited & constant-time PIN verified; handled before mobile Bearer gate)
+      if (req.method === 'POST' && pathname === '/api/peers/exchange') {
+        const clientKey = String(req.headers['cf-connecting-ip'] || req.socket?.remoteAddress || 'unknown');
+        const body = await readJsonBody(req, 64 * 1024);
+        const out = await peerMesh.exchangePin({
+          pin: body?.pin,
+          hubInfo: body?.hubInfo,
+          label: body?.label,
+          preferPeerForWorkstation: body?.preferPeerForWorkstation,
+          clientKey,
+        });
+        const { status = 200, ...payload } = out;
+        sendJson(res, status, payload, req);
+        return;
+      }
+
+      // Disjoint Peer-to-Peer authenticated mesh plane (`dot-peer-v1` HMAC + Bearer `peerToken`; loopback never bypasses)
+      if (pathname.startsWith('/api/peer-node/')) {
+        await peerMesh.handlePeerNodeRequest(req, res, urlObj, { sendJson });
+        return;
+      }
+
       // Require Bearer token for all routes below
       if (!isAuthorized(req, urlObj)) {
-        sendJson(res, 401, { ok: false, error: '凭证已失效，请在「连接」页重新配对电脑' });
+        sendJson(res, 401, { ok: false, code: 'unauthorized', error: '凭证已失效，请在「连接」页重新配对电脑' });
         return;
+      }
+
+      // Stage 31: Opt-in Always-On AC Host Power Guard Settings
+      if (pathname === '/api/settings/power-guard') {
+        if (req.method === 'GET') {
+          sendJson(res, 200, { ok: true, powerGuard: store.getPowerGuardStatus() }, req);
+          return;
+        }
+        if (req.method === 'POST') {
+          const body = await readJsonBody(req, 16 * 1024);
+          const powerGuard = store.updatePowerGuardSettings({
+            ...(typeof body?.enabled === 'boolean' ? { enabled: body.enabled } : {}),
+            ...(typeof body?.alwaysOnAc === 'boolean' ? { alwaysOnAc: body.alwaysOnAc } : {}),
+          });
+          sendJson(res, 200, { ok: true, powerGuard }, req);
+          return;
+        }
+      }
+
+      // Stage 31: Hub <-> Peer Control Plane (`/api/peers*`)
+      if (req.method === 'GET' && pathname === '/api/peers') {
+        sendJson(res, 200, peerMesh.listPeers(), req);
+        return;
+      }
+      if (req.method === 'POST' && pathname === '/api/peers/pin') {
+        const body = await readJsonBody(req, 16 * 1024);
+        sendJson(res, 200, peerMesh.generatePin({ rotate: body?.rotate !== false }), req);
+        return;
+      }
+      if (req.method === 'POST' && pathname === '/api/peers/pair') {
+        const body = await readJsonBody(req, 32 * 1024);
+        const out = await peerMesh.pairPeer({
+          baseUrl: body?.baseUrl,
+          pin: body?.pin,
+          label: body?.label,
+          preferPeerForWorkstation: body?.preferPeerForWorkstation,
+        });
+        const { status = 200, ...payload } = out;
+        sendJson(res, status, payload, req);
+        return;
+      }
+      const peerProbeMatch = pathname.match(/^\/api\/peers\/([^/]+)\/probe$/);
+      if (req.method === 'POST' && peerProbeMatch) {
+        const peerId = decodeURIComponent(peerProbeMatch[1]);
+        const out = await peerMesh.probePeer(peerId);
+        const { status = 200, ...payload } = out;
+        sendJson(res, status, payload, req);
+        return;
+      }
+      const peerOutboxMatch = pathname.match(/^\/api\/peers\/([^/]+)\/outbox$/);
+      if (peerOutboxMatch) {
+        const peerId = decodeURIComponent(peerOutboxMatch[1]);
+        if (req.method === 'GET') {
+          sendJson(res, 200, peerMesh.listOutbox(peerId), req);
+          return;
+        }
+        if (req.method === 'POST') {
+          const body = await readJsonBody(req, 128 * 1024);
+          const out = await peerMesh.enqueueOrDeliverOutbox(peerId, body || {});
+          const { status = 200, ...payload } = out;
+          sendJson(res, status, payload, req);
+          return;
+        }
+      }
+      const peerSingleMatch = pathname.match(/^\/api\/peers\/([^/]+)$/);
+      if (peerSingleMatch && !['pin', 'pair', 'exchange'].includes(peerSingleMatch[1])) {
+        const peerId = decodeURIComponent(peerSingleMatch[1]);
+        if (req.method === 'POST') {
+          const body = await readJsonBody(req, 32 * 1024);
+          const out = peerMesh.updatePeer(peerId, body || {});
+          const { status = 200, ...payload } = out;
+          sendJson(res, status, payload, req);
+          return;
+        }
+        if (req.method === 'DELETE') {
+          const out = await peerMesh.removePeer(peerId);
+          const { status = 200, ...payload } = out;
+          sendJson(res, status, payload, req);
+          return;
+        }
       }
 
       if (req.method === 'POST' && ['/api/task-page','/api/task-page/owner','/api/meetings'].includes(pathname)) {
@@ -935,10 +1100,11 @@ export function createDotMobileServer({
           return;
         }
         const act = liveMatch[2];
-        const out = act === 'history' ? await liveDesk.history(session)
-          : act === 'link' ? await liveDesk.link(session, body?.action)
-          : act === 'new' ? await liveDesk.create(session, body)
-          : await liveDesk.send(session, body);
+        const activeLiveDesk = peerMesh.federateLiveDesk;
+        const out = act === 'history' ? await activeLiveDesk.history(session)
+          : act === 'link' ? await activeLiveDesk.link(session, body?.action)
+          : act === 'new' ? await activeLiveDesk.create(session, body)
+          : await activeLiveDesk.send(session, body);
         if (token !== ensureLatestConfig().bearerToken) {
           sendJson(res, 401, { ok: false, status: 'not_bound' });
           return;
@@ -1107,7 +1273,7 @@ export function createDotMobileServer({
       const outputDetailMatch = pathname.match(/^\/api\/outputs\/([^/]+)$/);
       if (req.method === 'GET' && outputDetailMatch) {
         const outputId = decodeURIComponent(outputDetailMatch[1]);
-        const item = store.getOutputDetail(outputId);
+        const item = store.getOutputDetail(outputId) || (await peerMesh.findPeerOutputDetail(outputId));
         if (!item) {
           sendJson(res, 404, { ok: false, error: '未找到该成品文稿' });
           return;
@@ -1139,12 +1305,21 @@ export function createDotMobileServer({
 
       const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
       if (req.method === 'GET' && sessionMatch) {
-        const session = await store.getSession(decodeURIComponent(sessionMatch[1]));
+        const sid = decodeURIComponent(sessionMatch[1]);
+        const wantCompact = urlObj.searchParams.get('compactHistory') === '1';
+        if (!store.hasLocalSession(sid) && peerMesh.ownsDossier(sid)) {
+          const fedSession = await peerMesh.federateGetSession(sid, { compactHistory: wantCompact });
+          if (fedSession) {
+            sendJson(res, 200, { ok: true, ...fedSession });
+            return;
+          }
+        }
+        const session = await store.getSession(sid);
         if (!session) {
           sendJson(res, 404, { ok: false, error: '未找到该会话' });
           return;
         }
-        const compactHistory = urlObj.searchParams.get('compactHistory') === '1'
+        const compactHistory = wantCompact
           ? store.getCompactHistory(session.dossier.id) : null;
         sendJson(res, 200, { ok: true, ...session, ...(compactHistory ? { compactHistory } : {}) });
         return;
@@ -1206,6 +1381,13 @@ export function createDotMobileServer({
 
       if (req.method === 'POST' && pathname === '/api/reminders') {
         const body = await readJsonBody(req);
+        if (peerMesh.getOnlinePrimaryPeer() && !store.hasInFlightForegroundTurn()) {
+          const routed = await peerMesh.routeTransparentToPrimary('reminder', body, { timeoutMs: 8_000 });
+          if (routed) {
+            sendJson(res, routed.ok ? 200 : 400, { ...routed, snapshot: store.getSnapshot() });
+            return;
+          }
+        }
         const out = await store.manageReminder(body);
         sendJson(res, out.ok ? 200 : 400, out);
         return;
@@ -1490,6 +1672,13 @@ export function createDotMobileServer({
 
       if (req.method === 'POST' && pathname === '/api/memory/traits') {
         const body = await readJsonBody(req);
+        if (peerMesh.getOnlinePrimaryPeer() && !store.hasInFlightForegroundTurn()) {
+          const routed = await peerMesh.routeTransparentToPrimary('memory_trait', body, { timeoutMs: 8_000 });
+          if (routed) {
+            sendJson(res, 200, { ...routed, snapshot: store.getSnapshot() });
+            return;
+          }
+        }
         const out = store.upsertTrait(body);
         sendJson(res, 200, out);
         return;
@@ -1497,6 +1686,13 @@ export function createDotMobileServer({
 
       if (req.method === 'POST' && pathname === '/api/memory/items') {
         const body = await readJsonBody(req);
+        if (peerMesh.getOnlinePrimaryPeer() && !store.hasInFlightForegroundTurn()) {
+          const routed = await peerMesh.routeTransparentToPrimary('memory_item', body, { timeoutMs: 8_000 });
+          if (routed) {
+            sendJson(res, routed.ok ? 200 : 400, { ...routed, snapshot: store.getSnapshot() });
+            return;
+          }
+        }
         const out = await store.upsertMemoryItem(body);
         sendJson(res, out.ok ? 200 : 400, out);
         return;
@@ -1504,6 +1700,13 @@ export function createDotMobileServer({
 
       if (req.method === 'POST' && pathname === '/api/memory/notes') {
         const body = await readJsonBody(req);
+        if (peerMesh.getOnlinePrimaryPeer() && !store.hasInFlightForegroundTurn()) {
+          const routed = await peerMesh.routeTransparentToPrimary('memory_note', body, { timeoutMs: 8_000 });
+          if (routed) {
+            sendJson(res, 200, { ...routed, snapshot: store.getSnapshot() });
+            return;
+          }
+        }
         const out = store.upsertNote(body);
         sendJson(res, 200, out);
         return;
@@ -1590,6 +1793,7 @@ export function createDotMobileServer({
       server.once('error', reject);
       server.listen(listenPort, host, () => {
         serverStopped = false;
+        boundHost = String(host || '::');
         const addr = server.address();
         boundPort = typeof addr === 'object' && addr ? addr.port : listenPort;
         meetings.start();
@@ -1698,6 +1902,7 @@ export function createDotMobileServer({
           store.refreshDesktopPendingInputs().catch(() => {});
         }, 3_000);
         desktopPendingInterval.unref();
+        peerMesh.start();
 
         resolve({
           port: boundPort,
@@ -1742,12 +1947,13 @@ export function createDotMobileServer({
         server.close(() => resolve());
         server.closeAllConnections?.();
       };
-      finishStop();
+      void peerMesh.stop().catch(() => {}).finally(finishStop);
     });
 
   return {
     server,
     store,
+    peerMesh,
     start,
     stop,
     close: stop,

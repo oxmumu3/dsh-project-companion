@@ -20,7 +20,7 @@ import {createMuseViews} from './muse/muse-views.jsx';
 const museSnapshotFields = [
   'profile', 'digest', 'superagent', 'workspaceBrief', 'staleProjectMemories', 'mobile',
   'dossiers', 'carouselCards', 'microCards', 'memoryItems', 'routines', 'connectors', 'contextMode', 'mountedWorkspaces',
-  'liveInsight', 'proactiveSettings', 'scheduleItems', 'reminders',
+  'liveInsight', 'proactiveSettings', 'scheduleItems', 'reminders', 'powerGuard', 'peers', 'peerSelf',
 ];
 const updateMuseSnapshot = (previous, value) => ({
   ...previous,

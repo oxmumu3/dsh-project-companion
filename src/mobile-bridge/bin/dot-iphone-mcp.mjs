@@ -14,7 +14,13 @@ if (!cmd) {
   const __filename = fileURLToPath(import.meta.url);
   const __dirname = path.dirname(__filename);
   const bridgeBin = path.join(__dirname, 'dot-mobile-bridge.mjs');
-  const { version } = createRequire(import.meta.url)('../../../package.json');
+  const reqPkg = createRequire(import.meta.url);
+  let version;
+  try {
+    ({ version } = reqPkg('../package.json'));
+  } catch {
+    ({ version } = reqPkg('../../../package.json'));
+  }
 
   if (cmd === '--version' || cmd === '-v') {
     console.log(`dot-iphone-mcp/${version}`);

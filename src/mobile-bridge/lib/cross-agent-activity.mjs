@@ -12,6 +12,7 @@ export const CROSS_AGENT_LABELS = Object.freeze({
   antigravity: 'Antigravity',
   codex: 'Codex',
   'claude-code': 'Claude Code',
+  qoder: 'Qoder',
   hermes: 'Hermes',
   workbuddy: 'WorkBuddy',
   cursor: 'Cursor',
@@ -483,6 +484,18 @@ export function buildCrossAgentActivity({
       status: String(turn.status || 'done').trim().toLowerCase(),
     }));
 
+    const peerId = typeof latest.peerId === 'string' && latest.peerId.trim() ? latest.peerId.trim().slice(0, 80) : null;
+    const peerDeviceName = peerId && typeof latest.peerDeviceName === 'string' && latest.peerDeviceName.trim()
+      ? sanitizeCrossAgentText(latest.peerDeviceName, '随身工作电脑', 60)
+      : null;
+    const peerOnline = peerId && typeof latest.peerOnline === 'boolean' ? latest.peerOnline : null;
+    const peerStatusLabel = peerId
+      ? (typeof latest.peerStatusLabel === 'string' && latest.peerStatusLabel.trim()
+        ? sanitizeCrossAgentText(latest.peerStatusLabel, peerOnline === false ? '待机休眠' : '在线', 24)
+        : (peerOnline === false ? '待机休眠' : '在线'))
+      : null;
+    const effectiveStatus = peerOnline === false && status === 'running' ? 'waiting' : status;
+
     allThreads.push({
       id,
       agent,
@@ -491,7 +504,7 @@ export function buildCrossAgentActivity({
       workspace,
       title,
       summary,
-      status,
+      status: effectiveStatus,
       isActiveTask,
       isDismissed,
       isHandedOff,
@@ -503,6 +516,12 @@ export function buildCrossAgentActivity({
       lastTs,
       relativeTime: formatCrossAgentTime(lastTs, nowMs),
       turns: recentTurns,
+      ...(peerId ? {
+        peerId,
+        peerDeviceName: peerDeviceName || '随身工作电脑',
+        peerOnline: peerOnline !== false,
+        peerStatusLabel,
+      } : {}),
     });
   }
 

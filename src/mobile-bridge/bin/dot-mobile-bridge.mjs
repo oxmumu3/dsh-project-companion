@@ -71,8 +71,18 @@ async function main() {
     const instance = createDotMobileServer({
       stateDir,
       dshHome,
+      enableBonjour: process.env.DOT_MOBILE_DISABLE_BONJOUR !== '1',
+      enableTunnel: process.env.DOT_MOBILE_DISABLE_TUNNEL !== '1',
+      enableRendezvous: process.env.DOT_MOBILE_DISABLE_RENDEZVOUS !== '1',
+      enableNotifications: process.env.DOT_MOBILE_DISABLE_NOTIFICATIONS !== '1',
+      ...(process.env.DOT_MEMORY_HOME ? { dotMemoryHome: path.resolve(process.env.DOT_MEMORY_HOME) } : {}),
+      ...(process.env.CODEX_HOME && path.resolve(process.env.CODEX_HOME) !== path.resolve(os.homedir(), '.codex')
+        ? { codexHome: path.resolve(process.env.CODEX_HOME) }
+        : {}),
     });
-    const started = await instance.start();
+    const started = await instance.start(
+      process.env.DOT_BIND_HOST ? { host: process.env.DOT_BIND_HOST } : undefined,
+    );
     console.log(
       `[dot-mobile-bridge] listening on 0.0.0.0:${started.port} (${started.config.deviceName})`
     );

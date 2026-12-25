@@ -114,7 +114,7 @@ const CONFIRM_KIND_MAP = {
 function buildPayload(positionals, flags) {
   const domain = positionals[0];
   const sub = positionals[1];
-  if (!domain) throw new Error('Usage: dot-butler-ctl <status|reminder|memory|routine|confirm|delegate|dossier|doc|search|wiki|track|respond|verify-brief|worker|device|library|ledger> ...');
+  if (!domain) throw new Error('Usage: dot-butler-ctl <status|reminder|memory|routine|confirm|delegate|dossier|doc|search|wiki|track|respond|verify-brief|worker|device|library|ledger|peer> ...');
 
   if (domain === 'status') {
     return { tool: 'status', args: {} };
@@ -279,6 +279,9 @@ function buildPayload(positionals, flags) {
         ...(flags.workspace ? { workspace: String(flags.workspace) } : {}),
         ...(flags['session-id'] ? { sessionId: String(flags['session-id']) } : {}),
         ...(agentPreset ? { agentPreset } : {}),
+        ...(flags.target ? { target: String(flags.target) } : {}),
+        ...(flags['peer-id'] ? { peerId: String(flags['peer-id']) } : {}),
+        ...(flags['require-peer'] !== undefined ? { requirePeerLocal: toBool(flags['require-peer'], false) } : {}),
       },
     };
   }
@@ -526,6 +529,21 @@ function buildPayload(positionals, flags) {
         ...(flags.tags ? { tags: String(flags.tags) } : {}),
         ...(flags.pinned !== undefined ? { pinned: toBool(flags.pinned, true) } : {}),
         ...(flags.lock !== undefined ? { projectLocked: toBool(flags.lock, true) } : {}),
+      },
+    };
+  }
+
+  if (domain === 'peer' || domain === 'peers') {
+    const action = sub || flags.action || 'list';
+    const prompt = flags['prompt-stdin'] ? readStdin() : (flags.prompt || flags.text || '');
+    return {
+      tool: 'peer',
+      args: {
+        action,
+        ...(flags['peer-id'] || flags.id ? { peerId: String(flags['peer-id'] || flags.id) } : {}),
+        ...(flags.title ? { title: String(flags.title) } : {}),
+        ...(prompt ? { prompt: String(prompt) } : {}),
+        ...(flags.workspace ? { workspace: String(flags.workspace) } : {}),
       },
     };
   }

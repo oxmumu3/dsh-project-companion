@@ -631,6 +631,7 @@ function loadState(statePath) {
     acceptedOnboardingProposalIds: list(stored.acceptedOnboardingProposalIds).filter((id) => typeof id === 'string' && id.trim()),
     soloDocuments: list(stored.soloDocuments).filter((doc) => doc && typeof doc.id === 'string' && typeof doc.markdown === 'string'),
     soloMergeReceipts: object(stored.soloMergeReceipts),
+    standbyMergeReceipts: object(stored.standbyMergeReceipts),
     pendingSoloHandoffMessages: list(stored.pendingSoloHandoffMessages).filter((m) => m && typeof m.id === 'string' && typeof m.text === 'string'),
     migrations: object(stored.migrations),
   };
@@ -726,9 +727,11 @@ export class DotBridgeStore extends EventEmitter {
     }
     this.powerGuard = proactive.powerGuard ?? createPowerGuard({
       enabled: this.state.bridgePreferences?.preventIdleSleep !== false,
+      alwaysOnAc: this.state.bridgePreferences?.alwaysOnAc === true,
       tailMs: proactive.powerGuardTailMs,
       spawnImpl: proactive.powerGuardSpawnImpl,
     });
+    this.peerMesh = null;
     this.backgroundHealth = createBackgroundHealthTracker({
       threshold: proactive.backgroundFailureThreshold ?? 3,
       initialState: this.state.backgroundHealth,
@@ -902,7 +905,7 @@ export class DotBridgeStore extends EventEmitter {
     return out.sort((a, b) => Date.parse(b.ts || 0) - Date.parse(a.ts || 0)).slice(0, limit);
   }
 
-  listCrossAgentSessions({ includeDismissed = false, sinceDays = 7, extraSessions = [] } = {}) {
+  listCrossAgentSessions({ includeDismissed = false, sinceDays = 7, extraSessions = [], localOnly = false } = {}) {
     const rawHandoffs = this.#readLocalHandoffs({ limit: 300, sinceDays });
     const directCodex = readCodexDirectSessions({
       codexHome: this.codexHome,
@@ -910,9 +913,20 @@ export class DotBridgeStore extends EventEmitter {
       cache: this.#codexRolloutCache,
     });
     const mergedHandoffs = mergeDirectCodexSessions(rawHandoffs, directCodex);
+    const localCombined = [...mergedHandoffs, ...extraSessions];
+    const localThreadIds = new Set(
+      localCombined
+        .filter((r) => r && typeof r === 'object')
+        .map((r) => `ext:${String(r.agent || 'custom').trim().toLowerCase()}:${String(r.sessionId || r.id || 'unknown').trim()}`),
+    );
+    const peerHandoffs = !localOnly && this.peerMesh?.hasPeers?.()
+      ? this.peerMesh.getMergedPeerHandoffs({ sinceDays }).filter(
+          (r) => !localThreadIds.has(`ext:${String(r.agent || 'custom').trim().toLowerCase()}:${String(r.sessionId || r.id || 'unknown').trim()}`),
+        )
+      : [];
     const built = buildCrossAgentActivity({
-      handoffs: [...mergedHandoffs, ...extraSessions],
-      maxSessions: 60 + extraSessions.length,
+      handoffs: [...localCombined, ...peerHandoffs],
+      maxSessions: 60 + extraSessions.length + peerHandoffs.length,
       dismissedIds: this.state.crossAgentDismissedIds,
       handedOffMap: this.state.crossAgentHandedOffMap,
       nowMs: Date.now(),
@@ -1188,6 +1202,7 @@ export class DotBridgeStore extends EventEmitter {
     const prefs = object(this.state?.bridgePreferences);
     return {
       preventIdleSleep: prefs.preventIdleSleep !== false,
+      alwaysOnAc: prefs.alwaysOnAc === true,
       reminderDrafts: prefs.reminderDrafts === true,
       pushWhenActive: prefs.pushWhenActive === true,
       strictRelayPushPrivacy: prefs.strictRelayPushPrivacy === true,
@@ -1195,7 +1210,46 @@ export class DotBridgeStore extends EventEmitter {
   }
 
   getPowerGuardStatus() {
-    return this.powerGuard.status();
+    const st = this.powerGuard.status();
+    return {
+      alwaysOnAc: this.state?.bridgePreferences?.alwaysOnAc === true,
+      mode: st.enabled === false ? 'disabled' : (st.alwaysOnAc ? 'always_on_ac' : 'task_scoped'),
+      ...st,
+    };
+  }
+
+  updatePowerGuardSettings(patch = {}) {
+    const raw = object(patch);
+    this.state.bridgePreferences ??= {};
+    const nextPatch = {};
+    if (typeof raw.enabled === 'boolean') {
+      this.state.bridgePreferences.preventIdleSleep = raw.enabled;
+      nextPatch.enabled = raw.enabled;
+    }
+    if (typeof raw.alwaysOnAc === 'boolean') {
+      this.state.bridgePreferences.alwaysOnAc = raw.alwaysOnAc;
+      nextPatch.alwaysOnAc = raw.alwaysOnAc;
+    }
+    if (typeof this.powerGuard.configure === 'function') {
+      this.powerGuard.configure(nextPatch);
+    } else {
+      if (typeof nextPatch.enabled === 'boolean') this.powerGuard.setEnabled?.(nextPatch.enabled);
+      if (typeof nextPatch.alwaysOnAc === 'boolean') this.powerGuard.setAlwaysOnAc?.(nextPatch.alwaysOnAc);
+    }
+    this.#saveState();
+    return this.getPowerGuardStatus();
+  }
+
+  attachPeerMesh(peerMesh) {
+    this.peerMesh = peerMesh || null;
+  }
+
+  hasInFlightForegroundTurn() {
+    return Boolean(this.#turns.size > 0 || this.#activeChatRun);
+  }
+
+  hasLocalSession(id) {
+    return Boolean(id && this.#readSession(id));
   }
 
   getBackgroundHealthSummary() {
@@ -1332,13 +1386,14 @@ export class DotBridgeStore extends EventEmitter {
   }
 
   startWatchingDsh() {
-    this.stopWatchingDsh();
+    this.stopWatchingDsh({ disposePowerGuard: false });
+    this.powerGuard?.resume?.();
     this.#scheduler = new AbortController();
     const refresh = () => this.#emitChange();
     this.#watchStops = [this.sessionAdapter.watch(refresh), this.connectorLedger.watch(refresh)];
   }
 
-  stopWatchingDsh() {
+  stopWatchingDsh({ disposePowerGuard = true } = {}) {
     this.#scheduler.abort();
     if (this.#warmSessionTask) clearImmediate(this.#warmSessionTask);
     this.#warmSessionTask = null;
@@ -1350,7 +1405,9 @@ export class DotBridgeStore extends EventEmitter {
       clearTimeout(entry.timer);
     }
     this.#pendingDelayedPushes.clear();
-    this.powerGuard?.dispose?.();
+    if (disposePowerGuard) {
+      this.powerGuard?.dispose?.();
+    }
   }
 
   isDshDetected() {
@@ -1664,7 +1721,7 @@ export class DotBridgeStore extends EventEmitter {
     return dossier && this.#withPrivateDraft(dossier);
   }
 
-  listAllSessions() {
+  listAllSessions({ localOnly = false } = {}) {
     const visible = (item) => item
       && !item.preparing
       && !this.state.dismissedPrebakeIds.includes(item.id)
@@ -1682,6 +1739,12 @@ export class DotBridgeStore extends EventEmitter {
       if (!visible(item) || byId.has(item.id)) continue;
       byId.set(item.id, publicDossier({ ...this.#withPrivateDraft(item), sessionChannel: 'mobile', messages: [] }));
     }
+    if (!localOnly && this.peerMesh?.hasPeers?.()) {
+      for (const peerItem of this.peerMesh.getMergedPeerDossiers()) {
+        if (!peerItem?.id || byId.has(peerItem.id)) continue;
+        byId.set(peerItem.id, { ...peerItem, messages: [] });
+      }
+    }
     const sessions = [...byId.values()].sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
     return cleanPublicValue({ ok: true, totalCount: sessions.length, sessions });
   }
@@ -1692,11 +1755,20 @@ export class DotBridgeStore extends EventEmitter {
     return draft ? { ...dossier, status: 'done', artifactMarkdown: draft.bytes.toString('utf8') } : dossier;
   }
 
-  getSession(id) {
+  getSession(id, { localOnly = false } = {}) {
     const raw = this.#readSession(id);
-    if (!raw) return null;
-    const dossier = publicDossier({ ...raw, messages: this.#projectMessages(raw.messages) });
-    return { dossier, messages: dossier.messages };
+    if (raw) {
+      const dossier = publicDossier({ ...raw, messages: this.#projectMessages(raw.messages) });
+      return { dossier, messages: dossier.messages };
+    }
+    if (!localOnly && this.peerMesh?.hasPeers?.()) {
+      const peerDossier = this.peerMesh.getMergedPeerDossiers().find((d) => d.id === id);
+      if (peerDossier) {
+        const messages = Array.isArray(peerDossier.messages) ? peerDossier.messages : [];
+        return { dossier: peerDossier, messages };
+      }
+    }
+    return null;
   }
 
   canUseSessionInModel(id) {
@@ -1711,11 +1783,20 @@ export class DotBridgeStore extends EventEmitter {
     return history ? cleanPublicValue(history) : null;
   }
 
-  listAuthorizedWorkspaces() {
-    return this.connectorLedger.authorizedWorkspaces().map((grant) => ({
+  listAuthorizedWorkspaces({ localOnly = false } = {}) {
+    const local = this.connectorLedger.authorizedWorkspaces().map((grant) => ({
       id: String(grant.id || grant.label || ''),
       title: String(grant.label || grant.id || '工作区'),
     }));
+    if (localOnly || !this.peerMesh?.hasPeers?.()) return local;
+    const seenTitles = new Set(local.map((w) => w.title.toLowerCase()));
+    const merged = [...local];
+    for (const pw of this.peerMesh.getMergedPeerWorkspaces()) {
+      if (!pw?.title || seenTitles.has(pw.title.toLowerCase())) continue;
+      seenTitles.add(pw.title.toLowerCase());
+      merged.push({ id: pw.id, title: pw.title });
+    }
+    return merged;
   }
 
   #webClipsDir() {
@@ -2373,13 +2454,30 @@ export class DotBridgeStore extends EventEmitter {
     surface = 'card',
     quickReplies = [],
     files = [],
+    attachments = [],
     urgent = false,
     skipWeChatFallback = true,
     source = 'dot-send',
     dryRun = false,
   } = {}) {
     const rawFiles = Array.isArray(files) ? files.slice(0, MAX_INBOX_ATTACHMENTS) : [];
+    const preUploaded = Array.isArray(attachments) ? attachments.slice(0, MAX_INBOX_ATTACHMENTS) : [];
     const ingested = [];
+    const verifiedUploaded = [];
+    for (const att of preUploaded) {
+      if (!att || typeof att !== 'object') continue;
+      const fileName = String(att.fileName || path.basename(String(att.previewUrl || ''))).trim();
+      if (!fileName) continue;
+      const resolved = resolveAttachmentForStreaming(this.stateDir, fileName);
+      if (resolved) {
+        verifiedUploaded.push({
+          ...att,
+          fileName,
+          previewUrl: `/api/attachments/${encodeURIComponent(fileName)}`,
+          downloadUrl: `/api/attachments/${encodeURIComponent(fileName)}?download=1`,
+        });
+      }
+    }
     try {
       for (const item of rawFiles) {
         if (!item || typeof item !== 'object') continue;
@@ -2399,6 +2497,8 @@ export class DotBridgeStore extends EventEmitter {
       return { ok: false, status: 400, error: sanitizeForMobileText(err?.message, '附件读取失败') };
     }
 
+    const combinedAttachments = [...verifiedUploaded, ...ingested].slice(0, MAX_INBOX_ATTACHMENTS);
+
     if (dryRun === true) {
       for (const item of ingested) {
         resolveAttachmentForStreaming(this.stateDir, item.fileName);
@@ -2408,7 +2508,7 @@ export class DotBridgeStore extends EventEmitter {
         ok: true,
         dryRun: true,
         skipWeChatFallback: skipWeChatFallback !== false,
-        attachments: ingested,
+        attachments: combinedAttachments,
       };
     }
 
@@ -2417,7 +2517,7 @@ export class DotBridgeStore extends EventEmitter {
       text,
       surface,
       quickReplies,
-      attachments: ingested,
+      attachments: combinedAttachments,
       privacyScope: 'local',
       strongPush: true,
       urgent: Boolean(urgent),
@@ -2440,7 +2540,7 @@ export class DotBridgeStore extends EventEmitter {
       ok: true,
       messageId: delivery.messageId,
       skipWeChatFallback: skipWeChatFallback !== false,
-      attachments: original ? original.map(({ absPath, ...att }) => att) : ingested,
+      attachments: original ? original.map(({ absPath, ...att }) => att) : combinedAttachments,
     };
   }
 
@@ -2781,9 +2881,17 @@ export class DotBridgeStore extends EventEmitter {
     const native = this.sessionAdapter.readDossiers().filter(visible);
     this.dshProjection = { desktopDossiers: native.map(publicDossier) };
     const nowMs = Date.now();
-    const dossiers = [...new Map([...this.state.dossiers.filter(visible), ...native].map((item) => [
+    const localDossierMap = new Map([...this.state.dossiers.filter(visible), ...native].map((item) => [
       item.id, publicDossier({ ...this.#withPrivateDraft(item), messages: this.#projectMessages(item.messages) }),
-    ])).values()]
+    ]));
+    if (this.peerMesh?.hasPeers?.()) {
+      for (const peerDossier of this.peerMesh.getMergedPeerDossiers()) {
+        if (peerDossier?.id && !localDossierMap.has(peerDossier.id)) {
+          localDossierMap.set(peerDossier.id, peerDossier);
+        }
+      }
+    }
+    const dossiers = [...localDossierMap.values()]
       .sort((a, b) => Number(a.archived) - Number(b.archived)
         || Number(PREBAKE_ORIGINS.has(b.origin)) - Number(PREBAKE_ORIGINS.has(a.origin))
         || dossierStatusRank(a, nowMs) - dossierStatusRank(b, nowMs)
@@ -2824,13 +2932,38 @@ export class DotBridgeStore extends EventEmitter {
     const allSessionsRes = this.listAllSessions();
     const crossAgent = this.listCrossAgentSessions({ includeDismissed: false });
     const wikiPages = this.entityWiki.listPages();
-    const recentOutputs = buildOutputArchive({
+    const localOutputs = buildOutputArchive({
       dossiers: allSessionsRes.sessions,
       messages: this.state.messages,
       wikiPages,
       soloDocuments: this.state.soloDocuments,
       limit: 20,
     });
+    const peerOutputs = this.peerMesh?.hasPeers?.() ? this.peerMesh.getMergedPeerOutputs() : [];
+    const seenOutputIds = new Set(localOutputs.map((o) => o.id));
+    const recentOutputs = [
+      ...localOutputs,
+      ...peerOutputs.filter((o) => o?.id && !seenOutputIds.has(o.id)),
+    ]
+      .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
+      .slice(0, 24);
+    const mergedPendingInputs = this.peerMesh?.hasPeers?.()
+      ? [...this.desktopPendingInputs, ...this.peerMesh.getOnlinePeerPendingInputs()]
+      : this.desktopPendingInputs;
+    const mergedWorkspacesSummary = (() => {
+      const base = authorizedWorkspaces.map((ws) => ({
+        id: ws.id,
+        label: sanitizeForMobileText(ws.label || path.basename(ws.root), '工作区'),
+      }));
+      if (!this.peerMesh?.hasPeers?.()) return base;
+      const seen = new Set(base.map((w) => w.label.toLowerCase()));
+      for (const pw of this.peerMesh.getMergedPeerWorkspaces()) {
+        if (!pw?.title || seen.has(pw.title.toLowerCase())) continue;
+        seen.add(pw.title.toLowerCase());
+        base.push({ id: pw.id, label: sanitizeForMobileText(pw.title, '工作区') });
+      }
+      return base;
+    })();
     const workstreams = buildWorkstreams({
       authorizedWorkspaces,
       allSessions: allSessionsRes.sessions,
@@ -2903,7 +3036,7 @@ export class DotBridgeStore extends EventEmitter {
         : null,
       backgroundHealthBanner: this.backgroundHealth.activeBanner(),
       proactiveSettings: { ...proactiveSettings, ...this.#bridgePrefs() },
-      pendingInputs: this.desktopPendingInputs,
+      pendingInputs: mergedPendingInputs,
       allSessionsCount: allSessionsRes.totalCount,
       crossAgentTasks: crossAgent.activeTasks,
       crossAgentSessionCount: crossAgent.totalCount,
@@ -2914,8 +3047,7 @@ export class DotBridgeStore extends EventEmitter {
       savedLibraryPreviewUrls: this.libraryStore.savedPreviewUrls(),
       recentLibraryItems: this.libraryStore.listPublic({ limit: 12, context: libraryContext }).items,
       microCards: this.microCards.listPublicCards(),
-      authorizedWorkspaces: authorizedWorkspaces
-        .map((ws) => ({ id: ws.id, label: sanitizeForMobileText(ws.label || path.basename(ws.root), '工作区') })),
+      authorizedWorkspaces: mergedWorkspacesSummary,
     });
   }
 
@@ -3010,10 +3142,10 @@ export class DotBridgeStore extends EventEmitter {
     };
   }
 
-  getOutputArchive({ kind = null, workspace = null, query = '', limit = 40 } = {}) {
-    const allSessions = this.listAllSessions().sessions;
+  getOutputArchive({ kind = null, workspace = null, query = '', limit = 40, localOnly = false } = {}) {
+    const allSessions = this.listAllSessions({ localOnly }).sessions;
     const wikiPages = this.entityWiki.listPages();
-    const items = buildOutputArchive({
+    const localItems = buildOutputArchive({
       dossiers: allSessions,
       messages: this.state.messages,
       wikiPages,
@@ -3023,11 +3155,19 @@ export class DotBridgeStore extends EventEmitter {
       query,
       limit,
     });
+    const peerItems = !localOnly && this.peerMesh?.hasPeers?.()
+      ? this.peerMesh.getMergedPeerOutputs({ kind, workspace, query })
+      : [];
+    const seen = new Set(localItems.map((i) => i.id));
+    const maxLim = Math.max(1, Number(limit) || 40);
+    const items = [...localItems, ...peerItems.filter((i) => i?.id && !seen.has(i.id))]
+      .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
+      .slice(0, maxLim);
     return cleanPublicValue({ ok: true, totalCount: items.length, items });
   }
 
-  getOutputDetail(outputId) {
-    const allSessions = this.listAllSessions().sessions;
+  getOutputDetail(outputId, { localOnly = false } = {}) {
+    const allSessions = this.listAllSessions({ localOnly }).sessions;
     const wikiPages = this.entityWiki.listPages();
     const detail = findOutputDetail({
       outputId,
@@ -3347,18 +3487,21 @@ export class DotBridgeStore extends EventEmitter {
       reminder = identifier && reminders.find((item) => item.eventKitIdentifier === identifier);
       if (!reminder) {
         const ts = timestampMs(dueTimestamp);
+        const nowIso = new Date().toISOString();
         reminder = {
           id: idFor('rem'), timeLabel: sanitizeForMobileText(timeLabel), text: clean,
           sourceLabel: sourceLabel === '随记' ? '随记' : '提醒', done: false, eventKitIdentifier: identifier,
+          createdAt: nowIso, updatedAt: nowIso,
           ...(ts ? { dueTimestamp: ts } : {}),
         };
         reminders.push(reminder);
         undoToken = this.#undo({ kind: 'reminder', id: reminder.id, prior: null, next: reminder });
       }
+      this.peerMesh?.recordStandbyMutation?.('reminder_upsert', reminder);
     } else if (op === 'update') {
       if (index < 0) throw new Error('未找到该提醒');
       const prior = reminders[index];
-      const updated = { ...prior };
+      const updated = { ...prior, updatedAt: new Date().toISOString() };
       if (text !== undefined) {
         const clean = sanitizeForMobileText(text);
         if (!clean) throw new Error('请输入提醒内容');
@@ -3380,11 +3523,12 @@ export class DotBridgeStore extends EventEmitter {
       reminders[index] = updated;
       reminder = updated;
       undoToken = this.#undo({ kind: 'reminder', id: prior.id, prior, next: updated, index });
+      this.peerMesh?.recordStandbyMutation?.('reminder_upsert', reminder);
     } else if (op === 'toggle') {
       if (index < 0) throw new Error('未找到该提醒');
       const prior = reminders[index];
       const nextDone = !prior.done;
-      reminder = { ...prior, done: nextDone };
+      reminder = { ...prior, done: nextDone, updatedAt: new Date().toISOString() };
       reminders[index] = reminder;
       let ledgerEntryId = null;
       let removedLedgerEntries = null;
@@ -3409,6 +3553,7 @@ export class DotBridgeStore extends EventEmitter {
         ...(ledgerEntryId ? { ledgerEntryId } : {}),
         ...(removedLedgerEntries?.length ? { removedLedgerEntries } : {}),
       });
+      this.peerMesh?.recordStandbyMutation?.('reminder_upsert', reminder);
     } else if (op === 'remove') {
       if (index < 0) throw new Error('未找到该提醒');
       const prior = reminders[index];
@@ -3423,6 +3568,7 @@ export class DotBridgeStore extends EventEmitter {
         index,
         ...(ledgerEntryId ? { ledgerEntryId } : {}),
       });
+      this.peerMesh?.recordStandbyMutation?.('reminder_remove', { id: prior.id, text: prior.text });
     } else {
       throw new Error('未知提醒操作');
     }
@@ -3455,6 +3601,11 @@ export class DotBridgeStore extends EventEmitter {
         prior: memory, next: result.memory }, MEMORY_UNDO_MS);
       this.#saveState();
       const item = projectStage4MemoryItems(result.memory).find((entry) => entry.id === result.item?.id) ?? null;
+      if (input.remove && input.id) {
+        this.peerMesh?.recordStandbyMutation?.('memory_remove', { id: input.id });
+      } else if (result.item) {
+        this.peerMesh?.recordStandbyMutation?.('memory_upsert', result.item);
+      }
       return { ok: true, item: cleanPublicValue(item), undoToken, snapshot: this.getSnapshot() };
     }
     const local = this.state.memoryItems.find((item) => item.id === previous?.id);
@@ -3484,6 +3635,11 @@ export class DotBridgeStore extends EventEmitter {
       undoToken = this.#undo({ kind: 'memory', id, prior: local ?? null, next: item }, MEMORY_UNDO_MS);
     }
     this.#saveState();
+    if (input.remove) {
+      this.peerMesh?.recordStandbyMutation?.('memory_remove', { id });
+    } else if (item) {
+      this.peerMesh?.recordStandbyMutation?.('memory_upsert', item);
+    }
     return { ok: true, item: cleanPublicValue(item), undoToken, snapshot: this.getSnapshot() };
   }
 
@@ -3562,9 +3718,13 @@ export class DotBridgeStore extends EventEmitter {
     }
   }
 
-  async actOnDossier({ dossierId, action, instruction, draftText } = {}) {
+  async actOnDossier({ dossierId, action, instruction, draftText, localOnly = false } = {}) {
     this.#touchForegroundActivity();
     const previous = this.#readSession(dossierId);
+    if (!previous && !localOnly && this.peerMesh?.ownsDossier?.(dossierId)) {
+      const fed = await this.peerMesh.federateDossierAct(dossierId, { action, instruction, draftText });
+      if (fed) return { ...fed, snapshot: this.getSnapshot() };
+    }
     if (!previous) throw new Error('未找到该在办事项');
     if (action === 'dismiss_prebake' || action === 'adopt_prebake') {
       if (previous.origin !== 'proactive_prebake' || previous.archived || previous.preparing) {
@@ -3672,6 +3832,9 @@ export class DotBridgeStore extends EventEmitter {
   #appendSessionMessage(sessionId, message) {
     if (!sessionId) {
       this.state.messages.push(message);
+      if (message?.privacyScope !== 'google_isolated') {
+        this.peerMesh?.recordStandbyMutation?.('message', message);
+      }
       return;
     }
     const local = this.state.dossiers.find((item) => item.id === sessionId);
@@ -3787,6 +3950,9 @@ export class DotBridgeStore extends EventEmitter {
       createdAt: new Date().toISOString(),
     };
     this.#saveState();
+    if (updated && updated.privacyScope !== 'google_isolated') {
+      this.peerMesh?.recordStandbyMutation?.('dossier_upsert', updated);
+    }
     try {
       this.delegationLedger.record({
         source: 'worker_session',
@@ -3896,12 +4062,16 @@ export class DotBridgeStore extends EventEmitter {
     return { activeCount: active.length, workers: active, ...(inspected ? { inspected } : {}) };
   }
 
-  async steerWorkerSession({ sessionId, instruction } = {}) {
+  async steerWorkerSession({ sessionId, instruction, localOnly = false } = {}) {
     const targetId = String(sessionId || '').trim();
     const cleanInstruction = normalizeUserInput(instruction);
     if (!targetId) return { ok: false, error: '请提供要改向的工作会话 ID。' };
     if (!cleanInstruction) return { ok: false, error: '请说明新的推进方向或补充要求。' };
-    if (!this.getSession(targetId) || !this.canUseSessionInModel(targetId)) {
+    if (!this.#readSession(targetId) && !localOnly && this.peerMesh?.ownsDossier?.(targetId)) {
+      const fed = await this.peerMesh.federateDossierSteer(targetId, cleanInstruction);
+      if (fed) return { ...fed, snapshot: this.getSnapshot() };
+    }
+    if (!this.getSession(targetId, { localOnly: true }) || !this.canUseSessionInModel(targetId)) {
       return { ok: false, error: PROTECTED_SESSION_MESSAGE };
     }
     const prevPromise = this.#backgroundWorkers.get(targetId);
@@ -3948,16 +4118,73 @@ export class DotBridgeStore extends EventEmitter {
     return { ...spawned, steered: spawned.ok === true };
   }
 
-  async spawnWorkerSession({ title, prompt, workspace = null, sessionId: existingSessionId = null, agentPreset = null } = {},
+  async spawnWorkerSession({
+    title,
+    prompt,
+    workspace = null,
+    sessionId: existingSessionId = null,
+    agentPreset = null,
+    target = 'auto',
+    peerId = null,
+    requirePeerLocal = false,
+  } = {},
     resumeAction = null) {
-    const cleanPrompt = sanitizeForMobileMarkdown(prompt || title);
+    let cleanPrompt = sanitizeForMobileMarkdown(prompt || title);
     if (!cleanPrompt) throw new Error('请提供要推进的具体任务。');
+    const resolvedPreset = agentPreset === 'cordis' ? 'cordis' : (agentPreset === 'standard' ? 'standard' : null);
+
+    if (!existingSessionId && !resumeAction && target !== 'local' && this.peerMesh?.hasPeers?.()) {
+      const hasLocalWorkspace = Boolean(workspace && this.#resolveOptionalGrant(workspace));
+      const meshDecision = await this.peerMesh.dispatchNewWorkstationSession({
+        title,
+        prompt: cleanPrompt,
+        workspace,
+        agentPreset: resolvedPreset,
+        target,
+        peerId,
+        requirePeerLocal,
+        hasLocalWorkspace,
+      });
+      if (meshDecision.action === 'dispatched_to_peer') {
+        const briefCard = this.#briefCardForDossier(meshDecision.dossier);
+        return {
+          ok: true,
+          queued: true,
+          peerId: meshDecision.peerId,
+          peerDeviceName: meshDecision.peerDeviceName,
+          sessionId: meshDecision.sessionId,
+          dossierId: meshDecision.dossierId,
+          status: 'run',
+          briefCard,
+          dossier: meshDecision.dossier,
+        };
+      }
+      if (meshDecision.action === 'queued_for_peer') {
+        const briefCard = this.#briefCardForDossier(meshDecision.dossier);
+        return {
+          ok: true,
+          queued: true,
+          queuedForPeer: true,
+          status: 'queued_for_peer',
+          peerId: meshDecision.peerId,
+          peerDeviceName: meshDecision.peerDeviceName,
+          outboxId: meshDecision.outboxId,
+          sessionId: meshDecision.sessionId,
+          dossierId: meshDecision.dossierId,
+          briefCard,
+          dossier: meshDecision.dossier,
+        };
+      }
+      if (meshDecision.action === 'hub_step_in' && meshDecision.inheritedContext) {
+        cleanPrompt = `${meshDecision.inheritedContext}\n\n${cleanPrompt}`;
+      }
+    }
+
     const runner = await this.#nativeRunner();
     if (resumeAction && (resumeAction.resumeInvalidated || approvalInvalidity(resumeAction))) {
       return { ok: false, error: '原确认请求已失效，未继续执行。' };
     }
     if (!runner) return { ok: false, error: '当前未连接到本地 DSH 会话引擎，无法创建真实工作会话。' };
-    const resolvedPreset = agentPreset === 'cordis' ? 'cordis' : (agentPreset === 'standard' ? 'standard' : null);
 
     const grant = workspace ? (this.#resolveOptionalGrant(workspace) ?? this.#workspace(workspace)) : this.#primaryButlerGrant();
     if (!grant && typeof this.dshRunner !== 'function') {
@@ -4291,7 +4518,10 @@ export class DotBridgeStore extends EventEmitter {
       }
     }
 
-    const envelopes = [memoryEnvelope || '', triggeredWikiBlock, recallHintBlock, flashbackHint, surfaceBlock, deviceLiveBlock, recentOutreachBlock].filter(Boolean);
+    const peerTopologyBlock = !isSelfCheck && this.peerMesh?.hasPeers?.()
+      ? this.peerMesh.buildButlerTopologyEnvelope()
+      : '';
+    const envelopes = [memoryEnvelope || '', triggeredWikiBlock, recallHintBlock, flashbackHint, surfaceBlock, deviceLiveBlock, peerTopologyBlock, recentOutreachBlock].filter(Boolean);
     const prompt = envelopes.length > 0
       ? [...envelopes, `<user_message>\n${cleanText}\n</user_message>`].join('\n\n')
       : cleanText;
@@ -4486,6 +4716,9 @@ export class DotBridgeStore extends EventEmitter {
           workspace: args.workspace || args.workspaceTitle || null,
           sessionId: args.sessionId || null,
           agentPreset: args.agentPreset || null,
+          target: args.target || 'auto',
+          peerId: args.peerId || null,
+          requirePeerLocal: args.requirePeerLocal === true,
         });
         if (!spawned.ok) return { ok: false, status: 400, error: spawned.error };
         effectiveScope.artifactIds.add(spawned.dossierId);
@@ -4615,10 +4848,48 @@ export class DotBridgeStore extends EventEmitter {
           return res.ok ? res : { ...res, status: 404 };
         }
         if (action === 'upsert') {
+          const prior = args.payload?.type && args.payload?.slug
+            ? this.entityWiki.readPage(args.payload.type, args.payload.slug)
+            : null;
           const result = this.entityWiki.upsertPage(args.payload ?? {});
+          if (result.page && !String(result.page.key || '').includes('google_isolated')) {
+            this.peerMesh?.recordStandbyMutation?.('wiki_upsert', {
+              ...result.page,
+              ...(prior?.contentHash ? { expectedHash: prior.contentHash } : { expectedHash: 'new' }),
+            });
+          }
           return { ok: true, created: result.created, page: result.page, changes: result.changes, checkpoint: result.checkpoint };
         }
         return { ok: false, status: 400, error: `未知实体档案操作：${action}` };
+      }
+
+      if (tool === 'peer' || tool === 'peers') {
+        if (!this.peerMesh) {
+          return { ok: true, peers: [] };
+        }
+        const action = String(args.action || 'list');
+        if (action === 'list') {
+          return this.peerMesh.listPeers();
+        }
+        if (action === 'probe') {
+          if (!args.peerId) return { ok: false, status: 400, error: '请提供 --peer-id' };
+          return await this.peerMesh.probePeer(String(args.peerId));
+        }
+        if (action === 'outbox') {
+          return this.peerMesh.listOutbox(args.peerId ? String(args.peerId) : null);
+        }
+        if (action === 'dispatch') {
+          const peerId = args.peerId ? String(args.peerId) : this.peerMesh.listPeers().peers?.[0]?.peerId;
+          if (!peerId) return { ok: false, status: 400, error: '当前未关联协同工作电脑' };
+          return await this.peerMesh.enqueueOrDeliverOutbox(peerId, {
+            kind: 'create_session',
+            title: args.title || '协同待办',
+            prompt: args.prompt || args.text || args.title,
+            workspace: args.workspace || null,
+            agentPreset: args.agentPreset || null,
+          });
+        }
+        return { ok: false, status: 400, error: `未知协同电脑操作：${action}` };
       }
 
       if (tool === 'respond') {
@@ -5063,19 +5334,25 @@ export class DotBridgeStore extends EventEmitter {
   }
 
   async #workspaceContext(args) {
-    const { connectors, contextMode } = this.getConnectors();
-    const grants = this.connectorLedger.authorizedWorkspaces();
-    const grantSignature = (rows) => JSON.stringify(rows.map(({ id, root, grantedAt }) => [id, root, grantedAt]));
-    const result = await runWorkspaceContext(args, {
-      grants,
-      contextMode,
-      enabled: connectors.find((item) => item.id === 'workspace_grants')?.enabled === true,
-    });
-    if (result.ok && (this.getConnectors().contextMode !== contextMode
-        || grantSignature(this.connectorLedger.authorizedWorkspaces()) !== grantSignature(grants))) {
-      return { ok: false, error: '工作区授权刚刚变化，请重试。' };
+    const runLocal = async (localArgs) => {
+      const { connectors, contextMode } = this.getConnectors();
+      const grants = this.connectorLedger.authorizedWorkspaces();
+      const grantSignature = (rows) => JSON.stringify(rows.map(({ id, root, grantedAt }) => [id, root, grantedAt]));
+      const result = await runWorkspaceContext(localArgs, {
+        grants,
+        contextMode,
+        enabled: connectors.find((item) => item.id === 'workspace_grants')?.enabled === true,
+      });
+      if (result.ok && (this.getConnectors().contextMode !== contextMode
+          || grantSignature(this.connectorLedger.authorizedWorkspaces()) !== grantSignature(grants))) {
+        return { ok: false, error: '工作区授权刚刚变化，请重试。' };
+      }
+      return result;
+    };
+    if (this.peerMesh?.hasPeers?.()) {
+      return this.peerMesh.federateWorkspaceContext(args, runLocal);
     }
-    return result;
+    return runLocal(args);
   }
 
   #writeDocument(args, scope) {
@@ -5109,7 +5386,17 @@ export class DotBridgeStore extends EventEmitter {
     }
     scope.artifactIds.add(id);
     if (!previous) scope.createdArtifactIds.add(id);
-    return publicDossier(dossier);
+    const pub = publicDossier(dossier);
+    this.peerMesh?.recordStandbyMutation?.('dossier_upsert', pub);
+    this.peerMesh?.recordStandbyMutation?.('document_upsert', {
+      id: pub.id,
+      title: pub.title,
+      summary: pub.summary,
+      workspaceTitle: pub.workspaceTitle,
+      markdown,
+      updatedAt: pub.updatedAt,
+    });
+    return pub;
   }
 
   #draftPath(id) {
@@ -5681,13 +5968,17 @@ export class DotBridgeStore extends EventEmitter {
     return resolved.length;
   }
 
-  async controlSession({ sessionId, action, callId, approvalId, operationId } = {}) {
+  async controlSession({ sessionId, action, callId, approvalId, operationId, localOnly = false } = {}) {
     if (!sessionId || !['interrupt', 'approve', 'reject', 'deny'].includes(action)) {
       return { ok: false, error: '请选择可用的会话操作', snapshot: this.getSnapshot() };
     }
     if (action !== 'interrupt' && !(callId || approvalId)) {
       await this.refreshDesktopPendingInputs().catch(() => {});
       return { ok: false, error: '该审批已失效或缺少编号，请刷新后再试。', snapshot: this.getSnapshot() };
+    }
+    if (!localOnly && !this.#readSession(sessionId) && this.peerMesh?.ownsDossier?.(sessionId)) {
+      const fed = await this.peerMesh.federateSessionControl({ sessionId, action, callId, approvalId, operationId });
+      if (fed) return { ...fed, snapshot: this.getSnapshot() };
     }
     const input = { sessionId, action, callId, approvalId };
     const out = await this.#operations.run(operationId, () => this.#controlOnce({ ...input, operationId }), {
@@ -5744,11 +6035,21 @@ export class DotBridgeStore extends EventEmitter {
     return out && typeof out === 'object' ? out : { ok: false, error: '桌面审批状态已变化，请刷新后再试。' };
   }
 
-  async answerSessionQuestion({ sessionId, callId, questionId, requestId, answers, answer, operationId } = {}) {
+  async answerSessionQuestion({ sessionId, callId, questionId, requestId, answers, answer, operationId, localOnly = false } = {}) {
     const target = callId ?? questionId ?? requestId;
     const response = answer ?? { answers };
     if (!sessionId || typeof target !== 'string' || !target.trim() || !Array.isArray(response?.answers)) {
       throw new Error('缺少问题或回答');
+    }
+    if (!localOnly && !this.#readSession(sessionId) && this.peerMesh?.ownsDossier?.(sessionId)) {
+      const fed = await this.peerMesh.federateSessionAnswerQuestion({
+        sessionId,
+        callId: target,
+        answers: response.answers,
+        answer: response,
+        operationId,
+      });
+      if (fed) return { ...fed, snapshot: this.getSnapshot() };
     }
     const out = await this.#relayOperation('answerQuestion', { sessionId, callId: target, answer: response, operationId });
     if (out?.ok) {
@@ -6023,10 +6324,58 @@ export class DotBridgeStore extends EventEmitter {
   }
 
   streamCommand(input = {}) {
-    const { text, attachments, webClip = null, sessionId: suppliedSessionId, scheduleItemId, operationId = null, onEvent } = input;
+    const { text, attachments, webClip = null, sessionId: suppliedSessionId, scheduleItemId, operationId = null, onEvent, localOnly = false } = input;
     const sessionId = suppliedSessionId || null;
     const { cleanText, hasAttachments, hasWebClip } = this.#resolveCommandCleanText(input);
-    return this.#operations.run(operationId, () => this.#runCommand({ ...input, text: cleanText, sessionId }), {
+    const executeOrFederate = async () => {
+      if (!localOnly && this.peerMesh?.hasPeers?.()) {
+        if (sessionId && !this.#readSession(sessionId) && this.peerMesh.ownsDossier(sessionId)) {
+          const fed = await this.peerMesh.federateSessionReply(sessionId, {
+            text: cleanText,
+            source: input.source,
+            clientRequestId: input.clientRequestId || null,
+            operationId,
+          });
+          if (fed) {
+            if (fed.reply) await onEvent?.({ type: 'text_delta', delta: fed.reply });
+            const out = { ...fed, sessionId, dossierId: sessionId, ...(operationId ? { operationId } : {}), snapshot: this.getSnapshot() };
+            await onEvent?.({ type: 'done', ...out });
+            return out;
+          }
+        }
+        const isMemoOnly = input.confirmTierC === 'memo'
+          || String(webClip?.mode || '').trim().toLowerCase() === 'memo';
+        if (!sessionId && !hasAttachments && !hasWebClip && !isMemoOnly && !this.hasInFlightForegroundTurn() && this.peerMesh.getOnlinePrimaryPeer()) {
+          const routed = await this.peerMesh.routeTransparentToPrimary('command', {
+            text: cleanText,
+            source: input.source || 'chat_drawer',
+            clientRequestId: input.clientRequestId || null,
+            operationId,
+            scheduleItemId: scheduleItemId || null,
+            replyToMessageId: input.replyToMessageId || null,
+          });
+          if (routed) {
+            if (routed.reply) await onEvent?.({ type: 'text_delta', delta: routed.reply });
+            const out = {
+              ...routed,
+              routedToPrimary: true,
+              ...(operationId ? { operationId } : {}),
+              snapshot: this.getSnapshot(),
+            };
+            await onEvent?.({ type: 'done', ...out });
+            return out;
+          }
+        }
+      }
+      try {
+        return await this.#runCommand({ ...input, text: cleanText, sessionId });
+      } finally {
+        if (!this.hasInFlightForegroundTurn()) {
+          this.peerMesh?.notifyStandbyTurnSettled?.();
+        }
+      }
+    };
+    return this.#operations.run(operationId, executeOrFederate, {
       fingerprint: crypto.createHash('sha256').update(JSON.stringify([
         'prompt', sessionId, text || cleanText, scheduleItemId ?? null, hasAttachments ? attachments.length : 0,
         hasWebClip ? [webClip.url || '', String(webClip.markdown || '').length, String(webClip.selection || '').length, webClip.mode || ''] : null,
@@ -7323,6 +7672,7 @@ export class DotBridgeStore extends EventEmitter {
     const rawPatch = object(patch);
     const {
       preventIdleSleep,
+      alwaysOnAc,
       pushWhenActive,
       strictRelayPushPrivacy, reminderDrafts,
       ...stage4Patch
@@ -7331,6 +7681,10 @@ export class DotBridgeStore extends EventEmitter {
     if (typeof preventIdleSleep === 'boolean') {
       this.state.bridgePreferences.preventIdleSleep = preventIdleSleep;
       this.powerGuard.setEnabled(preventIdleSleep);
+    }
+    if (typeof alwaysOnAc === 'boolean') {
+      this.state.bridgePreferences.alwaysOnAc = alwaysOnAc;
+      this.powerGuard.setAlwaysOnAc?.(alwaysOnAc);
     }
     if (typeof reminderDrafts === 'boolean') this.state.bridgePreferences.reminderDrafts = reminderDrafts;
     if (typeof pushWhenActive === 'boolean') {
@@ -7888,9 +8242,491 @@ export class DotBridgeStore extends EventEmitter {
     return 0;
   }
 
+  exportLocalPeerBundle({ sinceDays = 7, extraHandoffs = [] } = {}) {
+    const workspaces = this.listAuthorizedWorkspaces({ localOnly: true })
+      .filter((w) => w && !/google_isolated/iu.test(`${w.id} ${w.title}`));
+    const localSessions = this.listAllSessions({ localOnly: true }).sessions
+      .filter((d) => d && d.privacyScope !== 'google_isolated' && !/^dot-butler-/i.test(d.id))
+      .slice(0, 36)
+      .map((d) => {
+        const full = this.getSession(d.id, { localOnly: true });
+        return {
+          ...d,
+          messages: (full?.messages || [])
+            .filter((m) => m && m.privacyScope !== 'google_isolated')
+            .slice(-12),
+        };
+      });
+    const wikiPages = this.entityWiki.listPages()
+      .filter((p) => p && !String(p.key || '').includes('google_isolated'));
+    const outputList = buildOutputArchive({
+      dossiers: localSessions,
+      messages: this.state.messages.filter((m) => m?.privacyScope !== 'google_isolated'),
+      wikiPages,
+      soloDocuments: this.state.soloDocuments,
+      limit: 20,
+    }).map((item) => {
+      const detail = findOutputDetail({
+        outputId: item.id,
+        dossiers: localSessions,
+        messages: this.state.messages.filter((m) => m?.privacyScope !== 'google_isolated'),
+        wikiPages,
+        soloDocuments: this.state.soloDocuments,
+      });
+      return detail?.markdown ? { ...item, markdown: String(detail.markdown).slice(0, 65_536) } : item;
+    });
+    const rawHandoffs = this.#readLocalHandoffs({ limit: 120, sinceDays });
+    const directCodex = readCodexDirectSessions({
+      codexHome: this.codexHome,
+      sinceDays,
+      cache: this.#codexRolloutCache,
+    });
+    const handoffs = [...mergeDirectCodexSessions(rawHandoffs, directCodex), ...extraHandoffs]
+      .filter((h) => h && h.privacyScope !== 'google_isolated' && !/google_isolated/iu.test(`${h.workspace || ''} ${h.title || ''}`));
+    const stage4Items = this.#stage4Memory().items
+      .filter((item) => item && !/google_isolated/iu.test(`${item.provenance || ''} ${item.text || ''}`));
+    const portableContext = {
+      messages: this.state.messages
+        .filter((m) => m && m.privacyScope !== 'google_isolated' && (m.role === 'user' || m.role === 'assistant'))
+        .slice(-50),
+      stage4Memory: stage4Items,
+      removedMemoryIds: list(this.state.hiddenMemoryIds),
+      entityWikiPages: wikiPages.slice(0, 30),
+      reminders: this.state.reminders,
+      reminderLedger: list(this.state.reminderLedger).slice(0, 80),
+      trackingItems: this.trackingItems.list({ scope: 'local', includeDone: true }).slice(0, 40),
+    };
+    return {
+      workspaces,
+      dossiers: localSessions,
+      recentOutputs: outputList,
+      pendingInputs: list(this.desktopPendingInputs).filter((p) => p && p.privacyScope !== 'google_isolated'),
+      handoffs,
+      portableContext,
+    };
+  }
+
+  #upsertPortableWikiPage(page) {
+    if (!page || !page.type || !page.slug || /google_isolated/iu.test(`${page.type}/${page.slug} ${page.title || ''}`)) {
+      return false;
+    }
+    const collectBoundSources = (texts, rawSources) => {
+      const merged = {};
+      if (rawSources && typeof rawSources === 'object' && !Array.isArray(rawSources)) {
+        for (const [refId, label] of Object.entries(rawSources)) {
+          if (!/^[A-Za-z0-9_.:/-]{1,80}$/u.test(refId)) continue;
+          if (/google_isolated/iu.test(`${refId} ${label || ''}`)) continue;
+          const cleanLabel = String(label || '').trim().slice(0, 220);
+          if (cleanLabel) merged[refId] = cleanLabel;
+        }
+      }
+      for (const txt of texts) {
+        for (const m of String(txt || '').matchAll(/\[\[ref:([A-Za-z0-9_.:/-]{1,80})\]\]/gu)) {
+          if (!merged[m[1]]) merged[m[1]] = `协同同步出处 (${m[1]})`;
+        }
+      }
+      return merged;
+    };
+    try {
+      const prior = this.entityWiki.readPage(page.type, page.slug);
+      const cleanFacts = Array.isArray(page.facts) ? page.facts.filter((f) => !f.retracted && f.text).map((f) => ({ text: f.text })) : [];
+      const cleanOpen = Array.isArray(page.openItems) ? page.openItems.filter((f) => !f.retracted && f.text).map((f) => ({ text: f.text })) : [];
+      const cleanDecisions = Array.isArray(page.decisions) ? page.decisions.filter((f) => !f.retracted && f.text).map((f) => ({ text: f.text })) : [];
+      const summaryText = page.summary || page.title || page.slug;
+      const boundSources = collectBoundSources(
+        [summaryText, ...cleanFacts.map((i) => i.text), ...cleanOpen.map((i) => i.text), ...cleanDecisions.map((i) => i.text)],
+        page.sources,
+      );
+      if (!prior) {
+        this.entityWiki.upsertPage({
+          type: page.type,
+          slug: page.slug,
+          title: page.title || page.slug,
+          expectedHash: 'new',
+          summary: { text: summaryText, reason: 'peer_context_sync' },
+          sources: boundSources,
+          ...(Array.isArray(page.triggers) && page.triggers.length ? { triggers: page.triggers } : {}),
+          ...(cleanFacts.length ? { facts: cleanFacts } : {}),
+          ...(cleanOpen.length ? { openItems: cleanOpen } : {}),
+          ...(cleanDecisions.length ? { decisions: cleanDecisions } : {}),
+        }, { gitCheckpoint: false });
+        return true;
+      }
+      if (page.contentHash && prior.contentHash === page.contentHash) return false;
+      const existingFactTexts = new Set((prior.facts || []).map((f) => f.text));
+      const existingOpenTexts = new Set((prior.openItems || []).map((f) => f.text));
+      const existingDecisionTexts = new Set((prior.decisions || []).map((f) => f.text));
+      const newFacts = cleanFacts.filter((f) => !existingFactTexts.has(f.text));
+      const newOpen = cleanOpen.filter((f) => !existingOpenTexts.has(f.text));
+      const newDecisions = cleanDecisions.filter((f) => !existingDecisionTexts.has(f.text));
+      const canRewriteSummary = Boolean(
+        page.summary
+        && page.summary !== prior.summary
+        && (!page.expectedHash || prior.contentHash.startsWith(String(page.expectedHash).toLowerCase())),
+      );
+      if (!newFacts.length && !newOpen.length && !newDecisions.length && !canRewriteSummary) return false;
+      const priorSummaryRefs = [...String(prior.summary || '').matchAll(/\[\[ref:([A-Za-z0-9_.:/-]{1,80})\]\]/gu)].map((m) => m[1]);
+      try {
+        this.entityWiki.upsertPage({
+          type: page.type,
+          slug: page.slug,
+          title: page.title || prior.title,
+          expectedHash: prior.contentHash,
+          summary: canRewriteSummary
+            ? { text: page.summary, reason: 'peer_context_sync', ...(priorSummaryRefs.length ? { removedRefs: priorSummaryRefs } : {}) }
+            : { keep: true },
+          sources: boundSources,
+          ...(newFacts.length ? { facts: newFacts } : {}),
+          ...(newOpen.length ? { openItems: newOpen } : {}),
+          ...(newDecisions.length ? { decisions: newDecisions } : {}),
+        }, { gitCheckpoint: false });
+        return true;
+      } catch {
+        if (newFacts.length || newOpen.length || newDecisions.length) {
+          this.entityWiki.upsertPage({
+            type: page.type,
+            slug: page.slug,
+            title: page.title || prior.title,
+            expectedHash: prior.contentHash,
+            summary: { keep: true },
+            sources: boundSources,
+            ...(newFacts.length ? { facts: newFacts } : {}),
+            ...(newOpen.length ? { openItems: newOpen } : {}),
+            ...(newDecisions.length ? { decisions: newDecisions } : {}),
+          }, { gitCheckpoint: false });
+          return true;
+        }
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  applyPrimaryMirrorSnapshot(portable = {}) {
+    if (!portable || typeof portable !== 'object') return { ok: false };
+    let changed = false;
+
+    // 1. Mirror main chat messages idempotently by message ID (preserving local google_isolated messages)
+    if (Array.isArray(portable.messages) && portable.messages.length > 0) {
+      const byId = new Map(this.state.messages.filter((m) => m?.id).map((m) => [m.id, m]));
+      for (const msg of portable.messages) {
+        if (!msg?.id || msg.privacyScope === 'google_isolated') continue;
+        if (!byId.has(msg.id)) {
+          byId.set(msg.id, msg);
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.state.messages = [...byId.values()].sort(
+          (a, b) => (Date.parse(a.createdAt || 0) || 0) - (Date.parse(b.createdAt || 0) || 0),
+        );
+      }
+    }
+
+    // 2. Mirror reminders & reminder disposition tombstones
+    if (Array.isArray(portable.reminderLedger) || Array.isArray(portable.reminders)) {
+      const droppedIds = new Set();
+      if (Array.isArray(portable.reminderLedger)) {
+        const ledgerKeys = new Set(this.state.reminderLedger.map((e) => `${e.reminderId}:${e.disposition}`));
+        for (const entry of portable.reminderLedger) {
+          if (!entry?.reminderId) continue;
+          if (entry.disposition === 'dropped') droppedIds.add(entry.reminderId);
+          const k = `${entry.reminderId}:${entry.disposition}`;
+          if (!ledgerKeys.has(k)) {
+            this.state.reminderLedger.unshift({
+              id: idFor('rled'),
+              reminderId: entry.reminderId,
+              disposition: entry.disposition,
+              text: entry.text || '',
+              at: entry.at || new Date().toISOString(),
+            });
+            ledgerKeys.add(k);
+            changed = true;
+          }
+        }
+        this.state.reminderLedger = this.state.reminderLedger.slice(0, REMINDER_LEDGER_MAX);
+      }
+      if (droppedIds.size > 0) {
+        const beforeLen = this.state.reminders.length;
+        this.state.reminders = this.state.reminders.filter((r) => !droppedIds.has(r.id));
+        if (this.state.reminders.length !== beforeLen) changed = true;
+      }
+      if (Array.isArray(portable.reminders)) {
+        const remById = new Map(this.state.reminders.map((r) => [r.id, r]));
+        for (const rem of portable.reminders) {
+          if (!rem?.id || droppedIds.has(rem.id)) continue;
+          const existing = remById.get(rem.id);
+          if (!existing) {
+            this.state.reminders.push(rem);
+            remById.set(rem.id, rem);
+            changed = true;
+          } else {
+            const existingTs = Date.parse(existing.updatedAt || existing.createdAt || 0) || 0;
+            const incomingTs = Date.parse(rem.updatedAt || rem.createdAt || 0) || 0;
+            if (incomingTs >= existingTs && (existing.text !== rem.text || existing.done !== rem.done || existing.timeLabel !== rem.timeLabel)) {
+              Object.assign(existing, rem);
+              changed = true;
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Mirror 4KB Living Memory (`stage4Memory`)
+    if (Array.isArray(portable.stage4Memory) && portable.stage4Memory.length > 0) {
+      const profile = this.sessionAdapter.readStage4Profile();
+      let workingMemory = this.#stage4Memory(profile);
+      let memChanged = false;
+      const removedSet = new Set(Array.isArray(portable.removedMemoryIds) ? portable.removedMemoryIds : []);
+      if (removedSet.size > 0) {
+        const filtered = workingMemory.items.filter((item) => !removedSet.has(item.id));
+        if (filtered.length !== workingMemory.items.length) {
+          workingMemory = { ...workingMemory, items: filtered };
+          memChanged = true;
+        }
+      }
+      for (const mem of portable.stage4Memory) {
+        if (!mem?.text || removedSet.has(mem.id)) continue;
+        const bucket = STAGE4_MEMORY_BUCKETS.has(mem.bucket) ? mem.bucket : 'working_style';
+        const exists = workingMemory.items.some((item) => item.id === mem.id || (item.bucket === bucket && item.text === mem.text));
+        if (exists) continue;
+        const quote = mem.quote || mem.text;
+        const quoteSource = mem.quoteSource || `mirror:${mem.id}`;
+        try {
+          const res = updateStage4Memory(workingMemory, {
+            bucket,
+            text: mem.text,
+            sourceKind: 'chat',
+            provenance: mem.provenance || '来自主力工作电脑',
+            effect: mem.effect || '跨电脑连续对话中持续参考',
+            quote,
+            quoteSource,
+          }, { sourceCorpus: { [quoteSource]: quote } });
+          if (res.item) {
+            workingMemory = res.memory;
+            memChanged = true;
+          }
+        } catch {}
+      }
+      if (memChanged) {
+        this.#saveStage4Profile({ stage4Memory: workingMemory }, profile);
+        changed = true;
+      }
+    }
+
+    // 4. Mirror Entity Wiki Pages
+    if (Array.isArray(portable.entityWikiPages)) {
+      for (const page of portable.entityWikiPages) {
+        if (this.#upsertPortableWikiPage(page)) changed = true;
+      }
+    }
+
+    // 5. Mirror Local Tracking Items
+    if (Array.isArray(portable.trackingItems)) {
+      for (const trk of portable.trackingItems) {
+        if (!trk?.id || !trk?.content || trk.scope === 'google_isolated') continue;
+        try {
+          if (trk.status === 'done') {
+            this.trackingItems.markDone(trk.id, { scope: 'local', note: 'peer_mirror_done' });
+          } else {
+            this.trackingItems.upsert({
+              id: trk.id,
+              ...(trk.idempotencyKey ? { idempotencyKey: trk.idempotencyKey } : {}),
+              kind: trk.kind || 'todo',
+              content: trk.content,
+              ...(trk.dueAt ? { dueAt: trk.dueAt } : {}),
+              ...(trk.followUpAt ? { followUpAt: trk.followUpAt } : {}),
+              ...(trk.followUpInstruction ? { followUpInstruction: trk.followUpInstruction } : {}),
+            }, { scope: 'local' });
+          }
+        } catch {}
+      }
+    }
+
+    if (changed) {
+      this.#saveState();
+      this.#emitChange();
+    }
+    return { ok: true, changed };
+  }
+
+  mergeStandbyDelta(delta = {}) {
+    if (!delta || typeof delta !== 'object') return { ok: false, error: '无效增量包' };
+    const cleanMergeId = typeof delta.mergeId === 'string' && delta.mergeId.trim()
+      ? delta.mergeId.trim().slice(0, 100)
+      : `standby-merge-${randomUUID()}`;
+    this.state.standbyMergeReceipts ??= {};
+    const existingReceipt = this.state.standbyMergeReceipts[cleanMergeId];
+    if (existingReceipt) {
+      return { ok: true, mergeId: cleanMergeId, deduplicated: true, ...existingReceipt };
+    }
+
+    let mergedMessages = 0;
+    let mergedReminders = 0;
+    let mergedMemories = 0;
+    let mergedWikiPages = 0;
+    let mergedDossiers = 0;
+    let mergedDocuments = 0;
+
+    // 1. Idempotent Main Chat Message Merge (by message ID)
+    const existingIds = new Set(this.state.messages.map((m) => m?.id).filter(Boolean));
+    for (const msg of Array.isArray(delta.messages) ? delta.messages : []) {
+      if (!msg?.id || existingIds.has(msg.id) || msg.privacyScope === 'google_isolated') continue;
+      if ((msg.role === 'user' || msg.role === 'assistant') && typeof msg.text === 'string' && msg.text.trim()) {
+        this.state.messages.push(msg);
+        existingIds.add(msg.id);
+        mergedMessages += 1;
+      }
+    }
+    if (mergedMessages > 0) {
+      this.state.messages.sort((a, b) => (Date.parse(a.createdAt || 0) || 0) - (Date.parse(b.createdAt || 0) || 0));
+    }
+
+    // 2. Reminders & Dispositions (Tombstones + LWW UpdatedAt)
+    const droppedIds = new Set();
+    for (const disp of Array.isArray(delta.reminderDispositions) ? delta.reminderDispositions : []) {
+      if (!disp?.reminderId) continue;
+      if (disp.disposition === 'dropped') {
+        droppedIds.add(disp.reminderId);
+        const idx = this.state.reminders.findIndex((r) => r.id === disp.reminderId);
+        if (idx >= 0) {
+          const [removed] = this.state.reminders.splice(idx, 1);
+          this.#recordReminderDisposition(removed, 'dropped', 'standby_merged_drop');
+          mergedReminders += 1;
+        }
+      } else if (disp.disposition === 'completed') {
+        const target = this.state.reminders.find((r) => r.id === disp.reminderId);
+        if (target && !target.done) {
+          target.done = true;
+          target.updatedAt = disp.at || new Date().toISOString();
+          this.#recordReminderDisposition(target, 'completed', 'standby_merged_complete');
+          mergedReminders += 1;
+        }
+      }
+    }
+    for (const rem of Array.isArray(delta.reminders) ? delta.reminders : []) {
+      if (!rem?.id || droppedIds.has(rem.id)) continue;
+      const existing = this.state.reminders.find((r) => r.id === rem.id);
+      if (!existing) {
+        this.state.reminders.push(rem);
+        if (rem.done) this.#recordReminderDisposition(rem, 'completed', 'standby_merged_complete');
+        mergedReminders += 1;
+      } else {
+        const existingTs = Date.parse(existing.updatedAt || existing.createdAt || 0) || 0;
+        const incomingTs = Date.parse(rem.updatedAt || rem.createdAt || 0) || Date.now();
+        if (incomingTs >= existingTs) {
+          const becameDone = !existing.done && rem.done === true;
+          Object.assign(existing, rem);
+          if (becameDone) this.#recordReminderDisposition(existing, 'completed', 'standby_merged_complete');
+          mergedReminders += 1;
+        }
+      }
+    }
+
+    // 3. Living Memory (`stage4Memory`) + Removals
+    const profile = this.sessionAdapter.readStage4Profile();
+    let workingMemory = this.#stage4Memory(profile);
+    let memChanged = false;
+    const removedMemIds = new Set(Array.isArray(delta.removedMemoryIds) ? delta.removedMemoryIds : []);
+    if (removedMemIds.size > 0) {
+      const beforeCount = workingMemory.items.length;
+      workingMemory = {
+        ...workingMemory,
+        items: workingMemory.items.filter((item) => !removedMemIds.has(item.id)),
+      };
+      if (workingMemory.items.length !== beforeCount) {
+        memChanged = true;
+        mergedMemories += beforeCount - workingMemory.items.length;
+      }
+      this.state.memoryItems = this.state.memoryItems.filter((item) => !removedMemIds.has(item.id));
+    }
+    for (const mem of Array.isArray(delta.memories) ? delta.memories : []) {
+      if (!mem?.text || removedMemIds.has(mem.id) || /google_isolated/iu.test(`${mem.text} ${mem.provenance || ''}`)) continue;
+      const bucket = STAGE4_MEMORY_BUCKETS.has(mem.bucket) ? mem.bucket : 'working_style';
+      const exists = workingMemory.items.some((item) => item.bucket === bucket && item.text === mem.text);
+      if (exists) continue;
+      const quote = mem.quote || mem.text;
+      const quoteSource = mem.quoteSource || `standby:${mem.id || randomUUID().slice(0, 8)}`;
+      try {
+        const res = updateStage4Memory(workingMemory, {
+          bucket,
+          text: mem.text,
+          sourceKind: 'chat',
+          provenance: mem.provenance || '来自常驻热备电脑接力',
+          effect: mem.effect || '手机与电脑对话中持续参考',
+          quote,
+          quoteSource,
+        }, { sourceCorpus: { [quoteSource]: quote } });
+        if (res.item) {
+          workingMemory = res.memory;
+          memChanged = true;
+          mergedMemories += 1;
+        }
+      } catch {}
+    }
+    if (memChanged) {
+      this.#saveStage4Profile({ stage4Memory: workingMemory }, profile);
+    }
+
+    // 4. Entity Wiki Pages
+    for (const page of Array.isArray(delta.entityWikiPages) ? delta.entityWikiPages : []) {
+      if (this.#upsertPortableWikiPage(page)) mergedWikiPages += 1;
+    }
+
+    // 5. Dossiers & Standalone Documents created on Standby
+    for (const dos of Array.isArray(delta.dossiers) ? delta.dossiers : []) {
+      if (!dos?.id || /google_isolated/iu.test(`${dos.id} ${dos.title || ''}`)) continue;
+      if (this.#readSession(dos.id)) continue;
+      this.state.dossiers.unshift(dos);
+      if (typeof dos.artifactMarkdown === 'string' && dos.artifactMarkdown.trim()) {
+        try {
+          publishPrivateFile(this.stateDir, this.#draftPath(dos.id), dos.artifactMarkdown);
+        } catch {}
+      }
+      mergedDossiers += 1;
+    }
+    for (const doc of Array.isArray(delta.documents) ? delta.documents : []) {
+      if (!doc?.id || !doc?.markdown || /google_isolated/iu.test(`${doc.id} ${doc.title || ''}`)) continue;
+      const idx = this.state.soloDocuments.findIndex((d) => d.id === doc.id);
+      if (idx >= 0) {
+        if (this.state.soloDocuments[idx].markdown !== doc.markdown) {
+          this.state.soloDocuments[idx] = doc;
+          mergedDocuments += 1;
+        }
+      } else {
+        this.state.soloDocuments.unshift(doc);
+        mergedDocuments += 1;
+      }
+    }
+
+    const receiptSummary = {
+      mergedMessages,
+      mergedReminders,
+      mergedMemories,
+      mergedWikiPages,
+      mergedDossiers,
+      mergedDocuments,
+      mergedAt: new Date().toISOString(),
+    };
+    const keys = Object.keys(this.state.standbyMergeReceipts);
+    if (keys.length >= 100) {
+      for (const oldKey of keys.slice(0, keys.length - 99)) {
+        delete this.state.standbyMergeReceipts[oldKey];
+      }
+    }
+    this.state.standbyMergeReceipts[cleanMergeId] = receiptSummary;
+    this.#saveState();
+    this.#emitChange();
+    return { ok: true, mergeId: cleanMergeId, deduplicated: false, ...receiptSummary };
+  }
+
   async runProactivePulseTick({ now, force = false } = {}) {
     const { signal } = this.#scheduler;
     if (signal.aborted) return { triggered: 0, events: [], skipped: 'stopped' };
+    if (!force && this.peerMesh?.hasActivePrimaryLease?.()) {
+      return { triggered: 0, events: [], skipped: 'standby_lease_muted' };
+    }
     if (!force && this.#pulseTickInFlight) {
       return { triggered: 0, events: [], skipped: 'in_flight' };
     }

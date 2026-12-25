@@ -426,13 +426,18 @@ export function createMobileCompanion(options = {}) {
   const embeddedStatePath = stateDir ? path.join(stateDir, 'embedded-v10-state.json') : null;
   const now = options.clock || (() => new Date());
 
-  const configuredPort = Number.isInteger(options.port) ? options.port : DEFAULT_MOBILE_PORT;
+  const envPort = process.env.DOT_BRIDGE_PORT !== undefined && process.env.DOT_BRIDGE_PORT !== ''
+    ? Number(process.env.DOT_BRIDGE_PORT)
+    : NaN;
+  const configuredPort = Number.isInteger(options.port)
+    ? options.port
+    : (Number.isInteger(envPort) && envPort >= 0 && envPort <= 65535 ? envPort : DEFAULT_MOBILE_PORT);
   const host = options.host || '::';
   const embeddedEnabled =
     options.embeddedServer !== false && (options.embeddedServer === true || !isTestOrSynthetic);
   const shouldAutoStart =
     options.autoStart === true || (options.autoStart !== false && !isTestOrSynthetic);
-  const allowLoopbackProbe = Boolean(options.allowLoopbackProbe ?? !isTestOrSynthetic);
+  const allowLoopbackProbe = Boolean(options.allowLoopbackProbe ?? (!isTestOrSynthetic && configuredPort !== 0));
   const enableBonjour = options.enableBonjour !== false && !isTestOrSynthetic;
   const enableNotifications = options.enableNotifications !== false && !isTestOrSynthetic;
   const enableTunnel = options.enableTunnel ?? (!isTestOrSynthetic && process.env.DOT_MOBILE_DISABLE_TUNNEL !== '1');
@@ -441,13 +446,23 @@ export function createMobileCompanion(options = {}) {
   const fullBridge = options.fullBridge === true;
 
   let memoryConfig = null;
-  let embeddedState = { reminders: [], memoryItems: [], messages: [] };
+  let embeddedState = {
+    reminders: [],
+    memoryItems: [],
+    messages: [],
+    powerGuard: { enabled: true, alwaysOnAc: false, mode: 'task_scoped', holding: false },
+    peers: [],
+  };
   if (embeddedStatePath && fs.existsSync(embeddedStatePath)) {
     const stored = JSON.parse(fs.readFileSync(embeddedStatePath, 'utf8'));
     embeddedState = {
       reminders: asArray(stored?.reminders),
       memoryItems: asArray(stored?.memoryItems),
       messages: asArray(stored?.messages),
+      powerGuard: stored?.powerGuard && typeof stored.powerGuard === 'object'
+        ? { enabled: stored.powerGuard.enabled !== false, alwaysOnAc: stored.powerGuard.alwaysOnAc === true, mode: stored.powerGuard.alwaysOnAc ? 'always_on_ac' : 'task_scoped', holding: false }
+        : { enabled: true, alwaysOnAc: false, mode: 'task_scoped', holding: false },
+      peers: asArray(stored?.peers),
     };
   }
   function writeEmbeddedState(patch) {
@@ -2007,14 +2022,48 @@ export function createMobileCompanion(options = {}) {
     void ensureRelay();
   }
 
-  function readDesktopCompanionExtras() {
+  async function callExternalBridgeAuthed(pathname, { method = 'GET', body = null } = {}) {
+    if (!allowLoopbackProbe || typeof fetchImpl !== 'function') return null;
+    const cfg = loadOrCreateConfig();
+    const probePort = configuredPort > 0 ? configuredPort : cfg.port;
+    try {
+      const res = await fetchImpl(`http://127.0.0.1:${probePort}${pathname}`, {
+        method,
+        headers: {
+          Authorization: `Bearer ${cfg.bearerToken}`,
+          ...(body !== null ? { 'Content-Type': 'application/json' } : {}),
+        },
+        ...(body !== null ? { body: JSON.stringify(body) } : {}),
+        signal: AbortSignal.timeout(8_000),
+      });
+      return await res.json();
+    } catch {
+      return null;
+    }
+  }
+
+  async function readDesktopCompanionExtras() {
     if (fullBridgeInstance?.store) {
       const snap = fullBridgeInstance.store.getSnapshot();
+      const peersInfo = fullBridgeInstance.peerMesh?.listPeers?.() ?? { peers: [] };
+      const peerDossiers = fullBridgeInstance.peerMesh?.hasPeers?.()
+        ? fullBridgeInstance.peerMesh.getMergedPeerDossiers()
+        : [];
       return {
         microCards: asArray(snap?.microCards),
         reminders: asArray(snap?.reminders).filter(row => row && row.done !== true),
         scheduleItems: asArray(snap?.scheduleItems),
+        powerGuard: fullBridgeInstance.store.getPowerGuardStatus(),
+        peers: asArray(peersInfo.peers),
+        peerDossiers,
       };
+    }
+    let externalPeers = null;
+    let externalPowerGuard = null;
+    if (allowLoopbackProbe && externalHealth?.ok) {
+      externalPowerGuard = externalHealth.powerGuard || null;
+      const peersRes = await callExternalBridgeAuthed('/api/peers');
+      if (peersRes?.ok) externalPeers = asArray(peersRes.peers);
     }
     let microCards = [];
     if (stateDir) {
@@ -2046,7 +2095,115 @@ export function createMobileCompanion(options = {}) {
       microCards,
       reminders: embeddedState.reminders.filter(row => row && row.done !== true).map(row => ({ ...row, ...projectReminderFields(row) })),
       scheduleItems: mobileState.appleCalendarItems.map(projectSchedule),
+      powerGuard: externalPowerGuard || embeddedState.powerGuard,
+      peers: externalPeers ?? embeddedState.peers,
+      peerDossiers: [],
     };
+  }
+
+  async function actDesktopPowerGuard({ alwaysOnAc, enabled } = {}) {
+    const patch = {
+      ...(typeof alwaysOnAc === 'boolean' ? { alwaysOnAc } : {}),
+      ...(typeof enabled === 'boolean' ? { enabled } : {}),
+    };
+    if (fullBridgeInstance?.store) {
+      const powerGuard = fullBridgeInstance.store.updatePowerGuardSettings(patch);
+      return {
+        ok: true,
+        powerGuard,
+        text: powerGuard.alwaysOnAc ? '已开启常驻电脑防休眠（仅在接通电源时生效）。' : '已关闭常驻电脑防休眠，恢复按任务智能保活。',
+      };
+    }
+    if (allowLoopbackProbe && externalHealth?.ok) {
+      const res = await callExternalBridgeAuthed('/api/settings/power-guard', { method: 'POST', body: patch });
+      if (res?.ok) {
+        return {
+          ok: true,
+          powerGuard: res.powerGuard,
+          text: res.powerGuard?.alwaysOnAc ? '已开启常驻电脑防休眠（仅在接通电源时生效）。' : '已关闭常驻电脑防休眠，恢复按任务智能保活。',
+        };
+      }
+    }
+    const nextPg = {
+      ...embeddedState.powerGuard,
+      ...(typeof patch.enabled === 'boolean' ? { enabled: patch.enabled } : {}),
+      ...(typeof patch.alwaysOnAc === 'boolean' ? { alwaysOnAc: patch.alwaysOnAc } : {}),
+    };
+    nextPg.mode = !nextPg.enabled ? 'disabled' : (nextPg.alwaysOnAc ? 'always_on_ac' : 'task_scoped');
+    nextPg.holding = Boolean(nextPg.enabled && nextPg.alwaysOnAc);
+    writeEmbeddedState({ powerGuard: nextPg });
+    return {
+      ok: true,
+      powerGuard: nextPg,
+      text: nextPg.alwaysOnAc ? '已开启常驻电脑防休眠（仅在接通电源时生效）。' : '已关闭常驻电脑防休眠，恢复按任务智能保活。',
+    };
+  }
+
+  async function actDesktopPeers({ operation, baseUrl, pin, label, peerId, preferPeerForWorkstation, rotate = true } = {}) {
+    if (fullBridgeInstance?.peerMesh) {
+      const mesh = fullBridgeInstance.peerMesh;
+      if (operation === 'pin') {
+        const out = mesh.generatePin({ rotate });
+        return { ok: true, peerPin: { pin: out.pin, expiresAt: out.expiresAt }, text: `已生成 6 位协同码：${out.pin}` };
+      }
+      if (operation === 'pair') {
+        const out = await mesh.pairPeer({ baseUrl, pin, label, preferPeerForWorkstation });
+        if (!out.ok) return { ok: false, error: out.error || '关联协同电脑未通过' };
+        return { ok: true, peer: out.peer, peers: out.peers, text: `已关联「${out.peer?.label || out.peer?.deviceName || '随身工作电脑'}」。` };
+      }
+      if (operation === 'probe') {
+        const out = await mesh.probePeer(peerId);
+        if (!out.ok) return { ok: false, error: out.error || '连通测试失败' };
+        return {
+          ok: true,
+          reachable: out.reachable,
+          peer: out.peer,
+          text: out.reachable ? '协同电脑在线，进展与热备状态已同步。' : '协同电脑当前处于待机休眠状态。',
+        };
+      }
+      if (operation === 'update') {
+        const out = mesh.updatePeer(peerId, { preferPeerForWorkstation, label, baseUrl });
+        if (!out.ok) return { ok: false, error: out.error || '更新失败' };
+        return { ok: true, peer: out.peer, peers: out.peers };
+      }
+      if (operation === 'unpair') {
+        const out = await mesh.removePeer(peerId);
+        if (!out.ok) return { ok: false, error: out.error || '解除失败' };
+        return { ok: true, removedPeerId: out.removedPeerId, peers: out.peers, text: '已解除该电脑的协同关联。' };
+      }
+    }
+    if (allowLoopbackProbe && externalHealth?.ok) {
+      if (operation === 'pin') {
+        const out = await callExternalBridgeAuthed('/api/peers/pin', { method: 'POST', body: { rotate } });
+        if (out?.ok) return { ok: true, peerPin: { pin: out.pin, expiresAt: out.expiresAt }, text: `已生成 6 位协同码：${out.pin}` };
+        return { ok: false, error: out?.error || '生成协同码失败' };
+      }
+      if (operation === 'pair') {
+        const out = await callExternalBridgeAuthed('/api/peers/pair', { method: 'POST', body: { baseUrl, pin, label, preferPeerForWorkstation } });
+        if (out?.ok) return { ok: true, peer: out.peer, peers: out.peers, text: `已关联「${out.peer?.label || out.peer?.deviceName || '随身工作电脑'}」。` };
+        return { ok: false, error: out?.error || '关联协同电脑未通过' };
+      }
+      if (operation === 'probe') {
+        const out = await callExternalBridgeAuthed(`/api/peers/${encodeURIComponent(peerId)}/probe`, { method: 'POST', body: {} });
+        if (out?.ok) return { ok: true, reachable: out.reachable, peer: out.peer };
+        return { ok: false, error: out?.error || '连通测试失败' };
+      }
+      if (operation === 'unpair') {
+        const out = await callExternalBridgeAuthed(`/api/peers/${encodeURIComponent(peerId)}`, { method: 'DELETE' });
+        if (out?.ok) return { ok: true, removedPeerId: out.removedPeerId, peers: out.peers, text: '已解除该电脑的协同关联。' };
+        return { ok: false, error: out?.error || '解除失败' };
+      }
+    }
+    if (operation === 'pin') {
+      const code = String(crypto.randomInt(0, 1_000_000)).padStart(6, '0');
+      return { ok: true, peerPin: { pin: code, expiresAt: Date.now() + 600_000 }, text: `已生成 6 位协同码：${code}` };
+    }
+    if (operation === 'unpair' && peerId) {
+      const nextPeers = embeddedState.peers.filter(p => p.peerId !== peerId);
+      writeEmbeddedState({ peers: nextPeers });
+      return { ok: true, removedPeerId: peerId, peers: nextPeers, text: '已解除该电脑的协同关联。' };
+    }
+    return { ok: false, code: 'UNAVAILABLE', error: '守护桥尚未启动，暂无法连接其他电脑。' };
   }
 
   async function actDesktopMicroCard({ id, operation = 'refresh' } = {}) {
@@ -2113,6 +2270,8 @@ export function createMobileCompanion(options = {}) {
     readDesktopCompanionExtras,
     actDesktopMicroCard,
     actDesktopReminder,
+    actDesktopPowerGuard,
+    actDesktopPeers,
     notifyChange: () => broadcastSnapshot(),
     readProactiveDeviceContext,
     writeProactiveDraft,

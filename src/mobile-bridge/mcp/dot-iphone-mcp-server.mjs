@@ -9,7 +9,10 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 
-const PKG_VERSION = JSON.parse(fs.readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')).version;
+const PKG_JSON_URL = fs.existsSync(new URL('../package.json', import.meta.url))
+  ? new URL('../package.json', import.meta.url)
+  : new URL('../../../package.json', import.meta.url);
+const PKG_VERSION = JSON.parse(fs.readFileSync(PKG_JSON_URL, 'utf8')).version;
 const SERVER_INFO = { name: 'dot-iphone-mcp', version: PKG_VERSION };
 const PROTOCOL_VERSION = '2025-06-18';
 const POLL_MAX_WAIT_SECONDS = 120;
