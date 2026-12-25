@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import { isIPv4 } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -24,6 +25,88 @@ const EXCLUDED_TRYCLOUDFLARE_HOSTS = new Set(['api', 'www', 'update']);
 const MIN_RECYCLE_COOLDOWN_MS = 60_000;
 const EDGE_WARMUP_MS = 65_000;
 const WATCHDOG_INTERVAL_MS = 45_000;
+const REJECTED_BIND_TTL_MS = 5 * 60_000;
+const VIRTUAL_IFACE_RE = /^(lo|utun|llw|awdl|bridge|gif|stf|anpi|vEthernet|wsl|docker|br-|virbr|tailscale|tun|tap|vmnet|vboxnet|wg|ppp|ipsec)/i;
+
+function parseIPv4Octets(ip) {
+  if (typeof ip !== 'string') return null;
+  const trimmed = ip.trim();
+  if (!isIPv4(trimmed)) return null;
+  const parts = trimmed.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return parts;
+}
+
+export function isClashFakeIpTunAddress(ip) {
+  const octets = parseIPv4Octets(ip);
+  if (!octets) return false;
+  // RFC 2544 198.18.0.0/15 block used by Clash / Mihomo / sing-box TUN interfaces
+  return octets[0] === 198 && (octets[1] === 18 || octets[1] === 19);
+}
+
+export function isUsablePhysicalLanIPv4(ip) {
+  const octets = parseIPv4Octets(ip);
+  if (!octets) return false;
+  const [a, b] = octets;
+  if (a === 0 || a === 127 || a >= 224) return false;
+  if (a === 169 && b === 254) return false; // IPv4 link-local (APIPA)
+  if (a === 198 && (b === 18 || b === 19)) return false; // Clash/Mihomo TUN
+  if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT / Tailscale
+  return true;
+}
+
+/**
+ * When a 198.18.0.0/15 Clash/Mihomo TUN interface is active, unbound 0.0.0.0
+ * cloudflared sockets to 198.41.192.0/24 & 198.41.200.0/24:7844 (SNI cftunnel.com)
+ * get captured by utun and dropped by upstream proxy exits. Returning the primary
+ * physical LAN IPv4 lets cloudflared pass --edge-bind-address <ip> to dial
+ * Cloudflare Edge directly over the physical interface. Returns null when no
+ * 198.18.0.0/15 TUN is active or no physical LAN IPv4 is available.
+ */
+export function detectTunEdgeBindAddress(networkInterfaces = null) {
+  let nets = networkInterfaces;
+  if (!nets) {
+    try {
+      nets = os.networkInterfaces();
+    } catch {
+      return null;
+    }
+  }
+  if (!nets || typeof nets !== 'object') return null;
+
+  let hasClashTun = false;
+  for (const entries of Object.values(nets)) {
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      if (!entry || entry.internal) continue;
+      if ((entry.family === 'IPv4' || entry.family === 4) && isClashFakeIpTunAddress(entry.address)) {
+        hasClashTun = true;
+        break;
+      }
+    }
+    if (hasClashTun) break;
+  }
+  if (!hasClashTun) return null;
+
+  const candidates = [];
+  for (const [name, entries] of Object.entries(nets)) {
+    if (!Array.isArray(entries) || VIRTUAL_IFACE_RE.test(name)) continue;
+    const rank = /^en0$/i.test(name)
+      ? 0
+      : /^(en\d+|eth\d+|wlan\d+|Wi-Fi|Ethernet)/i.test(name)
+        ? 1
+        : 2;
+    for (const entry of entries) {
+      if (!entry || entry.internal) continue;
+      if ((entry.family === 'IPv4' || entry.family === 4) && isUsablePhysicalLanIPv4(entry.address)) {
+        candidates.push({ address: entry.address.trim(), rank });
+      }
+    }
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((x, y) => x.rank - y.rank);
+  return candidates[0].address;
+}
 
 const ensureInFlightByDir = new Map();
 
@@ -537,16 +620,22 @@ export function resolveNamedTunnelConfig(namedTunnel = null, env = process.env) 
   };
 }
 
-export function buildTunnelSpawnPlan({ localPort, namedConfig, baseEnv = process.env }) {
+export function buildTunnelSpawnPlan({ localPort, namedConfig, baseEnv = process.env, edgeBindAddress = null }) {
   const childEnv = { ...baseEnv };
-  for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
+  for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'TUNNEL_EDGE_BIND_ADDRESS']) {
     delete childEnv[k];
   }
+
+  const cleanBindIp = typeof edgeBindAddress === 'string' && isUsablePhysicalLanIPv4(edgeBindAddress)
+    ? edgeBindAddress.trim()
+    : null;
+  const bindArgs = cleanBindIp ? ['--edge-bind-address', cleanBindIp] : [];
 
   let args;
   if (namedConfig?.useNamedTunnel && namedConfig.credsAvailable) {
     args = [
       'tunnel',
+      ...bindArgs,
       '--credentials-file',
       namedConfig.credentialsFile,
       '--url',
@@ -564,6 +653,7 @@ export function buildTunnelSpawnPlan({ localPort, namedConfig, baseEnv = process
     childEnv.TUNNEL_TOKEN = namedConfig.token;
     args = [
       'tunnel',
+      ...bindArgs,
       '--url',
       `http://127.0.0.1:${localPort}`,
       '--edge-ip-version',
@@ -577,6 +667,7 @@ export function buildTunnelSpawnPlan({ localPort, namedConfig, baseEnv = process
   } else {
     args = [
       'tunnel',
+      ...bindArgs,
       '--url',
       `http://127.0.0.1:${localPort}`,
       '--edge-ip-version',
@@ -588,7 +679,7 @@ export function buildTunnelSpawnPlan({ localPort, namedConfig, baseEnv = process
     ];
   }
 
-  return { args, env: childEnv };
+  return { args, env: childEnv, edgeBindAddress: cleanBindIp };
 }
 
 export function startQuickTunnel({
@@ -599,6 +690,15 @@ export function startQuickTunnel({
   onUrl,
   logger = console,
   namedTunnel = null,
+  networkInterfacesFn = () => os.networkInterfaces(),
+  spawnImpl = spawn,
+  probeHealthImpl = probeDotTunnelHealth,
+  checkLocalHealthImpl = isLocalBridgeHealthy,
+  checkInternetImpl = hasOutboundInternet,
+  fastRetryMs = 250,
+  watchdogIntervalMs = WATCHDOG_INTERVAL_MS,
+  edgeWarmupMs = EDGE_WARMUP_MS,
+  minRecycleCooldownMs = MIN_RECYCLE_COOLDOWN_MS,
 }) {
   const namedConfig = resolveNamedTunnelConfig(namedTunnel);
   const useNamedTunnel = namedConfig.useNamedTunnel;
@@ -609,6 +709,7 @@ export function startQuickTunnel({
       active: false,
       getMode: () => namedConfig.mode,
       getUrl: () => (useNamedTunnel ? resolvedUrl : null),
+      getEdgeBindAddress: () => null,
       isVerified: () => false,
       checkNow: async () => ({ healthy: false, skipped: true }),
       stop() {},
@@ -620,6 +721,7 @@ export function startQuickTunnel({
       active: false,
       getMode: () => namedConfig.mode,
       getUrl: () => (useNamedTunnel ? resolvedUrl : null),
+      getEdgeBindAddress: () => null,
       isVerified: () => false,
       checkNow: async () => ({ healthy: false, skipped: true }),
       stop() {},
@@ -631,6 +733,9 @@ export function startQuickTunnel({
   let child = null;
   let currentUrl = useNamedTunnel ? resolvedUrl : null;
   let verified = false;
+  let activeEdgeBindAddress = null;
+  let rejectedBindAddress = null;
+  let rejectedBindAtMs = 0;
   let urlActivatedAtMs = 0;
   let lastRecycleAtMs = 0;
   let consecutiveFailures = 0;
@@ -639,6 +744,24 @@ export function startQuickTunnel({
   let verifyTimer = null;
   let watchdogTimer = null;
   let checkInFlight = null;
+
+  const resolveDesiredEdgeBindAddress = () => {
+    let detected = null;
+    try {
+      detected = detectTunEdgeBindAddress(networkInterfacesFn());
+    } catch {
+      detected = null;
+    }
+    if (!detected) return null;
+    if (rejectedBindAddress && detected !== rejectedBindAddress) {
+      rejectedBindAddress = null;
+      rejectedBindAtMs = 0;
+    }
+    if (rejectedBindAddress === detected && Date.now() - rejectedBindAtMs < REJECTED_BIND_TTL_MS) {
+      return null;
+    }
+    return detected;
+  };
 
   const clearVerifyTimer = () => {
     if (verifyTimer) {
@@ -680,8 +803,11 @@ export function startQuickTunnel({
       if (stopped || generation !== expectedGen || currentUrl !== expectedUrl || child !== spawnedChild) {
         return;
       }
+      if (reconcileRoamingBind()) {
+        return;
+      }
       try {
-        const probe = await probeDotTunnelHealth(expectedUrl, {
+        const probe = await probeHealthImpl(expectedUrl, {
           timeoutMs: 6000,
           expectedFingerprint,
         });
@@ -702,6 +828,8 @@ export function startQuickTunnel({
     verifyTimer.unref?.();
   };
 
+  let markCurrentChildIntentionalRecycle = null;
+
   const launch = () => {
     if (stopped) return;
     clearRetryTimer();
@@ -711,8 +839,20 @@ export function startQuickTunnel({
     verified = false;
     consecutiveFailures = 0;
 
-    const { args, env } = buildTunnelSpawnPlan({ localPort, namedConfig });
-    const spawnedChild = spawn(bin, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const chosenBind = resolveDesiredEdgeBindAddress();
+    activeEdgeBindAddress = chosenBind;
+    let childRegisteredEdge = false;
+    let recycledIntentionally = false;
+    markCurrentChildIntentionalRecycle = () => {
+      recycledIntentionally = true;
+    };
+
+    const { args, env } = buildTunnelSpawnPlan({
+      localPort,
+      namedConfig,
+      edgeBindAddress: chosenBind,
+    });
+    const spawnedChild = spawnImpl(bin, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
     child = spawnedChild;
 
     if (useNamedTunnel) {
@@ -737,8 +877,11 @@ export function startQuickTunnel({
     const parseChunk = (chunk, isStderr = false) => {
       if (isStderr) recordStderr(chunk);
       if (stopped || generation !== spawnGen || child !== spawnedChild) return;
+      const text = String(chunk || '');
+      if (text.includes('Registered tunnel connection')) {
+        childRegisteredEdge = true;
+      }
       if (useNamedTunnel) {
-        const text = String(chunk || '');
         if (!verified && text.includes('Registered tunnel connection')) {
           scheduleEdgeVerification(resolvedUrl, spawnedChild, spawnGen, 0);
         }
@@ -759,20 +902,33 @@ export function startQuickTunnel({
     const handleExit = (code, signal) => {
       if (child !== spawnedChild) return;
       child = null;
+      if (markCurrentChildIntentionalRecycle) {
+        markCurrentChildIntentionalRecycle = null;
+      }
       generation += 1;
       clearVerifyTimer();
+      const hadVerified = verified;
       verified = false;
       consecutiveFailures = 0;
       if (useNamedTunnel) {
         currentUrl = resolvedUrl;
+      }
+      let fellBackUnbound = false;
+      if (!stopped && !recycledIntentionally && chosenBind && !childRegisteredEdge && !hadVerified) {
+        rejectedBindAddress = chosenBind;
+        rejectedBindAtMs = Date.now();
+        fellBackUnbound = true;
+        logger.warn?.(`[tunnel] --edge-bind-address ${chosenBind} exited before registering; falling back to unbound socket`);
       }
       if (!stopped) {
         const detail = stderrTail.length ? `: ${stderrTail.join(' | ')}` : '';
         logger.log?.(`[tunnel] cloudflared exited (code=${code}, signal=${signal})${detail}`);
       }
       if (!stopped && !retryTimer) {
-        const wait = retryDelayMs;
-        retryDelayMs = Math.min(30_000, Math.round(retryDelayMs * 1.6));
+        const wait = (fellBackUnbound || recycledIntentionally) ? fastRetryMs : retryDelayMs;
+        if (!fellBackUnbound && !recycledIntentionally) {
+          retryDelayMs = Math.min(30_000, Math.round(retryDelayMs * 1.6));
+        }
         retryTimer = setTimeout(() => {
           retryTimer = null;
           launch();
@@ -787,23 +943,25 @@ export function startQuickTunnel({
     spawnedChild.on('error', (err) => handleExit(err?.message || 'error', null));
   };
 
-  const recycleTunnel = () => {
+  const recycleTunnel = ({ force = false, fast = false, reason = '' } = {}) => {
     if (stopped) return false;
-    if (Date.now() - lastRecycleAtMs < MIN_RECYCLE_COOLDOWN_MS) return false;
+    const minWait = force ? fastRetryMs : minRecycleCooldownMs;
+    if (lastRecycleAtMs > 0 && Date.now() - lastRecycleAtMs < minWait) return false;
     lastRecycleAtMs = Date.now();
-    generation += 1;
     clearVerifyTimer();
     verified = false;
     consecutiveFailures = 0;
-    retryDelayMs = 1000;
+    retryDelayMs = fast ? fastRetryMs : 1000;
     currentUrl = useNamedTunnel ? resolvedUrl : null;
     urlActivatedAtMs = 0;
     const oldChild = child;
     if (oldChild && !oldChild.killed) {
+      markCurrentChildIntentionalRecycle?.();
+      const reasonSuffix = reason ? ` (${reason})` : '';
       logger.log?.(
         useNamedTunnel
-          ? '[tunnel] recycling unresponsive cloudflared Named Tunnel'
-          : '[tunnel] recycling unresponsive cloudflared Quick Tunnel'
+          ? `[tunnel] recycling cloudflared Named Tunnel${reasonSuffix}`
+          : `[tunnel] recycling cloudflared Quick Tunnel${reasonSuffix}`
       );
       try {
         oldChild.kill('SIGTERM');
@@ -812,9 +970,26 @@ export function startQuickTunnel({
       }
       return true;
     }
+    generation += 1;
     launch();
     return true;
   };
+
+  function reconcileRoamingBind() {
+    if (stopped || !child) return false;
+    const desiredBind = resolveDesiredEdgeBindAddress();
+    if (desiredBind === activeEdgeBindAddress) return false;
+    // Always recycle immediately if currently bound to a stale/vanished LAN IP,
+    // or if unverified and a new TUN physical LAN bind became available.
+    if (activeEdgeBindAddress !== null || !verified) {
+      return recycleTunnel({
+        force: true,
+        fast: true,
+        reason: `edge-bind ${activeEdgeBindAddress || 'unbound'} -> ${desiredBind || 'unbound'}`,
+      });
+    }
+    return false;
+  }
 
   const checkNow = async ({ immediateRecycle = false } = {}) => {
     if (stopped) return { healthy: false, skipped: true };
@@ -822,8 +997,11 @@ export function startQuickTunnel({
       launch();
       return { healthy: false, relaunched: true };
     }
+    if (reconcileRoamingBind()) {
+      return { healthy: false, recycled: true, roamed: true };
+    }
     if (!currentUrl) return { healthy: false, skipped: true };
-    if (!immediateRecycle && Date.now() - urlActivatedAtMs <= EDGE_WARMUP_MS) {
+    if (!immediateRecycle && Date.now() - urlActivatedAtMs <= edgeWarmupMs) {
       return { healthy: verified, warmup: true };
     }
     if (checkInFlight) return checkInFlight;
@@ -832,7 +1010,7 @@ export function startQuickTunnel({
       const checkGen = generation;
       const checkUrl = currentUrl;
       try {
-        const probe = await probeDotTunnelHealth(checkUrl, {
+        const probe = await probeHealthImpl(checkUrl, {
           timeoutMs: 6000,
           expectedFingerprint,
         });
@@ -845,8 +1023,8 @@ export function startQuickTunnel({
           return { healthy: true, status: 200 };
         }
         const [localOk, internetOk] = await Promise.all([
-          isLocalBridgeHealthy(localPort, expectedFingerprint),
-          hasOutboundInternet(),
+          checkLocalHealthImpl(localPort, expectedFingerprint),
+          checkInternetImpl(),
         ]);
         if (stopped || generation !== checkGen || currentUrl !== checkUrl) {
           return { healthy: false, stale: true };
@@ -878,7 +1056,7 @@ export function startQuickTunnel({
       return;
     }
     void checkNow();
-  }, WATCHDOG_INTERVAL_MS);
+  }, watchdogIntervalMs);
   watchdogTimer.unref?.();
 
   return {
@@ -886,6 +1064,7 @@ export function startQuickTunnel({
     binary: bin,
     getMode: () => namedConfig.mode,
     getUrl: () => currentUrl,
+    getEdgeBindAddress: () => activeEdgeBindAddress,
     isVerified: () => verified,
     checkNow,
     stop() {
