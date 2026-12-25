@@ -71,17 +71,21 @@ import { createDelegationLedger } from './delegation-ledger.mjs';
 import { createMicroCardsStore, MAX_PINNED_TO_TODAY } from './micro-cards.mjs';
 import { createSuperProductivityClient } from './super-productivity.mjs';
 import {
+  ATTACHMENT_FILE_RE,
+  comparedFilesUnchanged,
   ingestLocalAttachmentAsync,
   ingestUploadedAttachmentBuffer,
   ingestUploadedAttachmentStream,
+  MAX_INBOX_ATTACHMENT_BYTES,
   MAX_INBOX_ATTACHMENTS,
   MAX_UPLOAD_ATTACHMENT_BYTES,
+  pruneAttachmentBinaryKeepMeta,
+  readAttachmentSidecarMeta,
   removeAttachmentFiles,
   resolveAttachmentForStreaming,
   sameInboxAttachment,
-  comparedFilesUnchanged,
 } from './media-inbox.mjs';
-import { DotLibraryStore } from './library-store.mjs';
+import { AUTO_OFFLINE_MAX_BYTES, DotLibraryStore } from './library-store.mjs';
 
 const UNDO_MS = 12_000;
 const MEMORY_UNDO_MS = 120_000;
@@ -1996,6 +2000,318 @@ export class DotBridgeStore extends EventEmitter {
     return resolveAttachmentForStreaming(this.stateDir, fileName);
   }
 
+  #normalizeAttachmentFileName(rawInput) {
+    if (!rawInput) return '';
+    if (typeof rawInput === 'object') {
+      return this.#normalizeAttachmentFileName(rawInput.fileName || rawInput.previewUrl || rawInput.id || '');
+    }
+    const str = String(rawInput).trim().split('?')[0];
+    if (!str) return '';
+    const base = str.startsWith('/api/attachments/') ? str.slice('/api/attachments/'.length) : path.basename(str);
+    let decoded = base;
+    try { decoded = decodeURIComponent(base); } catch {}
+    return ATTACHMENT_FILE_RE.test(decoded) ? decoded : '';
+  }
+
+  hasLocalAttachment(rawFileName) {
+    const fileName = this.#normalizeAttachmentFileName(rawFileName);
+    if (!fileName) return false;
+    return Boolean(resolveAttachmentForStreaming(this.stateDir, fileName));
+  }
+
+  readAttachmentMeta(rawFileName) {
+    const fileName = this.#normalizeAttachmentFileName(rawFileName);
+    if (!fileName) return null;
+    return readAttachmentSidecarMeta(this.stateDir, fileName);
+  }
+
+  isAttachmentGoogleProtected(rawInput) {
+    const rawStr = typeof rawInput === 'object'
+      ? `${rawInput?.fileName || ''} ${rawInput?.previewUrl || ''} ${rawInput?.id || ''} ${rawInput?.sourceTag || ''}`
+      : String(rawInput || '');
+    if (/google_isolated/iu.test(rawStr)) return true;
+    const fileName = this.#normalizeAttachmentFileName(rawInput);
+    const candidateId = !fileName && typeof rawInput === 'string' && /^att-[A-Za-z0-9_-]{6,80}$/i.test(rawInput.trim())
+      ? rawInput.trim()
+      : (fileName ? fileName.replace(/\.[^.]+$/, '') : '');
+    if (!fileName && !candidateId) return false;
+
+    if (fileName) {
+      const meta = readAttachmentSidecarMeta(this.stateDir, fileName);
+      if (meta) {
+        if (meta.privacyScope === 'google_isolated' || /google_isolated/iu.test(`${meta.sourceTag || ''} ${meta.displayName || ''}`)) {
+          return true;
+        }
+        if (meta.sessionId && !this.canUseSessionInModel(meta.sessionId)) {
+          return true;
+        }
+      }
+    }
+
+    const matchesAttachmentRef = (att) => {
+      if (!att || typeof att !== 'object') return false;
+      const attFile = this.#normalizeAttachmentFileName(att);
+      if (fileName && attFile === fileName) return true;
+      if (candidateId && (att.id === candidateId || (attFile && attFile.replace(/\.[^.]+$/, '') === candidateId))) return true;
+      return false;
+    };
+
+    for (const msg of this.state.messages || []) {
+      if (!msg || !Array.isArray(msg.attachments) || !msg.attachments.some(matchesAttachmentRef)) continue;
+      if (msg.privacyScope === 'google_isolated' || GOOGLE_PULSE_SOURCES.has(msg.proactiveSource)) {
+        return true;
+      }
+      const linkedSid = msg.briefCard?.dossierId || msg.dossierId || null;
+      if (linkedSid && !this.canUseSessionInModel(linkedSid)) {
+        return true;
+      }
+    }
+
+    const checkSessionMessages = (sess) => {
+      if (!sess) return false;
+      const isTainted = sess.privacyScope === 'google_isolated'
+        || GOOGLE_PULSE_SOURCES.has(sess.prebakeTrigger?.source)
+        || (sess.id && !this.canUseSessionInModel(sess.id));
+      if (!isTainted) return false;
+      if (Array.isArray(sess.attachments) && sess.attachments.some(matchesAttachmentRef)) return true;
+      for (const m of sess.messages || []) {
+        if (Array.isArray(m?.attachments) && m.attachments.some(matchesAttachmentRef)) return true;
+        if (fileName && typeof m?.text === 'string' && m.text.includes(fileName)) return true;
+      }
+      if (fileName && typeof sess.artifactMarkdown === 'string' && sess.artifactMarkdown.includes(fileName)) {
+        return true;
+      }
+      return false;
+    };
+
+    for (const d of this.state.dossiers || []) {
+      if (checkSessionMessages(d)) return true;
+    }
+    const nativeList = this.sessionAdapter.readAllNativeSessions?.({
+      butlerSessionId: this.state.butlerSessionId || null,
+      includeMessages: false,
+    }) ?? this.sessionAdapter.readDossiers();
+    for (const s of nativeList || []) {
+      if (!s?.id) continue;
+      const isTainted = s.privacyScope === 'google_isolated'
+        || GOOGLE_PULSE_SOURCES.has(s.prebakeTrigger?.source)
+        || !this.canUseSessionInModel(s.id);
+      if (!isTainted) continue;
+      const full = this.sessionAdapter.readNativeSessionById?.(s.id, { butlerSessionId: this.state.butlerSessionId }) || s;
+      if (checkSessionMessages(full)) return true;
+    }
+    return false;
+  }
+
+  isKnownLocalOrMirroredAttachment(rawFileName) {
+    const fileName = this.#normalizeAttachmentFileName(rawFileName);
+    if (!fileName || this.isAttachmentGoogleProtected(fileName)) return false;
+    if (readAttachmentSidecarMeta(this.stateDir, fileName)) return true;
+    const previewUrl = `/api/attachments/${fileName}`;
+    if (this.libraryStore.savedPreviewUrls().includes(previewUrl)) return true;
+    for (const msg of this.state.messages || []) {
+      if (!msg || msg.privacyScope === 'google_isolated') continue;
+      if (Array.isArray(msg.attachments) && msg.attachments.some((a) => this.#normalizeAttachmentFileName(a) === fileName)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  listReplicableAttachments({ nowMs = Date.now(), recentWindowMs = 30 * 86_400_000 } = {}) {
+    const eligibleByFile = new Map();
+    const knownByFile = new Map();
+
+    const registerCandidate = (att, { inLibrary = false, createdAtHint = null, forceEligibleMaxBytes = null } = {}) => {
+      const fileName = this.#normalizeAttachmentFileName(att);
+      if (!fileName || this.isAttachmentGoogleProtected(fileName)) return;
+      const resolved = resolveAttachmentForStreaming(this.stateDir, fileName);
+      const sidecar = readAttachmentSidecarMeta(this.stateDir, fileName);
+      const kind = String(resolved?.kind || sidecar?.kind || att?.kind || 'file').toLowerCase();
+      const sizeBytes = Number(resolved?.sizeBytes ?? sidecar?.sizeBytes ?? att?.sizeBytes ?? 0);
+      const prevKnown = knownByFile.get(fileName);
+      knownByFile.set(fileName, {
+        fileName,
+        kind,
+        sizeBytes,
+        inLibrary: Boolean(prevKnown?.inLibrary || inLibrary),
+      });
+
+      if (!resolved || sizeBytes <= 0) return;
+      const maxAllowed = forceEligibleMaxBytes !== null
+        ? forceEligibleMaxBytes
+        : (inLibrary
+            ? (kind === 'video' ? MAX_UPLOAD_ATTACHMENT_BYTES : AUTO_OFFLINE_MAX_BYTES)
+            : AUTO_OFFLINE_MAX_BYTES);
+      if (sizeBytes > maxAllowed) return;
+
+      const createdAt = (typeof sidecar?.createdAt === 'string' && Number.isFinite(Date.parse(sidecar.createdAt)))
+        ? sidecar.createdAt
+        : (typeof createdAtHint === 'string' && Number.isFinite(Date.parse(createdAtHint))
+            ? createdAtHint
+            : new Date().toISOString());
+      if (!inLibrary) {
+        const ageMs = nowMs - (Date.parse(createdAt) || nowMs);
+        if (ageMs > recentWindowMs) return;
+      }
+
+      const prevElig = eligibleByFile.get(fileName);
+      eligibleByFile.set(fileName, {
+        id: sidecar?.id || att?.id || fileName.replace(/\.[^.]+$/, ''),
+        fileName,
+        kind,
+        mimeType: resolved.mimeType || sidecar?.mimeType || att?.mimeType || 'application/octet-stream',
+        displayName: resolved.displayName || sidecar?.displayName || att?.displayName || fileName,
+        sizeBytes: resolved.sizeBytes,
+        ...(Number.isFinite(Number(sidecar?.durationSec || att?.durationSec))
+          ? { durationSec: Number(sidecar?.durationSec || att?.durationSec) }
+          : {}),
+        ...(typeof (sidecar?.sourceTag || att?.sourceTag) === 'string' && (sidecar?.sourceTag || att?.sourceTag)
+          ? { sourceTag: String(sidecar?.sourceTag || att?.sourceTag).slice(0, 48) }
+          : {}),
+        createdAt,
+        inLibrary: Boolean(prevElig?.inLibrary || inLibrary),
+      });
+    };
+
+    // Rule (a): ALL non-protected libraryStore items (<=20MB regardless of age, or starred videos <= MAX_UPLOAD_ATTACHMENT_BYTES)
+    for (const item of this.libraryStore.listRawItems()) {
+      if (this.#isLibraryItemGoogleProtected(item)) continue;
+      const itemCreated = item.updatedAt || item.savedAt || null;
+      if (item.primaryAttachment) {
+        registerCandidate(item.primaryAttachment, { inLibrary: true, createdAtHint: itemCreated });
+      }
+      for (const att of item.attachments || []) {
+        registerCandidate(att, { inLibrary: true, createdAtHint: itemCreated });
+      }
+      for (const ver of item.versions || []) {
+        if (ver?.attachment) {
+          registerCandidate(ver.attachment, { inLibrary: true, createdAtHint: ver.savedAt || itemCreated });
+        }
+      }
+    }
+
+    // Rule (b): Recent (<= 30 days) dot-send / media-inbox / chat attachments <= 20 MB
+    for (const msg of this.state.messages || []) {
+      if (!msg || msg.privacyScope === 'google_isolated' || GOOGLE_PULSE_SOURCES.has(msg.proactiveSource)) continue;
+      const linkedSid = msg.briefCard?.dossierId || msg.dossierId || null;
+      if (linkedSid && !this.canUseSessionInModel(linkedSid)) continue;
+      for (const att of msg.attachments || []) {
+        registerCandidate(att, { inLibrary: false, createdAtHint: msg.createdAt || null });
+      }
+    }
+
+    // Also scan <stateDir>/attachments/*.meta.json (bounded) so unreferenced recent attachments are included
+    const attDir = this.#attachmentsDir();
+    const dirEntries = readOptional(() => fs.readdirSync(attDir), []) || [];
+    for (const name of dirEntries.slice(0, 600)) {
+      if (!ATTACHMENT_FILE_RE.test(name)) continue;
+      if (eligibleByFile.has(name) || knownByFile.has(name)) continue;
+      const meta = readAttachmentSidecarMeta(this.stateDir, name);
+      registerCandidate(
+        { fileName: name, id: meta?.id, kind: meta?.kind, mimeType: meta?.mimeType, displayName: meta?.displayName, sizeBytes: meta?.sizeBytes },
+        { inLibrary: false, createdAtHint: meta?.createdAt || null },
+      );
+    }
+
+    return {
+      eligibleAttachments: [...eligibleByFile.values()],
+      knownAttachments: [...knownByFile.values()],
+    };
+  }
+
+  /**
+   * 30-Day Rolling GC Only on Unstarred (`!inLibrary`) `> 20 MB` Binary Files on Standby:
+   * Prunes ONLY the heavy binary file (`> AUTO_OFFLINE_MAX_BYTES` and `> 30 days`),
+   * keeping `.meta.json`, chat messages, and library/output catalog metadata 100% intact!
+   */
+  pruneStandbyLargeUnstarredAttachments({
+    now = new Date(),
+    maxAgeMs = 30 * 86_400_000,
+    minBytes = AUTO_OFFLINE_MAX_BYTES,
+  } = {}) {
+    const nowMs = new Date(now).getTime();
+    const nowIso = new Date(nowMs).toISOString();
+    const attDir = this.#attachmentsDir();
+    const entries = readOptional(() => fs.readdirSync(attDir), null);
+    if (!Array.isArray(entries) || entries.length === 0) {
+      return { ok: true, prunedCount: 0, prunedBytes: 0, prunedFiles: [] };
+    }
+
+    const starredUrls = new Set(this.libraryStore.savedPreviewUrls());
+    const msgCreatedByFile = new Map();
+    for (const msg of this.state.messages || []) {
+      const msgTs = Date.parse(msg?.createdAt || '');
+      if (!Number.isFinite(msgTs)) continue;
+      for (const att of msg?.attachments || []) {
+        const fn = this.#normalizeAttachmentFileName(att);
+        if (fn && (!msgCreatedByFile.has(fn) || msgTs < msgCreatedByFile.get(fn))) {
+          msgCreatedByFile.set(fn, msgTs);
+        }
+      }
+    }
+
+    const prunedFiles = [];
+    let prunedBytes = 0;
+
+    for (const name of entries.slice(0, 600)) {
+      if (!ATTACHMENT_FILE_RE.test(name)) continue;
+      const previewUrl = `/api/attachments/${name}`;
+      if (starredUrls.has(previewUrl)) continue; // Starred/collected items are NEVER pruned!
+
+      const absPath = path.join(attDir, name);
+      const lstat = readOptional(() => fs.lstatSync(absPath));
+      if (!lstat || lstat.isSymbolicLink() || !lstat.isFile() || lstat.nlink !== 1) continue;
+      if (lstat.size <= minBytes) continue; // Files <= 20 MB are NEVER pruned!
+
+      const meta = readAttachmentSidecarMeta(this.stateDir, name);
+      const candidateTimestamps = [lstat.mtimeMs];
+      const metaTs = Date.parse(meta?.createdAt || '');
+      if (Number.isFinite(metaTs) && metaTs > 0) candidateTimestamps.push(metaTs);
+      const msgTs = msgCreatedByFile.get(name);
+      if (Number.isFinite(msgTs) && msgTs > 0) candidateTimestamps.push(msgTs);
+      const effectiveCreatedMs = Math.min(...candidateTimestamps);
+
+      if (!Number.isFinite(effectiveCreatedMs) || nowMs - effectiveCreatedMs <= maxAgeMs) continue;
+
+      if (pruneAttachmentBinaryKeepMeta(this.stateDir, name, { nowIso })) {
+        prunedFiles.push(name);
+        prunedBytes += lstat.size;
+      }
+    }
+
+    return {
+      ok: true,
+      prunedCount: prunedFiles.length,
+      prunedBytes,
+      prunedFiles,
+    };
+  }
+
+  #isLibraryItemGoogleProtected(item) {
+    if (!item || typeof item !== 'object') return true;
+    if (item.privacyScope === 'google_isolated') return true;
+    if (/google_isolated/iu.test(`${item.id || ''} ${item.title || ''} ${item.projectTag || ''} ${item.sourceTitle || ''}`)) {
+      return true;
+    }
+    if (item.sourceMessageId) {
+      const msg = (this.state.messages || []).find((m) => m?.id === item.sourceMessageId);
+      if (msg && (msg.privacyScope === 'google_isolated' || GOOGLE_PULSE_SOURCES.has(msg.proactiveSource))) {
+        return true;
+      }
+      const linkedSid = msg?.briefCard?.dossierId || msg?.dossierId || null;
+      if (linkedSid && !this.canUseSessionInModel(linkedSid)) return true;
+    }
+    if (item.primaryAttachment && this.isAttachmentGoogleProtected(item.primaryAttachment)) return true;
+    for (const att of item.attachments || []) {
+      if (this.isAttachmentGoogleProtected(att)) return true;
+    }
+    for (const ver of item.versions || []) {
+      if (ver?.attachment && this.isAttachmentGoogleProtected(ver.attachment)) return true;
+    }
+    return false;
+  }
+
   async #pushOfflineWeChat({ title, body, deliveryKey = null } = {}) {
     if (this.hasActiveMobileClients?.() !== false) return { ok: false, skipped: 'mobile_online' };
     const wechat = this.getConnectors().connectors.find((item) => item.id === 'wechat');
@@ -2278,7 +2594,13 @@ export class DotBridgeStore extends EventEmitter {
     const cleanTitleFingerprint = normalizeVisibleReplyFingerprint(cleanTitle);
     const cleanRunId = runId != null ? String(runId).trim() : '';
     const visibleFingerprint = normalizeVisibleReplyFingerprint(cleanText);
-    if (id && this.state.messages.some(m => m.id === id && m.proactive === true)) {
+    const existingById = id ? this.state.messages.find(m => m && m.id === id && m.proactive === true) : null;
+    if (existingById) {
+      if (cleanAttachments.length > 0 && (!Array.isArray(existingById.attachments) || existingById.attachments.length === 0)) {
+        existingById.attachments = cleanAttachments;
+        this.#saveState();
+        this.#emitChange();
+      }
       return { ok: true, deduplicated: true, reason: 'duplicate_message_id', messageId: id };
     }
     if (cleanRunId && this.#deliveredRunVisibleIds.has(cleanRunId)) {
@@ -2449,6 +2771,8 @@ export class DotBridgeStore extends EventEmitter {
   }
 
   async #deliverInbox({
+    id = null,
+    messageId = null,
     title = 'Mac 来信',
     text = '',
     surface = 'card',
@@ -2456,9 +2780,11 @@ export class DotBridgeStore extends EventEmitter {
     files = [],
     attachments = [],
     urgent = false,
+    dualPush = false,
     skipWeChatFallback = true,
     source = 'dot-send',
     dryRun = false,
+    now = undefined,
   } = {}) {
     const rawFiles = Array.isArray(files) ? files.slice(0, MAX_INBOX_ATTACHMENTS) : [];
     const preUploaded = Array.isArray(attachments) ? attachments.slice(0, MAX_INBOX_ATTACHMENTS) : [];
@@ -2513,15 +2839,17 @@ export class DotBridgeStore extends EventEmitter {
     }
 
     const delivery = await this.deliverProactiveOutreach({
+      id: messageId || id || null,
       title: title || 'Mac 来信',
       text,
       surface,
       quickReplies,
       attachments: combinedAttachments,
       privacyScope: 'local',
-      strongPush: true,
+      strongPush: !dualPush,
       urgent: Boolean(urgent),
-      skipWeChatFallback: skipWeChatFallback !== false,
+      skipWeChatFallback: dualPush ? true : skipWeChatFallback !== false,
+      ...(now !== undefined ? { now } : {}),
     });
     if (!delivery?.ok) {
       for (const item of ingested) removeAttachmentFiles(this.stateDir, item.fileName);
@@ -3152,9 +3480,10 @@ export class DotBridgeStore extends EventEmitter {
     };
   }
 
-  getOutputArchive({ kind = null, workspace = null, query = '', limit = 40, localOnly = false } = {}) {
+  getOutputArchive({ kind = null, workspace = null, query = '', limit = 200, localOnly = false } = {}) {
     const allSessions = this.listAllSessions({ localOnly }).sessions;
     const wikiPages = this.entityWiki.listPages();
+    const maxLim = Math.max(1, Math.min(1000, Number(limit) || 200));
     const localItems = buildOutputArchive({
       dossiers: allSessions,
       messages: this.state.messages,
@@ -3163,17 +3492,16 @@ export class DotBridgeStore extends EventEmitter {
       kind,
       workspace,
       query,
-      limit,
+      limit: maxLim,
     });
     const peerItems = !localOnly && this.peerMesh?.hasPeers?.()
       ? this.peerMesh.getMergedPeerOutputs({ kind, workspace, query })
       : [];
     const seen = new Set(localItems.map((i) => i.id));
-    const maxLim = Math.max(1, Number(limit) || 40);
-    const items = [...localItems, ...peerItems.filter((i) => i?.id && !seen.has(i.id))]
-      .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
-      .slice(0, maxLim);
-    return cleanPublicValue({ ok: true, totalCount: items.length, items });
+    const allMerged = [...localItems, ...peerItems.filter((i) => i?.id && !seen.has(i.id))]
+      .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+    const items = allMerged.slice(0, maxLim);
+    return cleanPublicValue({ ok: true, totalCount: allMerged.length, items });
   }
 
   getOutputDetail(outputId, { localOnly = false } = {}) {
@@ -3200,7 +3528,7 @@ export class DotBridgeStore extends EventEmitter {
     return { workspaces: authorizedWorkspaces, wikiPages, dossiers, scheduleItems };
   }
 
-  listSavedLibrary({ kind = null, project = null, query = '', limit = 100 } = {}) {
+  listSavedLibrary({ kind = null, project = null, query = '', limit = 500 } = {}) {
     return cleanPublicValue(this.libraryStore.listPublic({
       kind,
       project,
@@ -3223,7 +3551,16 @@ export class DotBridgeStore extends EventEmitter {
     return item ? cleanPublicValue(item) : null;
   }
 
-  saveToLibrary(payload = {}) {
+  saveToLibrary(payload = {}, { localOnly = false } = {}) {
+    const rawAttachmentChecks = [
+      ...(payload?.attachment ? [payload.attachment] : []),
+      ...(Array.isArray(payload?.attachments) ? payload.attachments : []),
+    ];
+    for (const att of rawAttachmentChecks) {
+      if (this.isAttachmentGoogleProtected(att)) {
+        return { ok: false, status: 403, code: 'google_isolated_forbidden', error: '受保护的邮件与日程附件暂不支持收入本地资料库' };
+      }
+    }
     const sourceMessageId = payload?.sourceMessageId ? String(payload.sourceMessageId).trim() : null;
     let sourceMsg = null;
     if (sourceMessageId) {
@@ -3232,23 +3569,42 @@ export class DotBridgeStore extends EventEmitter {
         for (const d of this.state.dossiers || []) {
           const found = (d?.messages || []).find((m) => m && m.id === sourceMessageId);
           if (found) {
-            sourceMsg = found;
+            sourceMsg = (d.privacyScope === 'google_isolated' || !this.canUseSessionInModel(d.id))
+              ? { ...found, privacyScope: 'google_isolated' }
+              : found;
             break;
           }
         }
       }
       if (!sourceMsg && this.dshHome) {
-        const allSessions = this.listAllSessions().sessions;
+        const allSessions = this.listAllSessions({ localOnly: true }).sessions;
         for (const s of allSessions) {
-          if (s?.privacyScope === 'google_isolated' && (s.messages || []).some((m) => m?.id === sourceMessageId)) {
+          if ((s?.privacyScope === 'google_isolated' || !this.canUseSessionInModel(s?.id))
+            && (s.messages || []).some((m) => m?.id === sourceMessageId)) {
             sourceMsg = { privacyScope: 'google_isolated' };
             break;
           }
         }
       }
     }
-    if (sourceMsg?.privacyScope === 'google_isolated' || GOOGLE_PULSE_SOURCES.has(sourceMsg?.proactiveSource)) {
-      return { ok: false, status: 403, error: '受保护的邮件与日程附件暂不支持收入本地资料库' };
+    const sourceLinkedDossierId = sourceMsg?.briefCard?.dossierId || sourceMsg?.dossierId || null;
+    if (
+      sourceMsg?.privacyScope === 'google_isolated'
+      || GOOGLE_PULSE_SOURCES.has(sourceMsg?.proactiveSource)
+      || (sourceLinkedDossierId && !this.canUseSessionInModel(sourceLinkedDossierId))
+    ) {
+      return { ok: false, status: 403, code: 'google_isolated_forbidden', error: '受保护的邮件与日程附件暂不支持收入本地资料库' };
+    }
+    const allowedAttachmentsByPreviewUrl = new Map();
+    for (const m of this.state.messages || []) {
+      if (!m || m.privacyScope === 'google_isolated' || GOOGLE_PULSE_SOURCES.has(m.proactiveSource)) continue;
+      const mSid = m.briefCard?.dossierId || m.dossierId || null;
+      if (mSid && !this.canUseSessionInModel(mSid)) continue;
+      for (const a of m.attachments || []) {
+        if (a?.previewUrl && !this.isAttachmentGoogleProtected(a)) {
+          allowedAttachmentsByPreviewUrl.set(a.previewUrl, a);
+        }
+      }
     }
     const sourceTitle = payload?.sourceTitle || sourceMsg?.proactiveTitle || '';
     const sourceText = payload?.sourceText || sourceMsg?.text || '';
@@ -3263,24 +3619,43 @@ export class DotBridgeStore extends EventEmitter {
       tags: payload?.tags || null,
       summary: payload?.summary || '',
       context: this.#libraryContext(),
+      allowedAttachmentsByPreviewUrl,
     });
     if (res.ok) {
+      if (!localOnly && res.item?.id && !res.alreadySaved) {
+        const rawItem = this.libraryStore.getRawItem(res.item.id);
+        if (rawItem) {
+          this.peerMesh?.recordStandbyMutation?.('library_upsert', rawItem);
+        }
+      }
       this.#emitChange();
     }
     return cleanPublicValue(res);
   }
 
-  updateSavedLibraryItem(id, patch = {}) {
+  updateSavedLibraryItem(id, patch = {}, { localOnly = false } = {}) {
     const res = this.libraryStore.updateItem(id, patch, this.#libraryContext());
     if (res.ok) {
+      if (!localOnly && res.item?.id) {
+        const rawItem = this.libraryStore.getRawItem(res.item.id);
+        if (rawItem) {
+          this.peerMesh?.recordStandbyMutation?.('library_upsert', rawItem);
+        }
+      }
       this.#emitChange();
     }
     return cleanPublicValue(res);
   }
 
-  removeSavedLibraryItem(id) {
+  removeSavedLibraryItem(id, { localOnly = false } = {}) {
     const res = this.libraryStore.removeItem(id);
     if (res.ok) {
+      if (!localOnly) {
+        this.peerMesh?.recordStandbyMutation?.('library_remove', {
+          id: res.removedId || String(id || '').trim(),
+          removedAt: res.removedAt || new Date().toISOString(),
+        });
+      }
       this.#emitChange();
     }
     return cleanPublicValue(res);
@@ -7828,6 +8203,9 @@ export class DotBridgeStore extends EventEmitter {
         }
         try { this.entityWiki.archiveDormantPages({ maxIdleDays: 30, now }); } catch {}
         try { this.organizeSavedLibrary({ now, emit: false }); } catch {}
+        if (this.peerMesh?.hasPeers?.()) {
+          try { this.pruneStandbyLargeUnstarredAttachments({ now }); } catch {}
+        }
       }
       return { ok: true, ran: result.ran, snapshot: this.getSnapshot() };
     } catch (err) {
@@ -8265,14 +8643,15 @@ export class DotBridgeStore extends EventEmitter {
   exportLocalPeerBundle({ sinceDays = 7, extraHandoffs = [] } = {}) {
     const workspaces = this.listAuthorizedWorkspaces({ localOnly: true })
       .filter((w) => w && !/google_isolated/iu.test(`${w.id} ${w.title}`));
-    const localSessions = this.listAllSessions({ localOnly: true }).sessions
+    const allSafeLocalSessions = this.listAllSessions({ localOnly: true }).sessions
       .filter(
         (d) => d
           && d.privacyScope !== 'google_isolated'
           && !/^dot-butler-/i.test(d.id)
           && this.canUseSessionInModel(d.id),
-      )
-      .slice(0, 36)
+      );
+    const localSessions = allSafeLocalSessions
+      .slice(0, 120)
       .map((d) => {
         const full = this.getSession(d.id, { localOnly: true });
         return {
@@ -8282,27 +8661,45 @@ export class DotBridgeStore extends EventEmitter {
             .slice(-12),
         };
       });
+    const fullSessionsForOutputs = allSafeLocalSessions.map((d) => {
+      if (d.realMarkdown || d.artifactMarkdown) return d;
+      const full = this.getSession(d.id, { localOnly: true });
+      return full?.dossier ? { ...d, ...full.dossier } : d;
+    });
     const safeMessages = this.state.messages.filter((m) => {
-      if (!m || m.privacyScope === 'google_isolated') return false;
+      if (!m || m.privacyScope === 'google_isolated' || GOOGLE_PULSE_SOURCES.has(m.proactiveSource)) return false;
       const linkedDossierId = m.briefCard?.dossierId || m.dossierId || null;
       if (linkedDossierId && !this.canUseSessionInModel(linkedDossierId)) return false;
+      if (Array.isArray(m.attachments) && m.attachments.some((att) => this.isAttachmentGoogleProtected(att))) return false;
       return true;
     });
+    const safeSoloDocuments = list(this.state.soloDocuments)
+      .filter((doc) => doc && typeof doc === 'object' && !/google_isolated/iu.test(`${doc.id || ''} ${doc.title || ''} ${doc.markdown || ''}`))
+      .map((doc) => ({
+        id: String(doc.id || '').slice(0, 100),
+        title: String(doc.title || '手机随手文稿').slice(0, 120),
+        summary: String(doc.summary || '').slice(0, 240),
+        workspaceTitle: String(doc.workspaceTitle || '手机随手文稿').slice(0, 60),
+        markdown: String(doc.markdown || '').slice(0, 65_536),
+        createdAt: doc.createdAt || doc.updatedAt || new Date().toISOString(),
+        updatedAt: doc.updatedAt || doc.createdAt || new Date().toISOString(),
+      }))
+      .filter((doc) => doc.id && doc.markdown.trim());
     const wikiPages = this.entityWiki.listPages()
       .filter((p) => p && !String(p.key || '').includes('google_isolated'));
     const outputList = buildOutputArchive({
-      dossiers: localSessions,
+      dossiers: fullSessionsForOutputs,
       messages: safeMessages,
       wikiPages,
-      soloDocuments: this.state.soloDocuments,
-      limit: 20,
+      soloDocuments: safeSoloDocuments,
+      limit: 1000,
     }).map((item) => {
       const detail = findOutputDetail({
         outputId: item.id,
-        dossiers: localSessions,
+        dossiers: fullSessionsForOutputs,
         messages: safeMessages,
         wikiPages,
-        soloDocuments: this.state.soloDocuments,
+        soloDocuments: safeSoloDocuments,
       });
       return detail?.markdown ? { ...item, markdown: String(detail.markdown).slice(0, 65_536) } : item;
     });
@@ -8325,16 +8722,24 @@ export class DotBridgeStore extends EventEmitter {
           && this.#canUseMemorySource(item)
           && !/google_isolated/iu.test(`${item.provenance || ''} ${item.text || ''}`),
       );
+    const portableLibrary = this.libraryStore.exportPortableLibrary({
+      isProtectedItem: (item) => this.#isLibraryItemGoogleProtected(item),
+    });
+    const { eligibleAttachments, knownAttachments } = this.listReplicableAttachments();
     const portableContext = {
       messages: safeMessages
         .filter((m) => m.role === 'user' || m.role === 'assistant')
-        .slice(-50),
+        .slice(-200),
       stage4Memory: stage4Items,
       removedMemoryIds: list(this.state.hiddenMemoryIds),
-      entityWikiPages: wikiPages.slice(0, 30),
+      entityWikiPages: wikiPages,
       reminders: this.state.reminders,
-      reminderLedger: list(this.state.reminderLedger).slice(0, 80),
-      trackingItems: this.trackingItems.list({ scope: 'local', includeDone: true }).slice(0, 40),
+      reminderLedger: list(this.state.reminderLedger).slice(0, 120),
+      trackingItems: this.trackingItems.list({ scope: 'local', includeDone: true }).slice(0, 80),
+      soloDocuments: safeSoloDocuments,
+      library: portableLibrary,
+      eligibleAttachments,
+      knownAttachments,
     };
     return {
       workspaces,
@@ -8451,17 +8856,28 @@ export class DotBridgeStore extends EventEmitter {
     if (!portable || typeof portable !== 'object') return { ok: false };
     let changed = false;
 
-    // 1. Mirror main chat messages idempotently by message ID (preserving local google_isolated messages)
+    // 1. Mirror main chat messages idempotently by message ID (preserving local google_isolated messages & attachment metadata)
     if (Array.isArray(portable.messages) && portable.messages.length > 0) {
       const byId = new Map(this.state.messages.filter((m) => m?.id).map((m) => [m.id, m]));
+      let msgAddedOrUpdated = false;
       for (const msg of portable.messages) {
         if (!msg?.id || msg.privacyScope === 'google_isolated') continue;
-        if (!byId.has(msg.id)) {
+        const existing = byId.get(msg.id);
+        if (!existing) {
           byId.set(msg.id, msg);
+          msgAddedOrUpdated = true;
+          changed = true;
+        } else if (
+          Array.isArray(msg.attachments)
+          && msg.attachments.length > 0
+          && (!Array.isArray(existing.attachments) || existing.attachments.length === 0)
+        ) {
+          existing.attachments = msg.attachments;
+          msgAddedOrUpdated = true;
           changed = true;
         }
       }
-      if (changed) {
+      if (msgAddedOrUpdated) {
         this.state.messages = [...byId.values()].sort(
           (a, b) => (Date.parse(a.createdAt || 0) || 0) - (Date.parse(b.createdAt || 0) || 0),
         );
@@ -8588,6 +9004,37 @@ export class DotBridgeStore extends EventEmitter {
       }
     }
 
+    // 6. Mirror Solo Documents (<= 64 KB full Markdown)
+    if (Array.isArray(portable.soloDocuments) && portable.soloDocuments.length > 0) {
+      this.state.soloDocuments ??= [];
+      for (const doc of portable.soloDocuments) {
+        if (!doc?.id || !doc?.markdown || /google_isolated/iu.test(`${doc.id} ${doc.title || ''}`)) continue;
+        const existingIdx = this.state.soloDocuments.findIndex((d) => d?.id === doc.id);
+        if (existingIdx < 0) {
+          this.state.soloDocuments.unshift(doc);
+          changed = true;
+        } else {
+          const cur = this.state.soloDocuments[existingIdx];
+          const curTs = Date.parse(cur.updatedAt || cur.createdAt || '') || 0;
+          const incTs = Date.parse(doc.updatedAt || doc.createdAt || '') || 0;
+          if (incTs > curTs && cur.markdown !== doc.markdown) {
+            this.state.soloDocuments[existingIdx] = doc;
+            changed = true;
+          }
+        }
+      }
+    }
+
+    // 7. Mirror 100% Full Library Index & Tombstones (`DotLibraryStore`, never shrinks!)
+    if (portable.library && typeof portable.library === 'object') {
+      const libRes = this.libraryStore.mergePortableLibrary(portable.library, {
+        isProtectedItem: (item) => this.#isLibraryItemGoogleProtected(item),
+      });
+      if (libRes.changed) {
+        changed = true;
+      }
+    }
+
     if (changed) {
       this.#saveState();
       this.#emitChange();
@@ -8612,6 +9059,8 @@ export class DotBridgeStore extends EventEmitter {
     let mergedWikiPages = 0;
     let mergedDossiers = 0;
     let mergedDocuments = 0;
+    let mergedLibraryItems = 0;
+    let removedLibraryItems = 0;
 
     // 1. Idempotent Main Chat Message Merge (by message ID)
     const existingIds = new Set(this.state.messages.map((m) => m?.id).filter(Boolean));
@@ -8744,6 +9193,24 @@ export class DotBridgeStore extends EventEmitter {
       }
     }
 
+    // 6. Library Items & Delete Tombstones modified on Standby while Primary was offline
+    if (
+      (Array.isArray(delta.libraryItems) && delta.libraryItems.length > 0)
+      || (delta.removedLibraryItems && typeof delta.removedLibraryItems === 'object' && Object.keys(delta.removedLibraryItems).length > 0)
+    ) {
+      const libMerge = this.libraryStore.mergePortableLibrary(
+        {
+          items: Array.isArray(delta.libraryItems) ? delta.libraryItems : [],
+          removedItems: delta.removedLibraryItems || {},
+        },
+        {
+          isProtectedItem: (item) => this.#isLibraryItemGoogleProtected(item),
+        },
+      );
+      mergedLibraryItems = libMerge.mergedItems || 0;
+      removedLibraryItems = libMerge.appliedTombstones || 0;
+    }
+
     const receiptSummary = {
       mergedMessages,
       mergedReminders,
@@ -8751,6 +9218,8 @@ export class DotBridgeStore extends EventEmitter {
       mergedWikiPages,
       mergedDossiers,
       mergedDocuments,
+      mergedLibraryItems,
+      removedLibraryItems,
       mergedAt: new Date().toISOString(),
     };
     const keys = Object.keys(this.state.standbyMergeReceipts);

@@ -2,8 +2,16 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { MAX_INBOX_ATTACHMENTS } from '../lib/media-inbox.mjs';
+import { Readable } from 'node:stream';
+import {
+  MAX_INBOX_ATTACHMENT_BYTES,
+  MAX_INBOX_ATTACHMENTS,
+  openVerifiedRegularFileSync,
+} from '../lib/media-inbox.mjs';
 import { computeStreamingUploadSha256, readPeerMeshConfigSafe, signPeerRequest } from '../lib/peer-mesh.mjs';
+
+const DUAL_PUSH_TIMEOUT_MS = 8_000;
+const STREAM_UPLOAD_THRESHOLD_BYTES = 8 * 1024 * 1024;
 
 const SUPPORTED_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'heic']);
 const naturalCompare = new Intl.Collator('zh-Hans-u-kn-true', { numeric: true, sensitivity: 'base' }).compare;
@@ -77,20 +85,89 @@ function readJsonOptional(filePath) {
   }
 }
 
+function normalizeHttpBaseUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '')}`;
+  } catch {
+    return null;
+  }
+}
+
+function collectDualPushTargets(mesh, localPort) {
+  if (!mesh || typeof mesh !== 'object' || !mesh.instanceId) return [];
+  const localSelfUrls = new Set([
+    `http://127.0.0.1:${localPort}`,
+    `http://localhost:${localPort}`,
+    `http://[::1]:${localPort}`,
+  ]);
+  const targets = [];
+  const seenRemoteIds = new Set();
+
+  const registerTarget = (remoteId, label, urls, peerToken) => {
+    if (!peerToken || !remoteId || remoteId === mesh.instanceId || seenRemoteIds.has(remoteId)) return;
+    const cleanUrls = [];
+    const seenUrl = new Set();
+    for (const candidate of urls) {
+      const clean = normalizeHttpBaseUrl(candidate);
+      if (clean && !localSelfUrls.has(clean) && !seenUrl.has(clean)) {
+        seenUrl.add(clean);
+        cleanUrls.push(clean);
+      }
+    }
+    if (cleanUrls.length === 0) return;
+    seenRemoteIds.add(remoteId);
+    targets.push({
+      remoteId,
+      label: String(label || '协同电脑').trim() || '协同电脑',
+      urls: cleanUrls,
+      peerAuth: { instanceId: mesh.instanceId, peerToken },
+    });
+  };
+
+  if (mesh.pairedHub && typeof mesh.pairedHub === 'object' && mesh.pairedHub.peerToken) {
+    registerTarget(
+      mesh.pairedHub.hubId || 'paired-hub',
+      mesh.pairedHub.deviceName || '常驻电脑',
+      [mesh.pairedHub.primaryHubUrl, ...(Array.isArray(mesh.pairedHub.reachableUrls) ? mesh.pairedHub.reachableUrls : [])],
+      mesh.pairedHub.peerToken,
+    );
+  }
+  if (Array.isArray(mesh.peers)) {
+    for (const peer of mesh.peers) {
+      if (!peer || typeof peer !== 'object' || !peer.peerToken) continue;
+      registerTarget(
+        peer.peerId,
+        peer.label || peer.deviceName || '协同电脑',
+        [peer.baseUrl, ...(Array.isArray(peer.reachableUrls) ? peer.reachableUrls : [])],
+        peer.peerToken,
+      );
+    }
+  }
+  return targets;
+}
+
 function loadBridgeConfig() {
   const stateDir = getStateDir();
   const cfgPath = path.join(stateDir, 'config.json');
   const cfg = readJsonOptional(cfgPath);
   const mesh = readPeerMeshConfigSafe(stateDir);
-  const rawHubUrl = process.env.DOT_SEND_HUB_URL?.trim() || (typeof mesh?.hubUrl === 'string' ? mesh.hubUrl.trim() : '');
+  const envHubUrl = process.env.DOT_SEND_HUB_URL?.trim() || '';
+  const token = process.env.DOT_SEND_HUB_TOKEN?.trim()
+    || process.env.DOT_BRIDGE_TOKEN?.trim()
+    || String(cfg?.bearerToken || '').trim();
+  const fallbackMeshHubUrl = !token && typeof mesh?.hubUrl === 'string' ? mesh.hubUrl.trim() : '';
+  const rawHubUrl = envHubUrl || fallbackMeshHubUrl;
   const hubUrl = rawHubUrl ? rawHubUrl.replace(/\/+$/, '') : null;
 
   const peerAuth = hubUrl && mesh?.pairedHub?.peerToken && mesh?.instanceId
     ? { instanceId: mesh.instanceId, peerToken: mesh.pairedHub.peerToken }
     : null;
-  const token = process.env.DOT_SEND_HUB_TOKEN?.trim()
-    || process.env.DOT_BRIDGE_TOKEN?.trim()
-    || String(cfg?.bearerToken || '').trim();
   if (!token && !peerAuth) throw new Error(`未找到 DSH Dot Bridge 凭证: ${cfgPath}`);
 
   let port = Number(process.env.DOT_BRIDGE_PORT || 0);
@@ -110,7 +187,8 @@ function loadBridgeConfig() {
     }
   }
   if (!port) port = Number(process.env.DOT_MOBILE_PORT || cfg?.port || 58471);
-  return { stateDir, port, token, hubUrl, peerAuth };
+  const dualPushTargets = !hubUrl ? collectDualPushTargets(mesh, port) : [];
+  return { stateDir, port, token, hubUrl, peerAuth, dualPushTargets };
 }
 
 function usage(code = 0) {
@@ -177,7 +255,7 @@ function parseArgs(argv) {
   return { positionals, flags };
 }
 
-async function callBridge(cfg, pathname, method = 'GET', body = null) {
+async function callBridge(cfg, pathname, method = 'GET', body = null, { timeoutMs = 0 } = {}) {
   const baseUrl = cfg.hubUrl || `http://127.0.0.1:${cfg.port}`;
   const url = `${baseUrl}${pathname}`;
   const bodyStr = body !== null ? JSON.stringify(body) : null;
@@ -198,6 +276,7 @@ async function callBridge(cfg, pathname, method = 'GET', body = null) {
     method,
     headers,
     ...(bodyStr !== null ? { body: bodyStr } : {}),
+    ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
   });
   const text = await res.text();
   let parsed;
@@ -212,20 +291,30 @@ async function callBridge(cfg, pathname, method = 'GET', body = null) {
   return parsed;
 }
 
-async function uploadRemoteFileToHub(cfg, item) {
-  const bytes = fs.readFileSync(item.filePath);
+async function uploadRemoteFileToHub(cfg, item, { preservedAttachment = null, timeoutMs = 0 } = {}) {
+  const opened = openVerifiedRegularFileSync(item.filePath, { maxBytes: MAX_INBOX_ATTACHMENT_BYTES });
+  const totalBytes = opened.stat.size;
   const pathname = '/api/peer-node/inbox-upload';
-  const encodedName = encodeURIComponent(item.displayName || path.basename(item.filePath));
+  const encodedName = encodeURIComponent(preservedAttachment?.displayName || item.displayName || path.basename(item.filePath));
+  const preservedId = typeof preservedAttachment?.id === 'string' && /^att-[A-Za-z0-9_-]{6,80}$/i.test(preservedAttachment.id)
+    ? preservedAttachment.id
+    : '';
+  const preservedFileName = typeof preservedAttachment?.fileName === 'string' && /^att-[A-Za-z0-9_-]+\.[a-z0-9]{1,12}$/i.test(preservedAttachment.fileName)
+    ? preservedAttachment.fileName
+    : '';
   const extraHeaders = {
     'X-File-Name': encodedName,
-    'X-Attachment-Kind': String(item.kind || 'auto'),
+    'X-Attachment-Kind': String(preservedAttachment?.kind || item.kind || 'auto'),
     'X-Source-Tag': String(item.sourceTag || 'dot-send'),
-    'Content-Type': 'application/octet-stream',
-    'Content-Length': String(bytes.length),
+    'Content-Type': String(preservedAttachment?.mimeType || 'application/octet-stream'),
+    'Content-Length': String(totalBytes),
+    ...(preservedId ? { 'X-Attachment-Id': preservedId } : {}),
+    ...(preservedFileName ? { 'X-Stored-File-Name': preservedFileName } : {}),
   };
   const uploadSha = computeStreamingUploadSha256({
     'x-file-name': encodedName,
-    'content-length': String(bytes.length),
+    'content-length': String(totalBytes),
+    ...(preservedId ? { 'x-attachment-id': preservedId } : {}),
   });
   const authHeaders = cfg.peerAuth
     ? signPeerRequest({
@@ -236,16 +325,117 @@ async function uploadRemoteFileToHub(cfg, item) {
         bodySha256Override: uploadSha,
       })
     : { Authorization: `Bearer ${cfg.token}` };
+
+  let bodyPayload;
+  let useHalfDuplex = false;
+  if (totalBytes <= STREAM_UPLOAD_THRESHOLD_BYTES) {
+    try {
+      const buf = Buffer.allocUnsafe(totalBytes);
+      let pos = 0;
+      while (pos < totalBytes) {
+        const n = fs.readSync(opened.fd, buf, pos, totalBytes - pos, pos);
+        if (n <= 0) break;
+        pos += n;
+      }
+      bodyPayload = buf.subarray(0, pos);
+    } finally {
+      try { fs.closeSync(opened.fd); } catch {}
+    }
+  } else {
+    bodyPayload = Readable.toWeb(fs.createReadStream('', { fd: opened.fd, autoClose: true }));
+    useHalfDuplex = true;
+  }
+
   const res = await fetch(`${cfg.hubUrl}${pathname}`, {
     method: 'POST',
     headers: { ...authHeaders, ...extraHeaders },
-    body: bytes,
+    body: bodyPayload,
+    ...(useHalfDuplex ? { duplex: 'half' } : {}),
+    ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
   });
   const parsed = await res.json();
   if (!res.ok || !parsed?.ok || !parsed.attachment) {
     throw new Error(parsed?.error || `跨机附件上传失败 (HTTP ${res.status})`);
   }
   return parsed.attachment;
+}
+
+async function bestEffortDualPushToTargets({
+  targets = [],
+  localResult,
+  files = [],
+  title,
+  text,
+  surface,
+  quickReplies,
+  sourceTag,
+} = {}) {
+  if (!Array.isArray(targets) || targets.length === 0) return null;
+  const localAttachments = Array.isArray(localResult?.attachments) ? localResult.attachments : [];
+  const summary = [];
+
+  for (const target of targets) {
+    const deadlineMs = Date.now() + DUAL_PUSH_TIMEOUT_MS;
+    const remainingMs = () => Math.max(150, deadlineMs - Date.now());
+    let deliveredUrl = null;
+    let lastErr = null;
+
+    for (const baseUrl of target.urls) {
+      if (Date.now() >= deadlineMs) {
+        lastErr = new Error('连接超时');
+        break;
+      }
+      const targetCfg = {
+        hubUrl: baseUrl,
+        peerAuth: target.peerAuth,
+        token: '',
+      };
+      try {
+        const uploadedAttachments = [];
+        for (let i = 0; i < files.length; i += 1) {
+          if (Date.now() >= deadlineMs) throw new Error('上传超时');
+          uploadedAttachments.push(
+            await uploadRemoteFileToHub(targetCfg, files[i], {
+              preservedAttachment: localAttachments[i] || null,
+              timeoutMs: remainingMs(),
+            }),
+          );
+        }
+        await callBridge(
+          targetCfg,
+          '/api/peer-node/inbox-push',
+          'POST',
+          {
+            messageId: localResult?.messageId || null,
+            title,
+            text,
+            surface,
+            quickReplies,
+            attachments: uploadedAttachments,
+            urgent: false,
+            dualPush: true,
+            skipWeChatFallback: true,
+            source: sourceTag,
+            dryRun: false,
+          },
+          { timeoutMs: remainingMs() },
+        );
+        deliveredUrl = baseUrl;
+        break;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+
+    if (deliveredUrl) {
+      summary.push({ remoteId: target.remoteId, label: target.label, ok: true });
+    } else {
+      const reason = String(lastErr?.message || '目标未在线').slice(0, 120);
+      process.stderr.write(`[dot-send] 提示：协同电脑（${target.label}）暂未在线，已完成本机推送（唤醒后将自动同步）：${reason}\n`);
+      summary.push({ remoteId: target.remoteId, label: target.label, ok: false, warning: reason });
+    }
+  }
+  return summary;
 }
 
 function extractMarkdownTitle(markdown, fallbackName) {
@@ -410,6 +600,21 @@ async function main() {
       source: sourceTag,
       dryRun: Boolean(flags['dry-run']),
     });
+    if (!flags['dry-run'] && Array.isArray(cfg.dualPushTargets) && cfg.dualPushTargets.length > 0) {
+      const dualReceipts = await bestEffortDualPushToTargets({
+        targets: cfg.dualPushTargets,
+        localResult: out,
+        files,
+        title,
+        text,
+        surface: flags.whisper ? 'whisper' : 'card',
+        quickReplies: flags.quickReplies,
+        sourceTag,
+      });
+      if (dualReceipts) {
+        out = { ...out, dualPush: dualReceipts };
+      }
+    }
   }
 
   if (flags.json) {

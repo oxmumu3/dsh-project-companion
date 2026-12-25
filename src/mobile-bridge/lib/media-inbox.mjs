@@ -7,6 +7,7 @@ import { publishPrivateFile, readOptional, within } from './dsh-storage.mjs';
 export const MAX_INBOX_ATTACHMENT_BYTES = 200 * 1024 * 1024;
 export const MAX_UPLOAD_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 export const MAX_INBOX_ATTACHMENTS = 20;
+export const ATTACHMENT_ID_RE = /^att-[A-Za-z0-9_-]{6,80}$/i;
 export const ATTACHMENT_FILE_RE = /^att-[A-Za-z0-9_-]+\.([a-z0-9]{1,12})$/i;
 const LOCAL_READ_CHUNK_BYTES = 256 * 1024;
 const INBOX_COPY_SLICE_BYTES = 2 * 1024 * 1024;
@@ -344,6 +345,36 @@ function* copyLocalAttachment({
   };
 }
 
+function resolveTargetAttachmentIdentity(classified, { preferredId = null, preferredFileName = null } = {}) {
+  const cleanFile = typeof preferredFileName === 'string' ? preferredFileName.trim() : '';
+  if (cleanFile) {
+    const fileMatch = ATTACHMENT_FILE_RE.exec(cleanFile);
+    if (fileMatch) {
+      const ext = fileMatch[1].toLowerCase();
+      const baseId = cleanFile.slice(0, -(ext.length + 1));
+      if (ATTACHMENT_ID_RE.test(baseId)) {
+        return { id: baseId, storedFileName: `${baseId}.${ext}`, ext };
+      }
+    }
+  }
+  const cleanId = typeof preferredId === 'string' ? preferredId.trim() : '';
+  if (cleanId && ATTACHMENT_ID_RE.test(cleanId)) {
+    return { id: cleanId, storedFileName: `${cleanId}.${classified.ext}`, ext: classified.ext };
+  }
+  const generatedId = `att-${crypto.randomUUID()}`;
+  return { id: generatedId, storedFileName: `${generatedId}.${classified.ext}`, ext: classified.ext };
+}
+
+function assertSafeAttachmentDestination(absPath) {
+  const existing = readOptional(() => fs.lstatSync(absPath));
+  if (existing && (existing.isSymbolicLink() || !existing.isFile() || existing.nlink > 1)) {
+    const err = new Error(`目标附件路径存在不安全链接或非普通文件: ${path.basename(absPath)}`);
+    err.code = 'UNSAFE_ATTACHMENT';
+    err.statusCode = 400;
+    throw err;
+  }
+}
+
 function finalizeUploadedAttachment({
   stateDir,
   classified,
@@ -352,8 +383,20 @@ function finalizeUploadedAttachment({
   fileName,
   sizeBytes,
   sourceTag,
+  durationSec = null,
+  width = null,
+  height = null,
+  createdAt = null,
 }) {
   const cleanSourceTag = String(sourceTag || '').trim().slice(0, 48);
+  const cleanDuration = Number.isFinite(Number(durationSec)) && Number(durationSec) > 0
+    ? Number(Number(durationSec).toFixed(2))
+    : null;
+  const cleanWidth = Number.isInteger(Number(width)) && Number(width) > 0 ? Number(width) : null;
+  const cleanHeight = Number.isInteger(Number(height)) && Number(height) > 0 ? Number(height) : null;
+  const resolvedCreatedAt = typeof createdAt === 'string' && Number.isFinite(Date.parse(createdAt))
+    ? new Date(createdAt).toISOString()
+    : new Date().toISOString();
   const absPath = path.join(stateDir, 'attachments', fileName);
   const meta = {
     id,
@@ -362,8 +405,11 @@ function finalizeUploadedAttachment({
     fileName,
     displayName: safeDisplayName,
     sizeBytes,
+    ...(cleanDuration ? { durationSec: cleanDuration } : {}),
+    ...(cleanWidth ? { width: cleanWidth } : {}),
+    ...(cleanHeight ? { height: cleanHeight } : {}),
     ...(cleanSourceTag ? { sourceTag: cleanSourceTag } : {}),
-    createdAt: new Date().toISOString(),
+    createdAt: resolvedCreatedAt,
   };
   publishPrivateFile(stateDir, `${absPath}.meta.json`, JSON.stringify(meta, null, 2));
 
@@ -376,6 +422,9 @@ function finalizeUploadedAttachment({
     sizeBytes,
     previewUrl: `/api/attachments/${fileName}`,
     downloadUrl: `/api/attachments/${fileName}?download=1`,
+    ...(cleanDuration ? { durationSec: cleanDuration } : {}),
+    ...(cleanWidth ? { width: cleanWidth } : {}),
+    ...(cleanHeight ? { height: cleanHeight } : {}),
     ...(cleanSourceTag ? { sourceTag: cleanSourceTag } : {}),
   };
 }
@@ -392,6 +441,12 @@ export function ingestUploadedAttachmentBuffer({
   mimeType = '',
   sourceTag = 'mobile_upload',
   maxBytes = MAX_UPLOAD_ATTACHMENT_BYTES,
+  preferredId = null,
+  preferredFileName = null,
+  durationSec = null,
+  width = null,
+  height = null,
+  createdAt = null,
 } = {}) {
   if (!stateDir) throw new Error('stateDir is required');
   if (!Buffer.isBuffer(bytes) || bytes.length === 0) {
@@ -405,18 +460,23 @@ export function ingestUploadedAttachmentBuffer({
     throw err;
   }
 
-  const classified = classifyMediaFile(fileName, kind, mimeType);
+  const baseClassified = classifyMediaFile(fileName || preferredFileName, kind, mimeType);
+  const identity = resolveTargetAttachmentIdentity(baseClassified, { preferredId, preferredFileName });
+  const classified = identity.ext === baseClassified.ext
+    ? baseClassified
+    : classifyMediaFile(`x.${identity.ext}`, kind, mimeType);
   const safeDisplayName = sanitizeDisplayName(fileName, classified.ext);
-  const id = `att-${crypto.randomUUID()}`;
-  const storedFileName = `${id}.${classified.ext}`;
+  const { id, storedFileName } = identity;
   const attachmentsDir = path.join(stateDir, 'attachments');
   ensureSecureDir(attachmentsDir);
 
   const absPath = path.join(attachmentsDir, storedFileName);
+  assertSafeAttachmentDestination(absPath);
   const tmpPath = path.join(attachmentsDir, `.tmp-${crypto.randomUUID()}.${classified.ext}`);
   try {
     fs.writeFileSync(tmpPath, bytes, { mode: 0o600 });
     fs.chmodSync(tmpPath, 0o600);
+    assertSafeAttachmentDestination(absPath);
     fs.renameSync(tmpPath, absPath);
   } finally {
     fs.rmSync(tmpPath, { force: true });
@@ -430,6 +490,10 @@ export function ingestUploadedAttachmentBuffer({
     fileName: storedFileName,
     sizeBytes: bytes.length,
     sourceTag,
+    durationSec,
+    width,
+    height,
+    createdAt,
   });
 }
 
@@ -445,6 +509,12 @@ export async function ingestUploadedAttachmentStream({
   mimeType = '',
   sourceTag = 'mobile_upload',
   maxBytes = MAX_UPLOAD_ATTACHMENT_BYTES,
+  preferredId = null,
+  preferredFileName = null,
+  durationSec = null,
+  width = null,
+  height = null,
+  createdAt = null,
 } = {}) {
   if (!stateDir) throw new Error('stateDir is required');
   if (!stream || typeof stream.on !== 'function') {
@@ -453,14 +523,18 @@ export async function ingestUploadedAttachmentStream({
     throw err;
   }
 
-  const classified = classifyMediaFile(fileName, kind, mimeType);
+  const baseClassified = classifyMediaFile(fileName || preferredFileName, kind, mimeType);
+  const identity = resolveTargetAttachmentIdentity(baseClassified, { preferredId, preferredFileName });
+  const classified = identity.ext === baseClassified.ext
+    ? baseClassified
+    : classifyMediaFile(`x.${identity.ext}`, kind, mimeType);
   const safeDisplayName = sanitizeDisplayName(fileName, classified.ext);
-  const id = `att-${crypto.randomUUID()}`;
-  const storedFileName = `${id}.${classified.ext}`;
+  const { id, storedFileName } = identity;
   const attachmentsDir = path.join(stateDir, 'attachments');
   ensureSecureDir(attachmentsDir);
 
   const absPath = path.join(attachmentsDir, storedFileName);
+  assertSafeAttachmentDestination(absPath);
   const tmpPath = path.join(attachmentsDir, `.tmp-${crypto.randomUUID()}.${classified.ext}`);
   const writeStream = fs.createWriteStream(tmpPath, { flags: 'wx', mode: 0o600 });
 
@@ -542,6 +616,7 @@ export async function ingestUploadedAttachmentStream({
     }
 
     fs.chmodSync(tmpPath, 0o600);
+    assertSafeAttachmentDestination(absPath);
     fs.renameSync(tmpPath, absPath);
 
     return finalizeUploadedAttachment({
@@ -552,10 +627,79 @@ export async function ingestUploadedAttachmentStream({
       fileName: storedFileName,
       sizeBytes,
       sourceTag,
+      durationSec,
+      width,
+      height,
+      createdAt,
     });
   } finally {
     fs.rmSync(tmpPath, { force: true });
   }
+}
+
+/**
+ * Safely read sidecar `.meta.json` for an attachment under `<stateDir>/attachments/`
+ * using O_NOFOLLOW even when the binary file itself was pruned by rolling GC.
+ */
+export function readAttachmentSidecarMeta(stateDir, rawFileName) {
+  const fileName = String(rawFileName || '').trim();
+  if (!ATTACHMENT_FILE_RE.test(fileName)) return null;
+  const attachmentsDir = path.join(stateDir, 'attachments');
+  const realDir = readOptional(() => fs.realpathSync(attachmentsDir));
+  if (!realDir) return null;
+  const metaPath = path.join(realDir, `${fileName}.meta.json`);
+  const lstat = readOptional(() => fs.lstatSync(metaPath));
+  if (!lstat || lstat.isSymbolicLink() || !lstat.isFile() || lstat.size > 65_536) return null;
+  let fd;
+  try {
+    fd = fs.openSync(metaPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const fstat = fs.fstatSync(fd);
+    if (!fstat.isFile() || fstat.dev !== lstat.dev || fstat.ino !== lstat.ino) return null;
+    const parsed = JSON.parse(fs.readFileSync(fd, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
+/**
+ * Prune ONLY the heavy binary file `<stateDir>/attachments/<fileName>` while preserving
+ * its sidecar `.meta.json` (`prunedBinaryAt`) so catalog/message metadata never shrinks.
+ */
+export function pruneAttachmentBinaryKeepMeta(stateDir, rawFileName, { nowIso = new Date().toISOString() } = {}) {
+  const fileName = String(rawFileName || '').trim();
+  const match = ATTACHMENT_FILE_RE.exec(fileName);
+  if (!match) return false;
+  const attachmentsDir = path.join(stateDir, 'attachments');
+  const realDir = readOptional(() => fs.realpathSync(attachmentsDir));
+  if (!realDir) return false;
+  const absPath = path.join(realDir, fileName);
+  const lstat = readOptional(() => fs.lstatSync(absPath));
+  if (!lstat || lstat.isSymbolicLink() || !lstat.isFile() || lstat.nlink !== 1) return false;
+  const realFile = readOptional(() => fs.realpathSync(absPath));
+  if (!realFile || !within(realDir, realFile)) return false;
+
+  const ext = match[1].toLowerCase();
+  const fallback = classifyMediaFile(`x.${ext}`);
+  const existingMeta = readAttachmentSidecarMeta(stateDir, fileName);
+  const nextMeta = {
+    id: existingMeta?.id || fileName.slice(0, -(ext.length + 1)),
+    kind: typeof existingMeta?.kind === 'string' && VALID_KINDS.has(existingMeta.kind) ? existingMeta.kind : fallback.kind,
+    mimeType: typeof existingMeta?.mimeType === 'string' ? existingMeta.mimeType : fallback.mimeType,
+    fileName,
+    displayName: sanitizeDisplayName(existingMeta?.displayName || fileName, ext),
+    sizeBytes: lstat.size,
+    ...(existingMeta?.sourceTag ? { sourceTag: String(existingMeta.sourceTag).slice(0, 48) } : {}),
+    createdAt: typeof existingMeta?.createdAt === 'string' ? existingMeta.createdAt : new Date(lstat.mtimeMs).toISOString(),
+    prunedBinaryAt: nowIso,
+  };
+  publishPrivateFile(stateDir, `${realFile}.meta.json`, JSON.stringify(nextMeta, null, 2));
+  fs.rmSync(realFile, { force: true });
+  return true;
 }
 
 /**

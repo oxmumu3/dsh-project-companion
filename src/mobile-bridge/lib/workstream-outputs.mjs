@@ -172,12 +172,12 @@ export function buildOutputArchive({
   messages = [],
   wikiPages = [],
   soloDocuments = [],
-  limit = 40,
+  limit = 200,
   kind = null,
   workspace = null,
   query = '',
 } = {}) {
-  const safeLimit = Math.max(1, Math.min(100, Number(limit) || 40));
+  const safeLimit = Math.max(1, Math.min(1000, Number(limit) || 200));
   const normKind = typeof kind === 'string' && ['document', 'brief', 'wiki'].includes(kind.trim())
     ? kind.trim()
     : null;

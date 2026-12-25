@@ -26,21 +26,33 @@
 import crypto, { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { atomicWriteJson, cleanDeviceName, ensureSecureDir, generatePin } from './config.mjs';
 import { runWorkspaceContext } from './context-linker.mjs';
 import { formatCrossAgentTime, sanitizeCrossAgentText } from './cross-agent-activity.mjs';
+import { AUTO_OFFLINE_MAX_BYTES } from './library-store.mjs';
 import { activeGrant } from './live-session.mjs';
-import { MAX_UPLOAD_ATTACHMENT_BYTES } from './media-inbox.mjs';
+import {
+  ATTACHMENT_FILE_RE,
+  ATTACHMENT_ID_RE,
+  MAX_INBOX_ATTACHMENT_BYTES,
+  MAX_UPLOAD_ATTACHMENT_BYTES,
+  openVerifiedRegularFileSync,
+  streamAttachmentResponse,
+} from './media-inbox.mjs';
 
 export const PEER_PIN_TTL_MS = 10 * 60 * 1000;
 export const PEER_HMAC_WINDOW_MS = 5 * 60 * 1000;
 const MAX_OUTBOX_ITEMS = 200;
 const MAX_PROCESSED_OUTBOX_IDS = 400;
-const MAX_STANDBY_DELTA_ENTRIES = 400;
-const MAX_CACHED_DOSSIERS = 40;
-const MAX_CACHED_OUTPUTS = 30;
-const MAX_CACHED_HANDOFFS = 80;
+const MAX_STANDBY_DELTA_ENTRIES = 600;
+const MAX_CACHED_DOSSIERS = 120;
+const MAX_CACHED_OUTPUTS = 1000;
+const MAX_CACHED_HANDOFFS = 120;
+const STANDBY_GC_INTERVAL_MS = 10 * 60 * 1000;
+const STREAM_PUSH_THRESHOLD_BYTES = 8 * 1024 * 1024;
 
 function sha256Hex(input) {
   return crypto.createHash('sha256').update(input ?? '').digest('hex');
@@ -60,7 +72,10 @@ export function computePeerTokenFingerprint(peerToken) {
 export function computeStreamingUploadSha256(headers = {}) {
   const fileName = String(headers['x-file-name'] || '');
   const contentLen = String(headers['content-length'] || '0');
-  return sha256Hex(`upload:${fileName}:${contentLen}`);
+  const attId = String(headers['x-attachment-id'] || '');
+  return attId
+    ? sha256Hex(`upload:${fileName}:${contentLen}:${attId}`)
+    : sha256Hex(`upload:${fileName}:${contentLen}`);
 }
 
 export function signPeerRequest({
@@ -187,11 +202,50 @@ function writePeerMeshConfigSafe(stateDir, data) {
   atomicWriteJson(filePath, data);
 }
 
+function sanitizePortableAttachment(raw) {
+  if (!raw || typeof raw !== 'object' || containsGoogleIsolated(raw)) return null;
+  const rawPreview = typeof raw.previewUrl === 'string' ? raw.previewUrl.trim().split('?')[0] : '';
+  const candidateFile = String(
+    raw.fileName
+    || (rawPreview.startsWith('/api/attachments/') ? rawPreview.slice('/api/attachments/'.length) : ''),
+  ).trim();
+  let decodedFile = candidateFile;
+  try { decodedFile = decodeURIComponent(candidateFile); } catch {}
+  if (!ATTACHMENT_FILE_RE.test(decodedFile)) return null;
+  const idCandidate = typeof raw.id === 'string' && ATTACHMENT_ID_RE.test(raw.id.trim())
+    ? raw.id.trim()
+    : decodedFile.replace(/\.[^.]+$/, '');
+  return {
+    id: idCandidate,
+    fileName: decodedFile,
+    kind: typeof raw.kind === 'string' && raw.kind.trim() ? raw.kind.trim().toLowerCase().slice(0, 16) : 'file',
+    mimeType: typeof raw.mimeType === 'string' && raw.mimeType.trim() ? raw.mimeType.trim().slice(0, 80) : 'application/octet-stream',
+    displayName: sanitizeCrossAgentText(raw.displayName || decodedFile, decodedFile, 120),
+    previewUrl: `/api/attachments/${decodedFile}`,
+    downloadUrl: `/api/attachments/${decodedFile}?download=1`,
+    ...(Number.isFinite(Number(raw.sizeBytes)) && Number(raw.sizeBytes) > 0 ? { sizeBytes: Number(raw.sizeBytes) } : {}),
+    ...(Number.isFinite(Number(raw.durationSec)) && Number(raw.durationSec) > 0 ? { durationSec: Number(raw.durationSec) } : {}),
+    ...(Number.isInteger(raw.width) && raw.width > 0 ? { width: raw.width } : {}),
+    ...(Number.isInteger(raw.height) && raw.height > 0 ? { height: raw.height } : {}),
+    ...(typeof raw.sourceTag === 'string' && raw.sourceTag.trim() && !/google_isolated/iu.test(raw.sourceTag)
+      ? { sourceTag: sanitizeCrossAgentText(raw.sourceTag, '', 48) }
+      : {}),
+    ...(typeof raw.createdAt === 'string' && Number.isFinite(Date.parse(raw.createdAt))
+      ? { createdAt: new Date(raw.createdAt).toISOString() }
+      : {}),
+    ...(typeof raw.inLibrary === 'boolean' ? { inLibrary: raw.inLibrary } : {}),
+  };
+}
+
 function sanitizePortableMessage(raw) {
   if (!raw || typeof raw !== 'object' || containsGoogleIsolated(raw)) return null;
   const id = String(raw.id || '').trim().slice(0, 100);
   const role = raw.role === 'user' || raw.role === 'assistant' ? raw.role : '';
-  const text = typeof raw.text === 'string' ? stripPathsInMarkdown(raw.text, 16_000).trim() : '';
+  const attachments = Array.isArray(raw.attachments)
+    ? raw.attachments.map(sanitizePortableAttachment).filter(Boolean).slice(0, 20)
+    : [];
+  const rawText = typeof raw.text === 'string' ? stripPathsInMarkdown(raw.text, 16_000).trim() : '';
+  const text = rawText || (attachments.length > 0 ? `已送达 ${attachments.length} 个附件` : '');
   if (!id || !role || !text) return null;
   return {
     id,
@@ -202,7 +256,9 @@ function sanitizePortableMessage(raw) {
     ...(typeof raw.tier === 'string' ? { tier: raw.tier.slice(0, 24) } : {}),
     ...(raw.proactive === true ? { proactive: true } : {}),
     ...(typeof raw.proactiveTitle === 'string' ? { proactiveTitle: sanitizeCrossAgentText(raw.proactiveTitle, '', 80) } : {}),
+    ...(raw.proactiveSurface === 'whisper' || raw.proactiveSurface === 'card' ? { proactiveSurface: raw.proactiveSurface } : {}),
     ...(typeof raw.unread === 'boolean' ? { unread: raw.unread } : {}),
+    ...(attachments.length > 0 ? { attachments } : {}),
   };
 }
 
@@ -306,20 +362,126 @@ function sanitizePortableTrackingItem(raw) {
   };
 }
 
+function sanitizePortableSoloDoc(raw) {
+  if (!raw || typeof raw !== 'object' || containsGoogleIsolated(raw)) return null;
+  const id = String(raw.id || '').trim().slice(0, 100);
+  const markdown = typeof raw.markdown === 'string' ? stripPathsInMarkdown(raw.markdown, 65_536).trim() : '';
+  if (!id || !markdown) return null;
+  return {
+    id,
+    title: sanitizeCrossAgentText(raw.title || '手机随手文稿', '手机随手文稿', 120),
+    summary: sanitizeCrossAgentText(raw.summary || '', '', 240),
+    workspaceTitle: sanitizeCrossAgentText(raw.workspaceTitle || '手机随手文稿', '手机随手文稿', 60),
+    markdown,
+    createdAt: typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : new Date().toISOString(),
+    updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : new Date().toISOString(),
+  };
+}
+
+function sanitizePortableLibraryItem(raw) {
+  if (!raw || typeof raw !== 'object' || containsGoogleIsolated(raw)) return null;
+  const id = String(raw.id || '').trim().slice(0, 100);
+  if (!id || !/^lib-[A-Za-z0-9_-]{4,80}$/.test(id)) return null;
+  const primary = sanitizePortableAttachment(raw.primaryAttachment);
+  const attachments = Array.isArray(raw.attachments)
+    ? raw.attachments.map(sanitizePortableAttachment).filter(Boolean).slice(0, 20)
+    : (primary ? [primary] : []);
+  if (!primary && attachments.length === 0) return null;
+  const resolvedPrimary = primary || attachments[0];
+  const resolvedAttachments = attachments.length ? attachments : [resolvedPrimary];
+  const versions = Array.isArray(raw.versions)
+    ? raw.versions
+        .map((v) => {
+          if (!v || typeof v !== 'object' || containsGoogleIsolated(v)) return null;
+          const vAtt = sanitizePortableAttachment(v.attachment);
+          if (!vAtt) return null;
+          return {
+            version: Number.isInteger(Number(v.version)) && Number(v.version) > 0 ? Number(v.version) : 1,
+            attachment: vAtt,
+            savedAt: typeof v.savedAt === 'string' && v.savedAt ? v.savedAt : new Date().toISOString(),
+            summary: stripPathsInMarkdown(v.summary || '', 240),
+          };
+        })
+        .filter(Boolean)
+        .slice(0, 10)
+    : [];
+  const sizeBytes = Number.isFinite(Number(raw.sizeBytes)) && Number(raw.sizeBytes) > 0
+    ? Number(raw.sizeBytes)
+    : resolvedAttachments.reduce((sum, a) => sum + (Number(a.sizeBytes) || 0), 0);
+  return {
+    id,
+    kind: String(raw.kind || (resolvedAttachments.length > 1 ? 'gallery' : resolvedPrimary.kind) || 'file').toLowerCase(),
+    title: sanitizeCrossAgentText(stripPathsInMarkdown(raw.title || resolvedPrimary.displayName, 120), resolvedPrimary.displayName, 120),
+    summary: stripPathsInMarkdown(raw.summary || '', 240).trim(),
+    searchText: stripPathsInMarkdown(raw.searchText || '', 4000).trim(),
+    ...(typeof raw.normalizedNameKey === 'string' ? { normalizedNameKey: raw.normalizedNameKey.slice(0, 160) } : {}),
+    primaryAttachment: resolvedPrimary,
+    attachments: resolvedAttachments,
+    versions,
+    sizeBytes,
+    autoOfflineRecommended: sizeBytes <= AUTO_OFFLINE_MAX_BYTES,
+    projectTag: sanitizeCrossAgentText(stripPathsInMarkdown(raw.projectTag || '未归类', 60), '未归类', 60),
+    projectLocked: raw.projectLocked === true,
+    projectConfidence: Number.isFinite(Number(raw.projectConfidence)) ? Number(raw.projectConfidence) : 0,
+    tags: Array.isArray(raw.tags)
+      ? raw.tags.map((t) => sanitizeCrossAgentText(stripPathsInMarkdown(t, 24), '', 24)).filter(Boolean).slice(0, 8)
+      : [],
+    pinned: raw.pinned === true,
+    sourceMessageId: typeof raw.sourceMessageId === 'string' ? raw.sourceMessageId.slice(0, 100) : null,
+    sourceTitle: typeof raw.sourceTitle === 'string' ? stripPathsInMarkdown(raw.sourceTitle, 120) : null,
+    sourceText: typeof raw.sourceText === 'string' ? stripPathsInMarkdown(raw.sourceText, 400) : null,
+    savedAt: typeof raw.savedAt === 'string' && raw.savedAt ? raw.savedAt : new Date().toISOString(),
+    updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : new Date().toISOString(),
+  };
+}
+
+function sanitizePortableLibrarySnapshot(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const removedItems = {};
+  if (raw.removedItems && typeof raw.removedItems === 'object' && !Array.isArray(raw.removedItems)) {
+    for (const [id, iso] of Object.entries(raw.removedItems).slice(0, 500)) {
+      const cleanId = String(id || '').trim();
+      if (/^lib-[A-Za-z0-9_-]{4,80}$/.test(cleanId) && Number.isFinite(Date.parse(String(iso || '')))) {
+        removedItems[cleanId] = new Date(String(iso)).toISOString();
+      }
+    }
+  }
+  return {
+    version: 1,
+    lastOrganizedAt: typeof raw.lastOrganizedAt === 'string' && Number.isFinite(Date.parse(raw.lastOrganizedAt))
+      ? new Date(raw.lastOrganizedAt).toISOString()
+      : null,
+    items: (Array.isArray(raw.items) ? raw.items : []).map(sanitizePortableLibraryItem).filter(Boolean),
+    removedItems,
+  };
+}
+
+function sanitizeKnownAttachmentRecord(raw) {
+  if (!raw || typeof raw !== 'object' || containsGoogleIsolated(raw)) return null;
+  const fn = String(raw.fileName || '').trim();
+  if (!ATTACHMENT_FILE_RE.test(fn)) return null;
+  return {
+    fileName: fn,
+    kind: typeof raw.kind === 'string' ? raw.kind.toLowerCase().slice(0, 16) : 'file',
+    sizeBytes: Number.isFinite(Number(raw.sizeBytes)) ? Number(raw.sizeBytes) : 0,
+    inLibrary: Boolean(raw.inLibrary),
+  };
+}
+
 function sanitizePortableContext(raw = {}) {
   if (!raw || typeof raw !== 'object') return null;
   return {
-    messages: (Array.isArray(raw.messages) ? raw.messages : []).map(sanitizePortableMessage).filter(Boolean).slice(-60),
-    stage4Memory: (Array.isArray(raw.stage4Memory) ? raw.stage4Memory : []).map(sanitizePortableMemory).filter(Boolean).slice(0, 40),
+    messages: (Array.isArray(raw.messages) ? raw.messages : []).map(sanitizePortableMessage).filter(Boolean).slice(-200),
+    stage4Memory: (Array.isArray(raw.stage4Memory) ? raw.stage4Memory : []).map(sanitizePortableMemory).filter(Boolean).slice(0, 60),
     removedMemoryIds: (Array.isArray(raw.removedMemoryIds) ? raw.removedMemoryIds : [])
       .filter((id) => typeof id === 'string' && id.trim())
       .map((id) => id.trim().slice(0, 100))
-      .slice(0, 60),
-    entityWikiPages: (Array.isArray(raw.entityWikiPages) ? raw.entityWikiPages : []).map(sanitizePortableWikiPage).filter(Boolean).slice(0, 40),
-    reminders: (Array.isArray(raw.reminders) ? raw.reminders : []).map(sanitizePortableReminder).filter(Boolean).slice(0, 120),
+      .slice(0, 100),
+    entityWikiPages: (Array.isArray(raw.entityWikiPages) ? raw.entityWikiPages : []).map(sanitizePortableWikiPage).filter(Boolean).slice(0, 500),
+    reminders: (Array.isArray(raw.reminders) ? raw.reminders : []).map(sanitizePortableReminder).filter(Boolean).slice(0, 200),
     reminderLedger: (Array.isArray(raw.reminderLedger) ? raw.reminderLedger : [])
       .filter((r) => r && typeof r.reminderId === 'string' && (r.disposition === 'completed' || r.disposition === 'dropped'))
-      .slice(0, 120)
+      .slice(0, 160)
       .map((r) => ({
         reminderId: String(r.reminderId).slice(0, 100),
         disposition: r.disposition,
@@ -327,7 +489,17 @@ function sanitizePortableContext(raw = {}) {
         at: typeof r.at === 'string' ? r.at : new Date().toISOString(),
         ...(r.reason ? { reason: sanitizeCrossAgentText(r.reason, '', 80) } : {}),
       })),
-    trackingItems: (Array.isArray(raw.trackingItems) ? raw.trackingItems : []).map(sanitizePortableTrackingItem).filter(Boolean).slice(0, 60),
+    trackingItems: (Array.isArray(raw.trackingItems) ? raw.trackingItems : []).map(sanitizePortableTrackingItem).filter(Boolean).slice(0, 100),
+    soloDocuments: (Array.isArray(raw.soloDocuments) ? raw.soloDocuments : []).map(sanitizePortableSoloDoc).filter(Boolean).slice(0, 500),
+    ...(raw.library ? { library: sanitizePortableLibrarySnapshot(raw.library) } : {}),
+    eligibleAttachments: (Array.isArray(raw.eligibleAttachments) ? raw.eligibleAttachments : [])
+      .map(sanitizePortableAttachment)
+      .filter(Boolean)
+      .slice(0, 1000),
+    knownAttachments: (Array.isArray(raw.knownAttachments) ? raw.knownAttachments : [])
+      .map(sanitizeKnownAttachmentRecord)
+      .filter(Boolean)
+      .slice(0, 2000),
   };
 }
 
@@ -383,17 +555,23 @@ function sanitizeIncomingOutput(raw) {
   const id = String(raw.id || '').trim().slice(0, 140);
   if (!id) return null;
   const markdown = typeof raw.markdown === 'string' ? stripPathsInMarkdown(raw.markdown, 65_536) : '';
+  const workspaceTitle = sanitizeCrossAgentText(raw.workspaceTitle || raw.workspace || '工作区', '工作区', 60);
+  const summary = sanitizeCrossAgentText(raw.summary || '', '', 280);
+  const excerpt = sanitizeCrossAgentText(raw.excerpt || summary || '', '', 280);
   return {
     id,
     kind: ['document', 'brief', 'wiki'].includes(raw.kind) ? raw.kind : 'document',
     kindLabel: sanitizeCrossAgentText(raw.kindLabel || '成品文稿', '成品文稿', 24),
     title: sanitizeCrossAgentText(raw.title || '成品文稿', '成品文稿', 120),
-    summary: sanitizeCrossAgentText(raw.summary || '', '', 280),
-    workspace: sanitizeCrossAgentText(raw.workspace || raw.workspaceTitle || '工作区', '工作区', 60),
-    sourceId: typeof raw.sourceId === 'string' ? raw.sourceId.slice(0, 120) : null,
+    summary,
+    excerpt,
+    workspace: workspaceTitle,
+    workspaceTitle,
+    sourceId: typeof raw.sourceId === 'string' ? raw.sourceId.slice(0, 120) : '',
     wordCount: Number.isFinite(Number(raw.wordCount)) ? Number(raw.wordCount) : markdown.length,
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : new Date().toISOString(),
     relativeTime: sanitizeCrossAgentText(raw.relativeTime || '', '', 32),
+    hasFullMarkdown: Boolean(markdown || raw.hasFullMarkdown),
     ...(markdown ? { markdown } : {}),
   };
 }
@@ -621,6 +799,8 @@ export function createPeerMesh({
   let storeListenerAttached = false;
   let syncInFlight = null;
   let applyingMirrorOrMerge = false;
+  let lastStandbyGcMs = 0;
+  const binaryPullInFlight = new Set();
   const exchangeRateMap = new Map();
   const seenNonces = new Map();
   const liveSessionPeerAffinity = new Map();
@@ -715,6 +895,8 @@ export function createPeerMesh({
         trackingItems: [],
         dossiers: [],
         documents: [],
+        libraryItems: [],
+        removedLibraryItems: {},
       };
     }
 
@@ -727,6 +909,8 @@ export function createPeerMesh({
     const trackById = new Map();
     const dossierById = new Map();
     const docById = new Map();
+    const libraryById = new Map();
+    const removedLibraryById = new Map();
 
     for (const entry of entries) {
       const p = entry.payload || {};
@@ -793,6 +977,18 @@ export function createPeerMesh({
             updatedAt: typeof p.updatedAt === 'string' ? p.updatedAt : entry.at,
           });
         }
+      } else if (entry.kind === 'library_upsert') {
+        const cleanLib = sanitizePortableLibraryItem(p);
+        if (cleanLib) {
+          libraryById.set(cleanLib.id, cleanLib);
+          removedLibraryById.delete(cleanLib.id);
+        }
+      } else if (entry.kind === 'library_remove') {
+        const lid = String(p.id || p.removedId || '').trim();
+        if (lid && /^lib-[A-Za-z0-9_-]{4,80}$/.test(lid)) {
+          libraryById.delete(lid);
+          removedLibraryById.set(lid, typeof p.removedAt === 'string' && p.removedAt ? p.removedAt : entry.at);
+        }
       }
     }
 
@@ -811,6 +1007,8 @@ export function createPeerMesh({
       trackingItems: [...trackById.values()],
       dossiers: [...dossierById.values()],
       documents: [...docById.values()],
+      libraryItems: [...libraryById.values()],
+      removedLibraryItems: Object.fromEntries(removedLibraryById),
     };
   }
 
@@ -1189,6 +1387,213 @@ export function createPeerMesh({
     return res;
   }
 
+  function computeMissingEligibleAttachments(eligibleList = []) {
+    if (!Array.isArray(eligibleList) || !store?.hasLocalAttachment) return [];
+    const out = [];
+    const seen = new Set();
+    for (const raw of eligibleList) {
+      const att = sanitizePortableAttachment(raw);
+      if (!att || seen.has(att.fileName)) continue;
+      const cap = att.inLibrary && att.kind === 'video' ? MAX_UPLOAD_ATTACHMENT_BYTES : AUTO_OFFLINE_MAX_BYTES;
+      if (Number(att.sizeBytes || 0) > cap) continue;
+      if (store.isAttachmentGoogleProtected?.(att.fileName)) continue;
+      if (!store.hasLocalAttachment(att.fileName)) {
+        seen.add(att.fileName);
+        out.push(att);
+      }
+    }
+    return out;
+  }
+
+  function collectDeltaReferencedAttachments(delta = {}) {
+    const out = [];
+    const seen = new Set();
+    const pushAtt = (raw, inLibrary) => {
+      const att = sanitizePortableAttachment(raw);
+      if (!att || seen.has(att.fileName)) return;
+      seen.add(att.fileName);
+      out.push({ ...att, inLibrary: Boolean(inLibrary || att.inLibrary) });
+    };
+    for (const lib of Array.isArray(delta?.libraryItems) ? delta.libraryItems : []) {
+      if (lib?.primaryAttachment) pushAtt(lib.primaryAttachment, true);
+      for (const a of lib?.attachments || []) pushAtt(a, true);
+      for (const v of lib?.versions || []) {
+        if (v?.attachment) pushAtt(v.attachment, true);
+      }
+    }
+    for (const msg of Array.isArray(delta?.messages) ? delta.messages : []) {
+      for (const a of msg?.attachments || []) pushAtt(a, false);
+    }
+    return out;
+  }
+
+  async function pullSingleAttachmentFromNode({ candidateUrls, peerToken, att, timeoutMs = 15_000 }) {
+    if (!att?.fileName || !ATTACHMENT_FILE_RE.test(att.fileName) || !peerToken || !store?.ingestUploadedAttachmentStream) {
+      return false;
+    }
+    if (store.hasLocalAttachment?.(att.fileName)) return true;
+    if (binaryPullInFlight.has(att.fileName)) return false;
+    const cap = att.inLibrary && att.kind === 'video' ? MAX_UPLOAD_ATTACHMENT_BYTES : AUTO_OFFLINE_MAX_BYTES;
+    if (Number(att.sizeBytes || 0) > cap) return false;
+
+    const urls = normalizeUrlList(candidateUrls);
+    if (urls.length === 0) return false;
+    const pathname = `/api/peer-node/attachments/${encodeURIComponent(att.fileName)}`;
+
+    binaryPullInFlight.add(att.fileName);
+    try {
+      for (const base of urls) {
+        const headers = signPeerRequest({
+          peerToken,
+          instanceId: state.instanceId,
+          method: 'GET',
+          pathname,
+          bodyBytes: '',
+        });
+        try {
+          const res = await fetchImpl(`${base}${pathname}`, {
+            method: 'GET',
+            headers,
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          if (!res.ok || !res.body) continue;
+          let headerMeta = null;
+          const rawMetaHeader = res.headers.get('x-dot-attachment-meta');
+          if (rawMetaHeader) {
+            try {
+              headerMeta = JSON.parse(Buffer.from(rawMetaHeader, 'base64url').toString('utf8'));
+            } catch {}
+          }
+          const nodeStream = typeof res.body.on === 'function' ? res.body : Readable.fromWeb(res.body);
+          await store.ingestUploadedAttachmentStream({
+            stream: nodeStream,
+            fileName: headerMeta?.displayName || att.displayName || att.fileName,
+            kind: headerMeta?.kind || att.kind || 'auto',
+            mimeType: headerMeta?.mimeType || att.mimeType || res.headers.get('content-type') || '',
+            sourceTag: headerMeta?.sourceTag || att.sourceTag || 'peer_mirror',
+            maxBytes: cap,
+            preferredFileName: att.fileName,
+            durationSec: headerMeta?.durationSec ?? att.durationSec ?? null,
+            createdAt: headerMeta?.createdAt ?? att.createdAt ?? null,
+          });
+          return true;
+        } catch {}
+      }
+      return false;
+    } finally {
+      binaryPullInFlight.delete(att.fileName);
+    }
+  }
+
+  async function pushSingleAttachmentToNode({ candidateUrls, peerToken, fileName, inLibrary = false, timeoutMs = 15_000 }) {
+    const cleanFile = String(fileName || '').trim();
+    if (!ATTACHMENT_FILE_RE.test(cleanFile) || !peerToken || !store?.resolveAttachmentStream) return false;
+    if (store.isAttachmentGoogleProtected?.(cleanFile)) return false;
+    const resolved = store.resolveAttachmentStream(cleanFile);
+    if (!resolved) return false;
+    const meta = store.readAttachmentMeta?.(cleanFile);
+    const starred = inLibrary || Boolean(store.libraryStore?.savedPreviewUrls?.().includes(`/api/attachments/${cleanFile}`));
+    const cap = starred && resolved.kind === 'video' ? MAX_UPLOAD_ATTACHMENT_BYTES : AUTO_OFFLINE_MAX_BYTES;
+    if (resolved.sizeBytes > cap) return false;
+
+    const urls = normalizeUrlList(candidateUrls);
+    if (urls.length === 0) return false;
+    const pathname = `/api/peer-node/attachments/${encodeURIComponent(cleanFile)}`;
+    const baseId = cleanFile.replace(/\.[^.]+$/, '');
+    const encodedName = encodeURIComponent(resolved.displayName || cleanFile);
+
+    for (const base of urls) {
+      let opened;
+      try {
+        opened = openVerifiedRegularFileSync(resolved.absPath, { maxBytes: cap });
+      } catch {
+        return false;
+      }
+      const totalBytes = opened.stat.size;
+      const uploadSha = computeStreamingUploadSha256({
+        'x-file-name': encodedName,
+        'content-length': String(totalBytes),
+        'x-attachment-id': baseId,
+      });
+      const authHeaders = signPeerRequest({
+        peerToken,
+        instanceId: state.instanceId,
+        method: 'POST',
+        pathname,
+        bodySha256Override: uploadSha,
+      });
+      const extraHeaders = {
+        'X-File-Name': encodedName,
+        'X-Attachment-Id': baseId,
+        'X-Stored-File-Name': cleanFile,
+        'X-Attachment-Kind': resolved.kind || 'auto',
+        'X-Source-Tag': String(meta?.sourceTag || 'peer_mirror'),
+        'Content-Type': resolved.mimeType || 'application/octet-stream',
+        'Content-Length': String(totalBytes),
+        ...(meta?.createdAt ? { 'X-Attachment-Created-At': String(meta.createdAt) } : {}),
+      };
+      try {
+        let bodyPayload;
+        let useHalfDuplex = false;
+        if (totalBytes <= STREAM_PUSH_THRESHOLD_BYTES) {
+          try {
+            const buf = Buffer.allocUnsafe(totalBytes);
+            let pos = 0;
+            while (pos < totalBytes) {
+              const n = fs.readSync(opened.fd, buf, pos, totalBytes - pos, pos);
+              if (n <= 0) break;
+              pos += n;
+            }
+            bodyPayload = buf.subarray(0, pos);
+          } finally {
+            try { fs.closeSync(opened.fd); } catch {}
+          }
+        } else {
+          bodyPayload = Readable.toWeb(fs.createReadStream('', { fd: opened.fd, autoClose: true }));
+          useHalfDuplex = true;
+        }
+        const res = await fetchImpl(`${base}${pathname}`, {
+          method: 'POST',
+          headers: { ...authHeaders, ...extraHeaders },
+          body: bodyPayload,
+          ...(useHalfDuplex ? { duplex: 'half' } : {}),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (res.ok) return true;
+      } catch {
+        try { fs.closeSync(opened.fd); } catch {}
+      }
+    }
+    return false;
+  }
+
+  async function syncMissingAttachmentsFromPeer(peer, eligibleList = []) {
+    if (!peer?.peerToken || !peer.online) return 0;
+    const missing = computeMissingEligibleAttachments(eligibleList);
+    if (missing.length === 0) return 0;
+    const candidateUrls = normalizeUrlList(peer.reachableUrls, peer.baseUrl);
+    let pulled = 0;
+    for (const att of missing) {
+      if (stopped) break;
+      const ok = await pullSingleAttachmentFromNode({
+        candidateUrls,
+        peerToken: peer.peerToken,
+        att,
+      });
+      if (ok) pulled += 1;
+    }
+    return pulled;
+  }
+
+  function maybeRunStandbyRollingGc(nowMs = Date.now()) {
+    if (!hasPeers() || !store?.pruneStandbyLargeUnstarredAttachments) return;
+    if (nowMs - lastStandbyGcMs < STANDBY_GC_INTERVAL_MS) return;
+    lastStandbyGcMs = nowMs;
+    try {
+      store.pruneStandbyLargeUnstarredAttachments({ now: new Date(nowMs) });
+    } catch {}
+  }
+
   async function pushStandbyDeltaToPeer(peer) {
     if (!hasUnackedDeltaForPeer(peer)) return { ok: true, skipped: true };
     if (store?.hasInFlightForegroundTurn?.()) {
@@ -1196,6 +1601,17 @@ export function createPeerMesh({
     }
     const delta = buildStandbyDeltaBundleForPeer(peer);
     if (!delta.hasDelta) return { ok: true, skipped: true };
+    const candidateUrls = normalizeUrlList(peer.reachableUrls, peer.baseUrl);
+    for (const att of collectDeltaReferencedAttachments(delta)) {
+      if (store?.hasLocalAttachment?.(att.fileName)) {
+        await pushSingleAttachmentToNode({
+          candidateUrls,
+          peerToken: peer.peerToken,
+          fileName: att.fileName,
+          inLibrary: att.inLibrary,
+        }).catch(() => {});
+      }
+    }
     const res = await callPeer(peer, '/api/peer-node/merge-back', {
       method: 'POST',
       body: { delta },
@@ -1302,6 +1718,17 @@ export function createPeerMesh({
     }
     const delta = res.data.delta;
     if (delta && delta.hasDelta && Number.isInteger(delta.maxSeq) && delta.maxSeq > lastPulledSeq) {
+      const hub = state.pairedHub;
+      const hubUrls = normalizeUrlList(hub?.reachableUrls, hub?.primaryHubUrl);
+      for (const att of collectDeltaReferencedAttachments(delta)) {
+        if (!store?.hasLocalAttachment?.(att.fileName) && hub?.peerToken) {
+          await pullSingleAttachmentFromNode({
+            candidateUrls: hubUrls,
+            peerToken: hub.peerToken,
+            att,
+          }).catch(() => {});
+        }
+      }
       const receipt = applyDeltaMergeOnPrimary(delta);
       state.pairedHub.lastMergedDeltaSeq = delta.maxSeq;
       persist();
@@ -1361,6 +1788,17 @@ export function createPeerMesh({
       });
       if (res.ok && !goingOffline) {
         if (res.data?.pendingDelta?.hasDelta) {
+          const hub = state.pairedHub;
+          const hubUrls = normalizeUrlList(hub?.reachableUrls, hub?.primaryHubUrl);
+          for (const att of collectDeltaReferencedAttachments(res.data.pendingDelta)) {
+            if (!store?.hasLocalAttachment?.(att.fileName) && hub?.peerToken) {
+              await pullSingleAttachmentFromNode({
+                candidateUrls: hubUrls,
+                peerToken: hub.peerToken,
+                att,
+              }).catch(() => {});
+            }
+          }
           const receipt = applyDeltaMergeOnPrimary(res.data.pendingDelta);
           state.pairedHub.lastMergedDeltaSeq = res.data.pendingDelta.maxSeq;
           persist();
@@ -1372,6 +1810,17 @@ export function createPeerMesh({
               receipt,
             },
           }).catch(() => {});
+        }
+        if (Array.isArray(res.data?.missingAttachments) && res.data.missingAttachments.length > 0 && state.pairedHub?.peerToken) {
+          const hubUrls = normalizeUrlList(state.pairedHub.reachableUrls, state.pairedHub.primaryHubUrl);
+          for (const missingFileName of res.data.missingAttachments.slice(0, 120)) {
+            if (stopped) break;
+            await pushSingleAttachmentToNode({
+              candidateUrls: hubUrls,
+              peerToken: state.pairedHub.peerToken,
+              fileName: missingFileName,
+            }).catch(() => {});
+          }
         }
         if (Array.isArray(res.data?.outboxItems) && res.data.outboxItems.length > 0) {
           await drainReceivedOutboxItems(res.data.outboxItems);
@@ -1489,8 +1938,10 @@ export function createPeerMesh({
       }
       if (sanitized.portableContext) {
         applyMirrorFromPrimary(peer, sanitized.portableContext);
+        await syncMissingAttachmentsFromPeer(peer, sanitized.portableContext.eligibleAttachments).catch(() => {});
       }
     }
+    maybeRunStandbyRollingGc();
     persist();
     await flushOutboxToPeer(peer).catch(() => {});
     onMeshChanged();
@@ -1684,7 +2135,9 @@ export function createPeerMesh({
     }
     if (sanitizedInitial.portableContext) {
       applyMirrorFromPrimary(peerRecord, sanitizedInitial.portableContext);
+      await syncMissingAttachmentsFromPeer(peerRecord, sanitizedInitial.portableContext.eligibleAttachments).catch(() => {});
     }
+    maybeRunStandbyRollingGc();
     persist();
     ensureBackgroundLoops();
     onMeshChanged();
@@ -1883,7 +2336,11 @@ export function createPeerMesh({
       return null;
     }
     if (res.ok && res.data?.portableContext) {
-      applyMirrorFromPrimary(primary, sanitizePortableContext(res.data.portableContext));
+      const cleanCtx = sanitizePortableContext(res.data.portableContext);
+      applyMirrorFromPrimary(primary, cleanCtx);
+      if (cleanCtx?.eligibleAttachments?.length) {
+        await syncMissingAttachmentsFromPeer(primary, cleanCtx.eligibleAttachments).catch(() => {});
+      }
     }
     return res.data;
   }
@@ -1977,30 +2434,50 @@ export function createPeerMesh({
   async function handlePeerNodeRequest(req, res, urlObj, { sendJson }) {
     const pathname = urlObj.pathname;
     const isUpload = req.method === 'POST' && pathname === '/api/peer-node/inbox-upload';
+    const peerAttachmentMatch = pathname.match(/^\/api\/peer-node\/attachments\/([^/]+)$/);
+    const isPeerAttachmentPush = req.method === 'POST' && Boolean(peerAttachmentMatch);
     const allowHubBearer = isUpload || (req.method === 'POST' && pathname === '/api/peer-node/inbox-push');
 
-    if (isUpload) {
+    if (isUpload || isPeerAttachmentPush) {
       const uploadSha = computeStreamingUploadSha256(req.headers);
-      const auth = authenticatePeerNodeRequest(req, pathname, uploadSha, { allowHubBearer: true });
+      const auth = authenticatePeerNodeRequest(req, pathname, uploadSha, { allowHubBearer: isUpload });
       if (!auth.ok) {
         req.resume();
         sendJson(res, auth.status, { ok: false, code: auth.code, error: auth.error }, req);
         return;
       }
-      const contentLen = Number(req.headers['content-length']);
-      if (Number.isFinite(contentLen) && contentLen > MAX_UPLOAD_ATTACHMENT_BYTES) {
+      const routeFileName = isPeerAttachmentPush ? decodeURIComponent(peerAttachmentMatch[1]) : '';
+      if (isPeerAttachmentPush && !ATTACHMENT_FILE_RE.test(routeFileName)) {
         req.resume();
-        sendJson(res, 413, { ok: false, error: '单个文件需小于 50MB' }, req);
+        sendJson(res, 400, { ok: false, error: '无效的附件文件名' }, req);
         return;
       }
-      let rawFileName = 'attachment.bin';
+      const maxAllowedBytes = isUpload ? MAX_INBOX_ATTACHMENT_BYTES : MAX_UPLOAD_ATTACHMENT_BYTES;
+      const contentLen = Number(req.headers['content-length']);
+      if (Number.isFinite(contentLen) && contentLen > maxAllowedBytes) {
+        req.resume();
+        sendJson(res, 413, { ok: false, error: `单个文件需小于 ${Math.round(maxAllowedBytes / (1024 * 1024))}MB` }, req);
+        return;
+      }
+      let rawFileName = routeFileName || 'attachment.bin';
       const rawHeaderName = String(req.headers['x-file-name'] || '').trim();
       if (rawHeaderName) {
         try { rawFileName = decodeURIComponent(rawHeaderName); } catch { rawFileName = rawHeaderName; }
       }
       const kind = String(req.headers['x-attachment-kind'] || 'auto').trim();
       const mimeType = String(req.headers['content-type'] || '').split(';')[0].trim();
-      const sourceTag = String(req.headers['x-source-tag'] || 'dot-send-peer').trim();
+      const sourceTag = String(req.headers['x-source-tag'] || (isUpload ? 'dot-send-peer' : 'peer_mirror')).trim();
+      const preferredId = String(req.headers['x-attachment-id'] || '').trim() || null;
+      const headerStoredName = String(req.headers['x-stored-file-name'] || '').trim();
+      const preferredFileName = routeFileName || (ATTACHMENT_FILE_RE.test(headerStoredName) ? headerStoredName : null);
+      const createdAt = String(req.headers['x-attachment-created-at'] || '').trim() || null;
+
+      if (/google_isolated/iu.test(`${rawFileName} ${sourceTag} ${preferredId || ''} ${preferredFileName || ''}`)) {
+        req.resume();
+        sendJson(res, 403, { ok: false, code: 'google_isolated_forbidden', error: '受保护隔离附件禁止跨机同步' }, req);
+        return;
+      }
+
       try {
         const attachment = await store.ingestUploadedAttachmentStream({
           stream: req,
@@ -2008,6 +2485,10 @@ export function createPeerMesh({
           kind,
           mimeType,
           sourceTag,
+          maxBytes: maxAllowedBytes,
+          preferredId,
+          preferredFileName,
+          createdAt,
         });
         sendJson(res, 200, { ok: true, attachment }, req);
       } catch (err) {
@@ -2019,10 +2500,64 @@ export function createPeerMesh({
       return;
     }
 
+    if (peerAttachmentMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+      const auth = authenticatePeerNodeRequest(req, pathname, sha256Hex(''));
+      if (!auth.ok) {
+        if (req.method === 'HEAD') {
+          res.writeHead(auth.status);
+          res.end();
+        } else {
+          sendJson(res, auth.status, { ok: false, code: auth.code, error: auth.error }, req);
+        }
+        return;
+      }
+      const targetFileName = decodeURIComponent(peerAttachmentMatch[1]);
+      if (!ATTACHMENT_FILE_RE.test(targetFileName)) {
+        sendJson(res, 400, { ok: false, error: '无效的附件标识' }, req);
+        return;
+      }
+      if (store.isAttachmentGoogleProtected?.(targetFileName)) {
+        if (req.method === 'HEAD') {
+          res.writeHead(403);
+          res.end();
+        } else {
+          sendJson(res, 403, { ok: false, code: 'google_isolated_forbidden', error: '受保护隔离附件禁止跨机读取' }, req);
+        }
+        return;
+      }
+      const fileInfo = store.resolveAttachmentStream(targetFileName);
+      if (!fileInfo) {
+        if (req.method === 'HEAD') {
+          res.writeHead(404);
+          res.end();
+        } else {
+          sendJson(res, 404, { ok: false, error: '未找到该附件' }, req);
+        }
+        return;
+      }
+      const meta = store.readAttachmentMeta?.(targetFileName);
+      const headerMetaJson = JSON.stringify({
+        id: meta?.id || targetFileName.replace(/\.[^.]+$/, ''),
+        fileName: targetFileName,
+        displayName: fileInfo.displayName,
+        kind: fileInfo.kind,
+        mimeType: fileInfo.mimeType,
+        sizeBytes: fileInfo.sizeBytes,
+        ...(meta?.durationSec ? { durationSec: meta.durationSec } : {}),
+        ...(meta?.sourceTag ? { sourceTag: meta.sourceTag } : {}),
+        ...(meta?.createdAt ? { createdAt: meta.createdAt } : {}),
+      });
+      res.setHeader('X-Dot-Attachment-Meta', Buffer.from(headerMetaJson, 'utf8').toString('base64url'));
+      streamAttachmentResponse(req, res, fileInfo, {
+        forceDownload: urlObj.searchParams.get('download') === '1',
+      });
+      return;
+    }
+
     let rawBytes = Buffer.alloc(0);
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       try {
-        rawBytes = await readRawRequestBytes(req, 6 * 1024 * 1024);
+        rawBytes = await readRawRequestBytes(req, 16 * 1024 * 1024);
       } catch (err) {
         sendJson(res, err?.statusCode || 400, { ok: false, error: '请求体读取失败' }, req);
         return;
@@ -2195,6 +2730,33 @@ export function createPeerMesh({
         }, req);
         return;
       }
+      if (op === 'library_save') {
+        const out = store.saveToLibrary(pl, { localOnly: true });
+        scheduleOutboundPush();
+        sendJson(res, out?.ok ? 200 : (out?.status || 400), {
+          ...out,
+          portableContext: store.exportLocalPeerBundle({}).portableContext,
+        }, req);
+        return;
+      }
+      if (op === 'library_update') {
+        const out = store.updateSavedLibraryItem(pl.id, pl.patch || {}, { localOnly: true });
+        scheduleOutboundPush();
+        sendJson(res, out?.ok ? 200 : (out?.status || 400), {
+          ...out,
+          portableContext: store.exportLocalPeerBundle({}).portableContext,
+        }, req);
+        return;
+      }
+      if (op === 'library_remove') {
+        const out = store.removeSavedLibraryItem(pl.id, { localOnly: true });
+        scheduleOutboundPush();
+        sendJson(res, out?.ok ? 200 : (out?.status || 404), {
+          ...out,
+          portableContext: store.exportLocalPeerBundle({}).portableContext,
+        }, req);
+        return;
+      }
       sendJson(res, 400, { ok: false, error: `Unsupported chat router op: ${op}` }, req);
       return;
     }
@@ -2228,6 +2790,14 @@ export function createPeerMesh({
         applyMirrorFromPrimary(peer, sanitized.portableContext);
       }
 
+      const missingAttachments = peer.online && !unacked && sanitized.portableContext?.eligibleAttachments
+        ? computeMissingEligibleAttachments(sanitized.portableContext.eligibleAttachments).map((a) => a.fileName)
+        : [];
+      if (missingAttachments.length > 0 && peer.online && sanitized.portableContext?.eligibleAttachments) {
+        void syncMissingAttachmentsFromPeer(peer, sanitized.portableContext.eligibleAttachments).catch(() => {});
+      }
+      maybeRunStandbyRollingGc();
+
       const pendingItems = peer.online
         ? state.outbox.filter((item) => item.peerId === peer.peerId && item.status === 'queued_for_peer')
         : [];
@@ -2238,6 +2808,7 @@ export function createPeerMesh({
         hubId: state.instanceId,
         receivedAt: nowIso,
         ...(unacked?.hasDelta ? { pendingDelta: unacked } : {}),
+        ...(missingAttachments.length > 0 ? { missingAttachments } : {}),
         outboxItems: pendingItems,
       }, req);
       return;
@@ -2590,12 +3161,15 @@ export function createPeerMesh({
         return;
       }
       const out = await store.pushInboxDelivery({
+        id: body?.id || null,
+        messageId: body?.messageId || null,
         title: body?.title,
         text: body?.text,
         surface: body?.surface,
         quickReplies: body?.quickReplies,
         attachments: Array.isArray(body?.attachments) ? body.attachments : [],
         urgent: Boolean(body?.urgent),
+        dualPush: Boolean(body?.dualPush),
         skipWeChatFallback: body?.skipWeChatFallback !== false,
         source: body?.source || 'dot-send-peer',
         dryRun: Boolean(body?.dryRun),
@@ -2684,18 +3258,24 @@ export function createPeerMesh({
     const out = [];
     const seen = new Set();
     for (const peer of state.peers) {
+      const online = Boolean(peer.online);
       const peerDeviceName = peer.label || peer.deviceName || '随身工作电脑';
+      const peerStatusLabel = online ? '在线' : '待机休眠';
       for (const item of peer.cachedSnapshot?.recentOutputs || []) {
         if (!item?.id || seen.has(item.id) || containsGoogleIsolated(item)) continue;
         if (kind && item.kind !== kind) continue;
-        if (cleanWs && normalizeWorkspaceKey(item.workspace) !== cleanWs) continue;
-        if (cleanQ && !`${item.title} ${item.summary} ${item.workspace}`.toLowerCase().includes(cleanQ)) continue;
+        const itemWs = item.workspaceTitle || item.workspace || '';
+        if (cleanWs && normalizeWorkspaceKey(itemWs) !== cleanWs) continue;
+        if (cleanQ && !`${item.title} ${item.summary} ${item.excerpt || ''} ${itemWs}`.toLowerCase().includes(cleanQ)) continue;
         seen.add(item.id);
         const { markdown: _omitListBody, ...summaryItem } = item;
         out.push({
           ...summaryItem,
+          workspaceTitle: itemWs || '工作区',
           peerId: peer.peerId,
           peerDeviceName,
+          peerOnline: online,
+          peerStatusLabel,
         });
       }
     }
@@ -2705,19 +3285,21 @@ export function createPeerMesh({
   async function findPeerOutputDetail(outputId) {
     if (!hasPeers() || !outputId) return null;
     for (const peer of state.peers) {
+      const online = Boolean(peer.online);
       const peerDeviceName = peer.label || peer.deviceName || '随身工作电脑';
+      const peerStatusLabel = online ? '在线' : '待机休眠';
       const cached = (peer.cachedSnapshot?.recentOutputs || []).find((o) => o.id === outputId);
       if (cached) {
         if (cached.markdown && cached.markdown.length > 0) {
-          return { ...cached, peerId: peer.peerId, peerDeviceName };
+          return { ...cached, peerId: peer.peerId, peerDeviceName, peerOnline: online, peerStatusLabel };
         }
         if (peer.online) {
           const res = await callPeer(peer, `/api/peer-node/outputs/${encodeURIComponent(outputId)}`, { method: 'GET' });
           if (res.ok && res.data?.item) {
-            return { ...sanitizeIncomingOutput(res.data.item), peerId: peer.peerId, peerDeviceName };
+            return { ...sanitizeIncomingOutput(res.data.item), peerId: peer.peerId, peerDeviceName, peerOnline: true, peerStatusLabel: '在线' };
           }
         }
-        return { ...cached, markdown: cached.markdown || cached.summary || '', peerId: peer.peerId, peerDeviceName };
+        return { ...cached, markdown: cached.markdown || cached.summary || '', peerId: peer.peerId, peerDeviceName, peerOnline: online, peerStatusLabel };
       }
     }
     for (const peer of state.peers) {
@@ -2728,10 +3310,226 @@ export function createPeerMesh({
           ...sanitizeIncomingOutput(res.data.item),
           peerId: peer.peerId,
           peerDeviceName: peer.label || peer.deviceName || '随身工作电脑',
+          peerOnline: true,
+          peerStatusLabel: '在线',
         };
       }
     }
     return null;
+  }
+
+  function isAttachmentKnownAcrossMesh(fileName) {
+    if (!ATTACHMENT_FILE_RE.test(fileName)) return false;
+    if (store?.isKnownLocalOrMirroredAttachment?.(fileName)) return true;
+    const targetPreview = `/api/attachments/${fileName}`;
+    for (const peer of state.peers) {
+      const ctx = peer.cachedSnapshot?.portableContext;
+      if (!ctx) continue;
+      if ((ctx.knownAttachments || []).some((a) => a?.fileName === fileName)) return true;
+      if ((ctx.eligibleAttachments || []).some((a) => a?.fileName === fileName)) return true;
+      if ((ctx.messages || []).some((m) => (m?.attachments || []).some((a) => a?.fileName === fileName || a?.previewUrl === targetPreview))) {
+        return true;
+      }
+      if ((ctx.library?.items || []).some((item) => item?.primaryAttachment?.previewUrl === targetPreview
+        || (item?.attachments || []).some((a) => a?.previewUrl === targetPreview)
+        || (item?.versions || []).some((v) => v?.attachment?.previewUrl === targetPreview))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function proxyAttachmentStreamFromBase({ baseUrl, peerToken, method, pathname, query, rangeHeader, req, res }) {
+    return new Promise((resolve) => {
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(`${baseUrl}${pathname}${query}`);
+      } catch {
+        resolve({ outcome: 'network_error' });
+        return;
+      }
+      const isHttps = parsedUrl.protocol === 'https:';
+      const client = isHttps ? https : http;
+      const authHeaders = signPeerRequest({
+        peerToken,
+        instanceId: state.instanceId,
+        method,
+        pathname,
+        bodyBytes: '',
+      });
+      const headers = {
+        ...authHeaders,
+        ...(typeof rangeHeader === 'string' && rangeHeader.trim() ? { Range: rangeHeader.trim() } : {}),
+      };
+
+      let settled = false;
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        resolve(result);
+      };
+
+      const upstreamReq = client.request(
+        parsedUrl,
+        {
+          method,
+          headers,
+          agent: false,
+          timeout: 12_000,
+        },
+        (upstreamRes) => {
+          const status = Number(upstreamRes.statusCode || 502);
+          if (status === 403) {
+            upstreamRes.resume();
+            finish({ outcome: 'forbidden_403' });
+            return;
+          }
+          if (status === 404) {
+            upstreamRes.resume();
+            finish({ outcome: 'not_found_404' });
+            return;
+          }
+          if (![200, 206, 416].includes(status)) {
+            upstreamRes.resume();
+            finish({ outcome: 'upstream_error', status });
+            return;
+          }
+
+          const outHeaders = {
+            'Access-Control-Allow-Origin': '*',
+          };
+          for (const hName of [
+            'content-type',
+            'content-length',
+            'content-range',
+            'accept-ranges',
+            'cache-control',
+            'content-disposition',
+            'x-content-type-options',
+            'content-security-policy',
+          ]) {
+            if (upstreamRes.headers[hName] !== undefined) {
+              outHeaders[hName] = upstreamRes.headers[hName];
+            }
+          }
+          res.writeHead(status, outHeaders);
+          if (method === 'HEAD') {
+            upstreamRes.resume();
+            res.end();
+            finish({ outcome: 'streamed', status });
+            return;
+          }
+          const onClientClose = () => {
+            if (!upstreamRes.destroyed) upstreamRes.destroy();
+          };
+          res.on('close', onClientClose);
+          upstreamRes.on('error', () => {
+            res.off('close', onClientClose);
+            if (!res.writableEnded) res.destroy();
+            finish({ outcome: 'streamed', status });
+          });
+          upstreamRes.on('end', () => {
+            res.off('close', onClientClose);
+            finish({ outcome: 'streamed', status });
+          });
+          upstreamRes.pipe(res);
+        },
+      );
+
+      upstreamReq.on('timeout', () => {
+        upstreamReq.destroy();
+        finish({ outcome: 'network_error' });
+      });
+      upstreamReq.on('error', () => {
+        finish({ outcome: 'network_error' });
+      });
+      req.on('aborted', () => {
+        upstreamReq.destroy();
+      });
+      upstreamReq.end();
+    });
+  }
+
+  async function tryServeOrProxyPeerAttachment(req, res, rawFileName, { forceDownload = false, sendJson } = {}) {
+    if (!hasPeers()) return false;
+    const fileName = String(rawFileName || '').trim();
+    if (!ATTACHMENT_FILE_RE.test(fileName)) return false;
+
+    if (store?.isAttachmentGoogleProtected?.(fileName)) {
+      if (req.method === 'HEAD') {
+        res.writeHead(403);
+        res.end();
+      } else {
+        sendJson(res, 403, { ok: false, code: 'google_isolated_forbidden', error: '受保护隔离附件禁止跨机读取' }, req);
+      }
+      return true;
+    }
+
+    const method = String(req.method || 'GET').toUpperCase() === 'HEAD' ? 'HEAD' : 'GET';
+    const pathname = `/api/peer-node/attachments/${encodeURIComponent(fileName)}`;
+    const query = forceDownload ? '?download=1' : '';
+    const rangeHeader = req.headers?.range || '';
+
+    let sawOfflinePeer = false;
+    for (const peer of state.peers) {
+      if (!isPeerLeaseFresh(peer)) {
+        sawOfflinePeer = true;
+        continue;
+      }
+      const urls = normalizeUrlList(peer.reachableUrls, peer.baseUrl);
+      let peerReachable = false;
+      for (const baseUrl of urls) {
+        const proxyOut = await proxyAttachmentStreamFromBase({
+          baseUrl,
+          peerToken: peer.peerToken,
+          method,
+          pathname,
+          query,
+          rangeHeader,
+          req,
+          res,
+        });
+        if (proxyOut.outcome === 'streamed') {
+          peer.lastSeenAt = new Date().toISOString();
+          return true;
+        }
+        if (proxyOut.outcome === 'forbidden_403') {
+          if (method === 'HEAD') {
+            res.writeHead(403);
+            res.end();
+          } else {
+            sendJson(res, 403, { ok: false, code: 'google_isolated_forbidden', error: '受保护隔离附件禁止跨机读取' }, req);
+          }
+          return true;
+        }
+        if (proxyOut.outcome === 'not_found_404') {
+          peerReachable = true;
+          break;
+        }
+      }
+      if (!peerReachable) {
+        peer.online = false;
+        sawOfflinePeer = true;
+        persist();
+        onMeshChanged();
+      }
+    }
+
+    if (sawOfflinePeer && isAttachmentKnownAcrossMesh(fileName)) {
+      if (method === 'HEAD') {
+        res.writeHead(404, { 'X-Dot-Error-Code': 'peer_attachment_offline' });
+        res.end();
+      } else {
+        sendJson(res, 404, {
+          ok: false,
+          code: 'peer_attachment_offline',
+          error: '原大视频存于随身电脑，待其上线后可播放',
+        }, req);
+      }
+      return true;
+    }
+
+    return false;
   }
 
   function getMergedPeerHandoffs({ sinceDays = 7 } = {}) {
@@ -3540,6 +4338,7 @@ export function createPeerMesh({
     recordStandbyMutation,
     routeTransparentToPrimary,
     handlePeerNodeRequest,
+    tryServeOrProxyPeerAttachment,
     getMergedPeerDossiers,
     getMergedPeerOutputs,
     findPeerOutputDetail,

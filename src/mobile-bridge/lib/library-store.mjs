@@ -9,6 +9,7 @@ export const AUTO_OFFLINE_MAX_BYTES = 20 * 1024 * 1024;
 const MAX_EXTRACT_READ_BYTES = 256 * 1024;
 const MAX_VERSIONS_PER_ITEM = 10;
 const MAX_GALLERY_ATTACHMENTS = 20;
+const MAX_LIBRARY_TOMBSTONES = 500;
 const UNCLASSIFIED_PROJECT = '未归类';
 
 const TEXT_EXTENSIONS = new Set([
@@ -144,6 +145,7 @@ function sanitizeAttachmentObject(raw) {
   if (!fileMatch) return null;
   return {
     id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : fileMatch[1].replace(/\.[^.]+$/, ''),
+    fileName: fileMatch[1],
     kind: typeof raw.kind === 'string' && raw.kind.trim() ? raw.kind.trim().toLowerCase() : 'file',
     mimeType: typeof raw.mimeType === 'string' && raw.mimeType.trim() ? raw.mimeType.trim() : 'application/octet-stream',
     previewUrl: `/api/attachments/${fileMatch[1]}`,
@@ -155,6 +157,36 @@ function sanitizeAttachmentObject(raw) {
     ...(Number.isInteger(raw.width) && raw.width > 0 ? { width: raw.width } : {}),
     ...(Number.isInteger(raw.height) && raw.height > 0 ? { height: raw.height } : {}),
   };
+}
+
+function sanitizeVersionEntry(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const attachment = sanitizeAttachmentObject(raw.attachment);
+  if (!attachment) return null;
+  return {
+    version: Number.isInteger(Number(raw.version)) && Number(raw.version) > 0 ? Number(raw.version) : 1,
+    attachment,
+    savedAt: typeof raw.savedAt === 'string' && raw.savedAt ? raw.savedAt : new Date().toISOString(),
+    summary: typeof raw.summary === 'string' ? raw.summary.slice(0, 240) : '',
+  };
+}
+
+function sanitizeTombstoneMap(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const entries = [];
+  for (const [id, ts] of Object.entries(raw)) {
+    const cleanId = String(id || '').trim();
+    if (!cleanId || !/^lib-[A-Za-z0-9_-]{4,80}$/.test(cleanId)) continue;
+    const parsedMs = Date.parse(String(ts || ''));
+    if (!Number.isFinite(parsedMs)) continue;
+    entries.push([cleanId, new Date(parsedMs).toISOString(), parsedMs]);
+  }
+  entries.sort((a, b) => b[2] - a[2]);
+  const out = {};
+  for (const [id, iso] of entries.slice(0, MAX_LIBRARY_TOMBSTONES)) {
+    out[id] = iso;
+  }
+  return out;
 }
 
 function buildProjectCandidates(context = {}) {
@@ -338,11 +370,12 @@ export class DotLibraryStore {
   }
 
   #load() {
-    const fallback = { version: 1, lastOrganizedAt: null, items: [] };
+    const fallback = { version: 1, lastOrganizedAt: null, items: [], removedItems: {} };
     const parsed = readOptional(() => JSON.parse(fs.readFileSync(this.indexPath, 'utf8')), null);
     if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.items)) {
       return fallback;
     }
+    const removedItems = sanitizeTombstoneMap(parsed.removedItems);
     const items = parsed.items
       .filter((item) => item && typeof item === 'object' && typeof item.id === 'string')
       .map((item) => {
@@ -355,7 +388,9 @@ export class DotLibraryStore {
           ...item,
           primaryAttachment: primary || attachments[0],
           attachments: attachments.length ? attachments : [primary],
-          versions: Array.isArray(item.versions) ? item.versions.slice(0, MAX_VERSIONS_PER_ITEM) : [],
+          versions: Array.isArray(item.versions)
+            ? item.versions.map(sanitizeVersionEntry).filter(Boolean).slice(0, MAX_VERSIONS_PER_ITEM)
+            : [],
           tags: Array.isArray(item.tags) ? item.tags.filter((t) => typeof t === 'string').slice(0, 8) : [],
           projectTag: typeof item.projectTag === 'string' && item.projectTag.trim() ? item.projectTag.trim() : UNCLASSIFIED_PROJECT,
           projectLocked: item.projectLocked === true,
@@ -368,10 +403,12 @@ export class DotLibraryStore {
       version: 1,
       lastOrganizedAt: typeof parsed.lastOrganizedAt === 'string' ? parsed.lastOrganizedAt : null,
       items,
+      removedItems,
     };
   }
 
   #save() {
+    this.data.removedItems = sanitizeTombstoneMap(this.data.removedItems);
     publishPrivateFile(this.stateDir, this.indexPath, `${JSON.stringify(this.data, null, 2)}\n`);
   }
 
@@ -393,24 +430,39 @@ export class DotLibraryStore {
     return [...urls];
   }
 
-  #resolveVerifiedAttachments(rawInputs = []) {
+  #resolveVerifiedAttachments(rawInputs = [], allowedAttachmentsByPreviewUrl = null) {
     const verified = [];
     for (const raw of rawInputs) {
       const sanitized = sanitizeAttachmentObject(raw);
       if (!sanitized) continue;
       const fileName = path.basename(sanitized.previewUrl);
       const resolved = resolveAttachmentForStreaming(this.stateDir, fileName);
-      if (!resolved) continue;
-      verified.push({
-        publicAtt: {
-          ...sanitized,
-          kind: resolved.kind || sanitized.kind,
-          mimeType: resolved.mimeType || sanitized.mimeType,
-          displayName: sanitized.displayName || resolved.displayName,
-          sizeBytes: resolved.sizeBytes,
-        },
-        absPath: resolved.absPath,
-      });
+      if (resolved) {
+        verified.push({
+          publicAtt: {
+            ...sanitized,
+            fileName: resolved.fileName,
+            kind: resolved.kind || sanitized.kind,
+            mimeType: resolved.mimeType || sanitized.mimeType,
+            displayName: sanitized.displayName || resolved.displayName,
+            sizeBytes: resolved.sizeBytes,
+          },
+          absPath: resolved.absPath,
+        });
+        continue;
+      }
+      if (allowedAttachmentsByPreviewUrl instanceof Map && allowedAttachmentsByPreviewUrl.has(sanitized.previewUrl)) {
+        const known = sanitizeAttachmentObject(allowedAttachmentsByPreviewUrl.get(sanitized.previewUrl)) || sanitized;
+        verified.push({
+          publicAtt: {
+            ...known,
+            ...sanitized,
+            previewUrl: sanitized.previewUrl,
+            downloadUrl: `${sanitized.previewUrl}?download=1`,
+          },
+          absPath: null,
+        });
+      }
     }
     return verified;
   }
@@ -426,11 +478,12 @@ export class DotLibraryStore {
     tags = null,
     summary = '',
     context = {},
+    allowedAttachmentsByPreviewUrl = null,
   } = {}) {
     const rawInputs = Array.isArray(attachments) && attachments.length > 0
       ? attachments.slice(0, MAX_GALLERY_ATTACHMENTS)
       : (attachment ? [attachment] : []);
-    const verified = this.#resolveVerifiedAttachments(rawInputs);
+    const verified = this.#resolveVerifiedAttachments(rawInputs, allowedAttachmentsByPreviewUrl);
     if (verified.length === 0) {
       return { ok: false, status: 400, error: '未找到有效的可收藏附件' };
     }
@@ -562,12 +615,12 @@ export class DotLibraryStore {
     kind = null,
     project = null,
     query = '',
-    limit = 100,
+    limit = 200,
     context = {},
     now = new Date(),
   } = {}) {
     const nowMs = new Date(now).getTime();
-    const safeLimit = Math.max(1, Math.min(200, Number(limit) || 100));
+    const safeLimit = Math.max(1, Math.min(1000, Number(limit) || 200));
     const normKind = typeof kind === 'string' && kind.trim() ? kind.trim().toLowerCase() : null;
     const normProject = typeof project === 'string' && project.trim() ? project.trim() : null;
     const normQuery = typeof query === 'string' ? query.trim().toLowerCase() : '';
@@ -691,8 +744,251 @@ export class DotLibraryStore {
     const idx = this.data.items.findIndex((item) => item.id === cleanId);
     if (idx < 0) return { ok: false, status: 404, error: '未找到该收藏资料' };
     const [removed] = this.data.items.splice(idx, 1);
+    const removedAt = new Date().toISOString();
+    this.data.removedItems ??= {};
+    this.data.removedItems[removed.id] = removedAt;
     this.#save();
-    return { ok: true, removedId: removed.id };
+    return { ok: true, removedId: removed.id, removedAt };
+  }
+
+  getRawItem(id) {
+    const cleanId = String(id || '').trim();
+    const found = this.data.items.find((item) => item.id === cleanId);
+    return found ? JSON.parse(JSON.stringify(found)) : null;
+  }
+
+  getRemovedItems() {
+    return { ...(this.data.removedItems || {}) };
+  }
+
+  listRawItems() {
+    return this.data.items.map((item) => JSON.parse(JSON.stringify(item)));
+  }
+
+  exportPortableLibrary({ isProtectedItem = () => false, stripPaths = (s) => String(s ?? '') } = {}) {
+    const items = [];
+    for (const item of this.data.items) {
+      if (!item || typeof item !== 'object' || isProtectedItem(item)) continue;
+      const primary = sanitizeAttachmentObject(item.primaryAttachment);
+      const attachments = Array.isArray(item.attachments)
+        ? item.attachments.map(sanitizeAttachmentObject).filter(Boolean)
+        : (primary ? [primary] : []);
+      if (!primary && attachments.length === 0) continue;
+      items.push({
+        id: String(item.id).slice(0, 100),
+        kind: String(item.kind || (primary || attachments[0]).kind || 'file').toLowerCase(),
+        title: stripPaths(item.title || '').slice(0, 120),
+        summary: stripPaths(item.summary || '').slice(0, 240),
+        searchText: stripPaths(item.searchText || '').slice(0, 4000),
+        normalizedNameKey: typeof item.normalizedNameKey === 'string'
+          ? item.normalizedNameKey.slice(0, 160)
+          : normalizeLibraryNameKey((primary || attachments[0]).displayName),
+        primaryAttachment: primary || attachments[0],
+        attachments: attachments.length ? attachments : [primary],
+        versions: Array.isArray(item.versions)
+          ? item.versions.map((v) => {
+              const sv = sanitizeVersionEntry(v);
+              return sv ? { ...sv, summary: stripPaths(sv.summary || '').slice(0, 240) } : null;
+            }).filter(Boolean).slice(0, MAX_VERSIONS_PER_ITEM)
+          : [],
+        sizeBytes: Number.isFinite(Number(item.sizeBytes)) ? Number(item.sizeBytes) : 0,
+        autoOfflineRecommended: Number(item.sizeBytes || 0) <= AUTO_OFFLINE_MAX_BYTES,
+        projectTag: typeof item.projectTag === 'string' && item.projectTag.trim()
+          ? stripPaths(item.projectTag.trim()).slice(0, 60)
+          : UNCLASSIFIED_PROJECT,
+        projectLocked: item.projectLocked === true,
+        projectConfidence: Number.isFinite(Number(item.projectConfidence)) ? Number(item.projectConfidence) : 0,
+        tags: Array.isArray(item.tags)
+          ? item.tags.map((t) => stripPaths(String(t || '')).trim().slice(0, 24)).filter(Boolean).slice(0, 8)
+          : [],
+        pinned: item.pinned === true,
+        sourceMessageId: typeof item.sourceMessageId === 'string' ? item.sourceMessageId.slice(0, 100) : null,
+        sourceTitle: typeof item.sourceTitle === 'string' ? stripPaths(item.sourceTitle).slice(0, 120) : null,
+        sourceText: typeof item.sourceText === 'string' ? stripPaths(item.sourceText).slice(0, 400) : null,
+        savedAt: typeof item.savedAt === 'string' && item.savedAt ? item.savedAt : new Date().toISOString(),
+        updatedAt: typeof item.updatedAt === 'string' && item.updatedAt ? item.updatedAt : new Date().toISOString(),
+      });
+    }
+    return {
+      version: 1,
+      lastOrganizedAt: this.data.lastOrganizedAt || null,
+      items,
+      removedItems: sanitizeTombstoneMap(this.data.removedItems),
+    };
+  }
+
+  mergePortableLibrary(portable = {}, { isProtectedItem = () => false, stripPaths = (s) => String(s ?? '') } = {}) {
+    if (!portable || typeof portable !== 'object') {
+      return { ok: false, changed: false, mergedItems: 0, appliedTombstones: 0 };
+    }
+    this.data.removedItems ??= {};
+    let changed = false;
+    let mergedItems = 0;
+    let appliedTombstones = 0;
+
+    // 1. Apply explicit delete tombstones first so deleted items never resurrect
+    const incomingTombstones = sanitizeTombstoneMap(portable.removedItems);
+    for (const [remId, remIso] of Object.entries(incomingTombstones)) {
+      const remMs = Date.parse(remIso) || 0;
+      const prevTombMs = Date.parse(this.data.removedItems[remId] || '') || 0;
+      if (remMs > prevTombMs) {
+        this.data.removedItems[remId] = remIso;
+        changed = true;
+      }
+      const existingIdx = this.data.items.findIndex((item) => item.id === remId);
+      if (existingIdx >= 0) {
+        const existingItem = this.data.items[existingIdx];
+        const existingMs = Date.parse(existingItem.updatedAt || existingItem.savedAt || '') || 0;
+        if (remMs >= existingMs) {
+          this.data.items.splice(existingIdx, 1);
+          appliedTombstones += 1;
+          changed = true;
+        }
+      }
+    }
+
+    // 2. Upsert incoming non-protected library items preserving exact IDs and attachment previewUrls
+    const incomingItems = Array.isArray(portable.items) ? portable.items : [];
+    for (const raw of incomingItems) {
+      if (!raw || typeof raw !== 'object' || isProtectedItem(raw)) continue;
+      const cleanId = String(raw.id || '').trim().slice(0, 100);
+      if (!cleanId || !/^lib-[A-Za-z0-9_-]{4,80}$/.test(cleanId)) continue;
+      const primary = sanitizeAttachmentObject(raw.primaryAttachment);
+      const attachments = Array.isArray(raw.attachments)
+        ? raw.attachments.map(sanitizeAttachmentObject).filter(Boolean).slice(0, MAX_GALLERY_ATTACHMENTS)
+        : (primary ? [primary] : []);
+      if (!primary && attachments.length === 0) continue;
+      const resolvedPrimary = primary || attachments[0];
+      const resolvedAttachments = attachments.length ? attachments : [resolvedPrimary];
+
+      const savedAt = typeof raw.savedAt === 'string' && Number.isFinite(Date.parse(raw.savedAt))
+        ? new Date(raw.savedAt).toISOString()
+        : new Date().toISOString();
+      const updatedAt = typeof raw.updatedAt === 'string' && Number.isFinite(Date.parse(raw.updatedAt))
+        ? new Date(raw.updatedAt).toISOString()
+        : savedAt;
+      const incomingMs = Date.parse(updatedAt) || 0;
+
+      const tombIso = this.data.removedItems[cleanId];
+      if (tombIso) {
+        const tombMs = Date.parse(tombIso) || 0;
+        if (tombMs >= incomingMs) {
+          // Tombstone is newer or equal — skip so deleted item does not resurrect!
+          continue;
+        }
+        delete this.data.removedItems[cleanId];
+        changed = true;
+      }
+
+      const kind = String(raw.kind || (resolvedAttachments.length > 1 ? 'gallery' : resolvedPrimary.kind) || 'file').toLowerCase();
+      const totalBytes = Number.isFinite(Number(raw.sizeBytes)) && Number(raw.sizeBytes) > 0
+        ? Number(raw.sizeBytes)
+        : resolvedAttachments.reduce((acc, a) => acc + (Number(a.sizeBytes) || 0), 0);
+      const cleanVersions = Array.isArray(raw.versions)
+        ? raw.versions.map((v) => {
+            const sv = sanitizeVersionEntry(v);
+            return sv ? { ...sv, summary: stripPaths(sv.summary || '').slice(0, 240) } : null;
+          }).filter(Boolean).slice(0, MAX_VERSIONS_PER_ITEM)
+        : [];
+      const normalizedItem = {
+        id: cleanId,
+        kind,
+        title: stripPaths(raw.title || resolvedPrimary.displayName || '已收藏资料').trim().slice(0, 120) || '已收藏资料',
+        summary: stripPaths(raw.summary || '').trim().slice(0, 240),
+        searchText: stripPaths(raw.searchText || '').trim().slice(0, 4000),
+        normalizedNameKey: typeof raw.normalizedNameKey === 'string'
+          ? raw.normalizedNameKey.slice(0, 160)
+          : (kind === 'gallery' ? '' : normalizeLibraryNameKey(resolvedPrimary.displayName)),
+        primaryAttachment: resolvedPrimary,
+        attachments: resolvedAttachments,
+        versions: cleanVersions,
+        sizeBytes: totalBytes,
+        autoOfflineRecommended: totalBytes <= AUTO_OFFLINE_MAX_BYTES,
+        projectTag: typeof raw.projectTag === 'string' && raw.projectTag.trim()
+          ? stripPaths(raw.projectTag.trim()).slice(0, 60)
+          : UNCLASSIFIED_PROJECT,
+        projectLocked: raw.projectLocked === true,
+        projectConfidence: Number.isFinite(Number(raw.projectConfidence)) ? Number(raw.projectConfidence) : 0,
+        tags: Array.isArray(raw.tags) && raw.tags.length
+          ? raw.tags.map((t) => stripPaths(String(t || '')).trim().slice(0, 24)).filter(Boolean).slice(0, 8)
+          : defaultKindTags(kind),
+        pinned: raw.pinned === true,
+        sourceMessageId: typeof raw.sourceMessageId === 'string' && raw.sourceMessageId.trim()
+          ? raw.sourceMessageId.trim().slice(0, 100)
+          : null,
+        sourceTitle: typeof raw.sourceTitle === 'string' && raw.sourceTitle.trim()
+          ? stripPaths(raw.sourceTitle.trim()).slice(0, 120)
+          : null,
+        sourceText: typeof raw.sourceText === 'string' && raw.sourceText.trim()
+          ? stripPaths(raw.sourceText.trim()).slice(0, 400)
+          : null,
+        savedAt,
+        updatedAt,
+      };
+
+      const galleryKey = kind === 'gallery'
+        ? resolvedAttachments.map((a) => a.previewUrl).sort().join('|')
+        : null;
+      const existingIdx = this.data.items.findIndex((item) => {
+        if (item.id === cleanId) return true;
+        if (kind === 'gallery' && item.kind === 'gallery') {
+          return (item.attachments || []).map((a) => a.previewUrl).sort().join('|') === galleryKey;
+        }
+        if (kind !== 'gallery' && item.kind !== 'gallery') {
+          return item.primaryAttachment?.previewUrl === resolvedPrimary.previewUrl;
+        }
+        return false;
+      });
+
+      if (existingIdx < 0) {
+        this.data.items.push(normalizedItem);
+        mergedItems += 1;
+        changed = true;
+      } else {
+        const existing = this.data.items[existingIdx];
+        const existingMs = Date.parse(existing.updatedAt || existing.savedAt || '') || 0;
+        if (incomingMs > existingMs || (incomingMs === existingMs && existing.id === cleanId)) {
+          // Merge version stack losslessly across nodes
+          const mergedVersionMap = new Map();
+          for (const v of [...cleanVersions, ...(existing.versions || [])]) {
+            if (v?.attachment?.previewUrl && v.attachment.previewUrl !== normalizedItem.primaryAttachment.previewUrl) {
+              if (!mergedVersionMap.has(v.attachment.previewUrl)) {
+                mergedVersionMap.set(v.attachment.previewUrl, v);
+              }
+            }
+          }
+          const nextItem = {
+            ...existing,
+            ...normalizedItem,
+            id: existing.id === cleanId ? cleanId : (incomingMs > existingMs ? cleanId : existing.id),
+            searchText: normalizedItem.searchText || existing.searchText || '',
+            versions: [...mergedVersionMap.values()].slice(0, MAX_VERSIONS_PER_ITEM),
+          };
+          if (JSON.stringify(existing) !== JSON.stringify(nextItem)) {
+            this.data.items[existingIdx] = nextItem;
+            mergedItems += 1;
+            changed = true;
+          }
+        }
+      }
+    }
+
+    if (typeof portable.lastOrganizedAt === 'string' && Number.isFinite(Date.parse(portable.lastOrganizedAt))) {
+      const incOrgMs = Date.parse(portable.lastOrganizedAt);
+      const curOrgMs = Date.parse(this.data.lastOrganizedAt || '') || 0;
+      if (incOrgMs > curOrgMs) {
+        this.data.lastOrganizedAt = new Date(incOrgMs).toISOString();
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.data.items.sort(
+        (a, b) => ((Date.parse(b.updatedAt || b.savedAt || '') || 0) - (Date.parse(a.updatedAt || a.savedAt || '') || 0)),
+      );
+      this.#save();
+    }
+    return { ok: true, changed, mergedItems, appliedTombstones };
   }
 
   organizeAll({

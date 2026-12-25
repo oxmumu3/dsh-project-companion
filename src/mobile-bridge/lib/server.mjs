@@ -34,7 +34,7 @@ const { version } = fs.existsSync(new URL('../package.json', import.meta.url))
   ? requirePkg('../package.json')
   : requirePkg('../../../package.json');
 
-const CORS_ALLOW_HEADERS = 'Authorization, Content-Type, X-File-Name, X-Attachment-Kind, X-Source-Tag, X-Dot-Peer-Id, X-Dot-Peer-Ts, X-Dot-Peer-Nonce, X-Dot-Peer-Signature';
+const CORS_ALLOW_HEADERS = 'Authorization, Content-Type, X-File-Name, X-Attachment-Id, X-Stored-File-Name, X-Attachment-Created-At, X-Attachment-Kind, X-Source-Tag, X-Dot-Peer-Id, X-Dot-Peer-Ts, X-Dot-Peer-Nonce, X-Dot-Peer-Signature';
 
 function sendJson(res, status, payload, req = null) {
   const raw = Buffer.from(JSON.stringify(payload), 'utf8');
@@ -199,7 +199,7 @@ const REMOTE_MOBILE_PATTERN_ROUTES = Object.freeze([
   { methods: new Set(['POST', 'DELETE']), pattern: /^\/api\/peers\/[^/]+$/ },
   { methods: new Set(['POST']), pattern: /^\/api\/peers\/[^/]+\/probe$/ },
   { methods: new Set(['GET', 'POST']), pattern: /^\/api\/peers\/[^/]+\/outbox$/ },
-  { methods: new Set(['GET', 'POST']), pattern: /^\/api\/peer-node\/(?:health|activity|delta|delta-ack|merge-back|chat|push|outbox-deliver|outbox-ack|sessions|outputs|live|workspaces|inbox-upload|inbox-push|unpair)(?:\/[^/]+)?$/ },
+  { methods: new Set(['GET', 'HEAD', 'POST']), pattern: /^\/api\/peer-node\/(?:health|activity|delta|delta-ack|merge-back|chat|push|outbox-deliver|outbox-ack|sessions|outputs|live|workspaces|inbox-upload|inbox-push|attachments|attachments-missing|unpair)(?:\/[^/]+)?$/ },
 ]);
 
 export function isAllowedRemoteMobileRoute(method, pathname) {
@@ -1031,19 +1031,26 @@ export function createDotMobileServer({
 
       const attachmentMatch = pathname.match(/^\/api\/attachments\/([^/]+)$/);
       if ((req.method === 'GET' || req.method === 'HEAD') && attachmentMatch) {
-        const fileInfo = store.resolveAttachmentStream(decodeURIComponent(attachmentMatch[1]));
-        if (!fileInfo) {
-          if (req.method === 'HEAD') {
-            res.writeHead(404);
-            res.end();
-          } else {
-            sendJson(res, 404, { ok: false, error: '未找到该附件' });
-          }
+        const requestedFileName = decodeURIComponent(attachmentMatch[1]);
+        const forceDownload = urlObj.searchParams.get('download') === '1';
+        const fileInfo = store.resolveAttachmentStream(requestedFileName);
+        if (fileInfo) {
+          streamAttachmentResponse(req, res, fileInfo, { forceDownload });
           return;
         }
-        streamAttachmentResponse(req, res, fileInfo, {
-          forceDownload: urlObj.searchParams.get('download') === '1',
-        });
+        if (peerMesh.hasPeers()) {
+          const handledByPeer = await peerMesh.tryServeOrProxyPeerAttachment(req, res, requestedFileName, {
+            forceDownload,
+            sendJson,
+          });
+          if (handledByPeer) return;
+        }
+        if (req.method === 'HEAD') {
+          res.writeHead(404);
+          res.end();
+        } else {
+          sendJson(res, 404, { ok: false, error: '未找到该附件' });
+        }
         return;
       }
 
@@ -1152,7 +1159,7 @@ export function createDotMobileServer({
           kind: urlObj.searchParams.get('kind') || null,
           workspace: urlObj.searchParams.get('workspace') || null,
           query: urlObj.searchParams.get('q') || '',
-          limit: urlObj.searchParams.get('limit') || 40,
+          limit: urlObj.searchParams.get('limit') || 200,
         });
         sendJson(res, 200, out);
         return;
@@ -1163,7 +1170,7 @@ export function createDotMobileServer({
           kind: urlObj.searchParams.get('kind') || null,
           project: urlObj.searchParams.get('project') || null,
           query: urlObj.searchParams.get('q') || '',
-          limit: urlObj.searchParams.get('limit') || 100,
+          limit: urlObj.searchParams.get('limit') || 500,
         });
         sendJson(res, 200, out);
         return;
@@ -1172,6 +1179,17 @@ export function createDotMobileServer({
       if (req.method === 'POST' && pathname === '/api/library/save') {
         try {
           const body = await readJsonBody(req, 512 * 1024);
+          if (peerMesh.getOnlinePrimaryPeer() && !store.hasInFlightForegroundTurn()) {
+            const routed = await peerMesh.routeTransparentToPrimary('library_save', body || {}, { timeoutMs: 8_000 });
+            if (routed && routed.ok) {
+              sendJson(res, 200, routed);
+              return;
+            }
+            if (routed && routed.status === 403) {
+              sendJson(res, 403, routed);
+              return;
+            }
+          }
           const out = store.saveToLibrary(body || {});
           sendJson(res, out?.ok ? 200 : (out?.status || 400), out);
         } catch (err) {
@@ -1205,6 +1223,13 @@ export function createDotMobileServer({
         if (req.method === 'POST') {
           try {
             const body = await readJsonBody(req);
+            if (peerMesh.getOnlinePrimaryPeer() && !store.hasInFlightForegroundTurn()) {
+              const routed = await peerMesh.routeTransparentToPrimary('library_update', { id: libId, patch: body || {} }, { timeoutMs: 8_000 });
+              if (routed && routed.ok) {
+                sendJson(res, 200, routed);
+                return;
+              }
+            }
             const out = store.updateSavedLibraryItem(libId, body || {});
             sendJson(res, out?.ok ? 200 : (out?.status || 400), out);
           } catch (err) {
@@ -1213,6 +1238,13 @@ export function createDotMobileServer({
           return;
         }
         if (req.method === 'DELETE') {
+          if (peerMesh.getOnlinePrimaryPeer() && !store.hasInFlightForegroundTurn()) {
+            const routed = await peerMesh.routeTransparentToPrimary('library_remove', { id: libId }, { timeoutMs: 8_000 });
+            if (routed && routed.ok) {
+              sendJson(res, 200, routed);
+              return;
+            }
+          }
           const out = store.removeSavedLibraryItem(libId);
           sendJson(res, out?.ok ? 200 : (out?.status || 404), out);
           return;
