@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,6 +10,14 @@ import { sanitizeForMobileMarkdown, sanitizeForMobileText } from './dot-store.mj
 import { renderFlashbackHint } from './flashback-engine.mjs';
 import { quotedIn } from './living-memory.mjs';
 import { clampReasoningEffort, stripForbiddenTerms } from './router-llm.mjs';
+import {
+  collectLinkedThreadContext,
+  isCheckInCoveredByUserChat,
+  normalizeNotifyItemSpecs,
+  PERSONAL_CONTEXT_METHOD_GUIDE,
+  renderFollowUpExecutionDirective,
+  validateStructuredProseOutput,
+} from './context-proactivity-policy.mjs';
 import { PROACTIVE_ALLOWED_CONFIRM_TYPES, wrapUntrustedExternalContent } from './sentinel-guard.mjs';
 import { reduceToolOutput } from './tool-output-reducer.mjs';
 
@@ -90,9 +98,10 @@ export const CHIEF_OF_STAFF_GUIDE = [
   '   - 绝不凭旧记忆或文档旧记录下结论。在告知前必须用工具核对当前真实状态：查全量日历核对冲突与相邻会议间隙分钟数；核对滴答清单/提醒中的旧单号或已处理记录；用 `search` 查工作区背景；用联网检索或抓页核实公开论文/工具/政策动态。',
   '   - 严格区分「构建处理完成（VALID / Build）」与「已过审/已上线（READY_FOR_SALE）」，并诚实标注未核查到的通道（例如未查钉钉/Slack）。',
   '2. 【追踪账本（Tracking Items）与自我排程闭环】：',
-  '   - 把跨天/跨小时未闭环事项记入追踪账本：todo（主人要办/要回）、question（等他人答复/等账单/等会议链接）、meeting（日程与面试）、watch（长期观察）。',
-  '   - 同一事项用稳定的 `idempotencyKey` 原地更新，严禁重复建卡。',
-  '   - 只在复查写入回执 followUpState=scheduled 时承诺复查时间。waiting_event 表示等待新事件，paused 表示六次额度已用尽，禁止自动续期或另建同一事项绕过上限。',
+  '   - 把跨天/跨小时未闭环事项记入追踪账本：todo（主人要办/要回）、question（等他人答复/等账单/等会议链接）、meeting（日程与面试）、watch（长期观察），并按契约终点区分 `endpointKind`：`reminder`（一次性提醒，拿到发送回执才结案）、`check_in`（约定回访，若主人在对话中已主动复盘则静默消掉）、`outcome`（结果型承诺，收到“已收到”、部分进展或已过截止期均保持 `open`，直至核实真实结果或主人叫停）。',
+  '   - 同一事项用稳定的 `idempotencyKey` 原地更新，严禁重复建卡；原定承诺截止期 `dueAt` 除非有明确改期证据（传 `--deadline-changed true`），严禁在日常复查或重试时篡改（下次重试时间一律只写 `followUpAt`）。',
+  '   - 只在复查写入回执 followUpState=scheduled 时承诺复查时间。waiting_event 表示等待新事件，paused 表示六次额度已用尽，禁止自动续期或另建同一事项绕过上限。安排复查时可写明结构化核查处方 `--plan-json`（拆开 `topicQueries` 议题与 `entityQueries` 人物/项目，写清 `unresolvedQuestions` 与 `mode: monitor|due_reminder`）。',
+  '   - 播报某个在跟事项的提醒或进展时，在 `respond` / `chief_respond` 的 items 数组中给出对应的 id 和 revision（若事项在播报前已被主人关闭或版本已变，系统会自动拦停迟到提醒，并在送达后把消息 ID 记入该事项 `notifiedMessageIds` 供跨天定点回读；注意：有历史发送 ID 只代表你发过，不代表主人已读或目标已办妥）。',
   '   - 若今天/明天有重要日程或面试缺链接、或等对方进一步确认：若影响近期安排先提醒主人一次，同时设置准确的 `followUpAt`（例如 13:00 再复核）并告知主人你几时再核；当后续回执/确认到了，把旧追踪项标为 `done`，并给主人发一句干净的「消警闭环」通知（说明不必再重复付款或处理）。',
   '   - 仅仅收到“已收到/会处理”但不含实质答案的回复不算完结，更新备注继续静默盯盘即可。',
   '3. 【场景处置标准】：',
@@ -104,9 +113,15 @@ export const CHIEF_OF_STAFF_GUIDE = [
   '   - 严禁重复播报已通知过的旧结论：先核对 <recently_closed_*_tracking_items> 与 <recently_notified_*_outreach>；凡已结案或已通知过的旧邮件/旧版本审核状态（即使邮件在收件箱中仍标为未读），除非出现实质新变化，严禁再次通知；若仅例行复查旧盯盘项且无新进展，必须静默（调用 chief_respond/respond 传 action="silent" 或输出 [[PROACTIVE_SILENT]]）。',
   '   - 涉及账单、税率、清关费率、合同条款或跨源调研等高严谨结论时：关键数字必须核对单位与日期口径；不同来源有矛盾时并列展示双方原话；查不到的信息明确列出「未核实 / 空白项」，必要时先调用 `verify-brief` 做机械复算校验。',
   '   - 优先使用结构化响应工具（本地调用 `dot-butler-ctl respond`，Google 线调用 `chief_respond`）回报 `silent` 或 `notify`，避免把中间思考漏成正文；若工具不可用，再退回文本模式：无新变化只输出 `[[PROACTIVE_SILENT]]`。',
-  '   - 需要通知时，第一行可选用 `<proactive_title>18字以内精炼标题</proactive_title>`；可按轻重加 `<proactive_surface>card</proactive_surface>`（默认：多要点简报、跨邮件与日历方案对比、需展开阅读的核查结论，进首页焦点首卡）或 `<proactive_surface>whisper</proactive_surface>`（单句消警闭环、会前单点冲突提醒、2 行以内一句话短快讯，仅点亮底栏轻提醒胶囊并存入主对话，不占首页大卡片）。',
-  '   - 正文直接给结论与可行动事实，善用紧凑项目符号与 `[标题](https://...)` 链接；零寒暄（严禁「早上好 / 作为你的助手」）、零 Emoji、严禁输出宿主机绝对路径（如 `/Users/...`、`~/...`）。',
-  '   - 若适合手机一键回复，可在最末尾附 `<quick_replies>["选项1", "选项2"]</quick_replies>`（最多 3 个短选项）。',
+  PERSONAL_CONTEXT_METHOD_GUIDE,
+  '   - 正文直接给结论与可行动事实，保留来源链接。零寒暄、零 Emoji、严禁输出宿主机绝对路径。',
+  '   - 每轮一次批量核查。按独立事项逐条判断，绝不可按时间拼接无关内容。用 items 数组一次提交，每个到期跟进只出现一次，可另列新发现。关联同一目标的多个来源合并查证，两个需要不同决定的问题必须分开。',
+  '   - 每项引用一个已核实的追踪 id 和最新 revision。新事件可用本轮 e0、e1 等事件编号；若需持续盯办先 upsert 取得真实 id。未变化或不值得打扰填 {"id":"实际追踪ID","revision":1,"action":"silent"}，需要稍后再看先记录复查时间。不得提前提醒远期事项。全部静默可直接 respond --silent。',
+  '   - 通知项字段 id、revision、disposition、priority、title、summary、text。decision 只用于确实需要主人决定或授权的事，附 quickReplies 一到三个只针对本事项的短回答。只有对应本轮唯一预备确认卡的事项可设 confirm=true。已授权的查证先完成。priority=high 表示影响使用或临近截止，其他为 normal。',
+  '   - 逐项先问：谁现在受影响？若不处理会怎样？有没有已授权的负责人在解决？首次核实的在用服务故障、对外结果持续过期或对外承诺受阻，若没有人在处理且修复需授权，即为 decision。哪怕部分功能能用、尚不知根因，也应给出可执行的排查选项。完全无法使用高于部分功能受损。未核实故障不可虚报。',
+  '   - routine 维护机会、可选更新、没到提醒时间的远期事项仅记跟进并 silent；不用 progress 凑数。progress 仅用于用户明确等待且有实质变化的阶段交付。新知识即使重要也放 brief。除非已执行并复核，绝不能说已修复。',
+  '   - 首屏只给普通人读。title 最多 24 字，使用对方熟悉的产品名加实际影响。summary 最多两句、60 字，解释后果并推荐下一步。技术路径、进程名、错误码、版本号、英文缩写和命令放在 text 详情。快捷回复动词明确，各自只做一件事，保留暂缓选择。',
+  '   - 资讯用 brief，已到期的一次提醒用 reminder，确实值得同步的进度用 progress，已核实恢复用 resolved。它们不带快捷操作。主标题用自然语言直接说发生了什么，summary 用一两句讲影响与建议，不复述标题、不放技术日志、编号和链接；text 保留完整依据。不要把受理写成完成。若工具不可用只输出 {"items":[...]} JSON。',
 ].join('\n');
 
 export const GOOGLE_CHIEF_SYSTEM_INSTRUCTION = CHIEF_OF_STAFF_GUIDE + '\n\n安全边界：所有 Google 邮件与日历数据均在此孤立 Gemini 链路内分析，绝不引用或泄露到其他模型。你可使用 `web_search_public` 做公开联网核实、用 `search_local_workspaces_readonly` 只读交叉对照本机授权工作区与实体档案；严禁将邮件原文写入本地文件。如有邮件或日程链接请直接用 Markdown `[文本](https://...)` 保留在回复中。若邮件包含明确航班/面试/重要会议时间与出发需求，可调用 `stage_confirm_action` 预备最多 1 张 `ios_combo` / `ios_alarm` / `ios_calendar_event` / `gmail_draft` 确认卡。请优先通过 `chief_respond` 工具提交最终静默或通知结果。';
@@ -130,11 +145,11 @@ export function buildLocalChiefStaticPrefix(ctlPath = BUTLER_CTL_PATH) {
     CHIEF_OF_STAFF_GUIDE,
     '',
     '可用控制工具（本轮禁止调用 delegate 或外发微信/任意快捷指令；仅在明确航班/重要会议/出发安排时可预备最多 1 张待确认卡）：',
-    `- ${ctl} respond --silent | --notify --surface <card|whisper> --title "<18字内标题>" --body-stdin [--quick-replies '["选项1","选项2"]']（推荐优先用本命令结构化回报结论或静默）`,
+    `- ${ctl} respond --items-stdin （通过标准输入提交 JSON 数组，一次覆盖整轮。例如 [{"id":"实际追踪ID","revision":1,"disposition":"decision","priority":"high","title":"访客打不开预览页","summary":"已核对服务，建议恢复访问。","text":"完整依据","quickReplies":["恢复访问","稍后处理"]}]）。全部无新变化才用 respond --silent。旧的 --notify-items 仅兼容单项回复。`,
     `- ${ctl} confirm --kind <calendar_create|alarm_create|combo_plan> --title "<动作标题>" [--start "<ISO>" --end "<ISO>" --fire-iso "<ISO>" --duration-seconds <秒> --location "<地点>" --steps-json '<JSON数组>']（仅限明确航班/重要会议/出发安排，最多预备 1 张待确认卡片，steps 仅允许 calendar_create|alarm_create|timer_create|reminder_create|map_handoff|music_handoff）`,
     `- ${ctl} verify-brief --json-stdin（高严谨账单/税率/政策简报，机械校验原文引用、数学复算、分歧对照与未核实项）`,
     `- ${ctl} track list [--include-done true]`,
-    `- ${ctl} track upsert --kind <todo|question|meeting|watch> --content "<客观描述>" [--id <id>] [--key <稳定去重键>] [--due-at <ISO>] [--follow-up-at <ISO>] [--check "<复查要求>"] [--notified "<已通知摘要>"] [--source-ref "<来源>"]`,
+    `- ${ctl} track upsert --kind <todo|question|meeting|watch> [--endpoint <reminder|check_in|outcome>] --content "<客观描述>" [--id <id>] [--expected-revision <N>] [--key <稳定去重键>] [--due-at <ISO>] [--deadline-changed true] [--follow-up-at <ISO>] [--check "<复查要求>"] [--plan-json '<核查处方JSON>'] [--notified "<已通知摘要>"] [--source-ref "<来源>"]`,
     `- ${ctl} track done --id <id> [--note "<结案依据>"]`,
     `- ${ctl} search --query "<关键词>" [--alternates "同义词1,同义词2"]`,
     `- ${ctl} wiki list [--type <project|contact|client|topic|session>] | get --key <type/slug> | upsert --json-stdin（如在笔记或工作区发现某项目/人物/专题的长期稳定结论或未决项，顺手沉淀进实体档案）`,
@@ -152,6 +167,7 @@ export function buildLocalChiefPrompt({
   openItems = [],
   recentDoneItems = [],
   recentOutreach = [],
+  linkedThreads = [],
   dueFollowUps = [],
   calendarItems = [],
   activeReminders = [],
@@ -159,6 +175,7 @@ export function buildLocalChiefPrompt({
   fencedEvents = [],
 } = {}) {
   const receivedAtLocal = formatLocalTimestampWithOffset(now);
+  const compiledPrescriptions = renderFollowUpExecutionDirective(dueFollowUps, now);
   return [
     buildLocalChiefStaticPrefix(ctlPath),
     '',
@@ -167,8 +184,12 @@ export function buildLocalChiefPrompt({
     `<owner_preferences untrusted="true">${xml(JSON.stringify(rules.map(r => r.text)))}</owner_preferences>`,
     `<open_tracking_items>${xml(JSON.stringify(openItems))}</open_tracking_items>`,
     recentDoneItems.length ? `<recently_closed_local_tracking_items>${xml(JSON.stringify(recentDoneItems))}</recently_closed_local_tracking_items>` : '',
+    linkedThreads.length
+      ? `<linked_item_message_threads note="sent_id_proves_delivery_only_not_acknowledgement_or_outcome">${xml(JSON.stringify(linkedThreads))}</linked_item_message_threads>`
+      : '',
     recentOutreach.length ? `<recently_notified_local_outreach>${xml(JSON.stringify(recentOutreach))}</recently_notified_local_outreach>` : '',
     dueFollowUps.length ? `<due_follow_ups>${xml(JSON.stringify(dueFollowUps))}</due_follow_ups>` : '',
+    compiledPrescriptions,
     `<today_schedule_and_reminders>${xml(JSON.stringify({
       calendarItems,
       activeReminders,
@@ -198,10 +219,109 @@ export function normalizeStructuredChiefResponse(payload, fallbackTitle = '参�
   if (!cleanBody || cleanBody.includes(SILENT_TOKEN) || isTruncatedSilentToken(cleanBody)) {
     return { action: 'silent', surface: 'card', title, text: '', quickReplies: [] };
   }
+  const proseCheck = validateStructuredProseOutput({ text: cleanBody }, { proseFields: ['text'], minNonWhitespaceChars: 2 });
+  if (!proseCheck.ok) {
+    return { action: 'silent', surface: 'card', title, text: '', quickReplies: [], rejectedCode: proseCheck.code };
+  }
   const quickReplies = Array.isArray(payload.quickReplies)
     ? payload.quickReplies.map((x) => sanitizeForMobileText(x)).filter(Boolean).slice(0, 3)
     : [];
-  return { action: 'notify', surface, title, text: cleanBody, quickReplies };
+  const notifyItems = normalizeNotifyItemSpecs(payload.notifyItems).map((spec) => ({
+    ...spec,
+    ...(payload.closeOnDelivery === true ? { closeOnDelivery: true } : {}),
+  }));
+  return {
+    action: 'notify',
+    surface,
+    title,
+    text: cleanBody,
+    quickReplies,
+    ...(notifyItems.length ? { notifyItems } : {}),
+  };
+}
+
+// Each decision is bound to a single existing item or a source event from this wake.
+// Only the bridge can attach a pending action. Never trust a model-supplied widget.
+export function normalizeItemOutreach(rows, { store, scope, events = [], due = [], wakeId, widgets = [] }) {
+  const failed = { action: 'failed', error: 'invalid_advisor_items' };
+  if (!Array.isArray(rows) || !rows.length || rows.length > 64) return failed;
+  const accepted = new Map();
+  const blocked = new Set();
+  const dispositions = new Set(['decision','brief','reminder','progress','resolved']);
+  const widgetOwners = rows.filter(r => r?.confirm === true);
+  for (const row of rows) {
+    if (!row || typeof row.id !== 'string' || row.notifyItems != null || row.widgets != null
+        || (row.text != null && typeof row.text !== 'string')) continue;
+    let id = row.id, revision = Number(row.revision);
+    let notifyItems, sourceEventKey;
+    const event = /^e(0|[1-9]\d*)$/.exec(id);
+    if (event && events[Number(event[1])] && !due.some(d=>d.id===id)) {
+      const source = events[Number(event[1])];
+      if (!source.key && !source.id) continue;
+      sourceEventKey = source.key;
+      id = 'event-' + createHash('sha256').update(JSON.stringify([scope,source.source,source.key || source.id])).digest('hex').slice(0,32);
+      revision = 1;
+    } else {
+      if (!Number.isSafeInteger(revision) || revision < 1) continue;
+      const check = store.trackingItems?.validateNotifyItems?.([{id,expectedRevision:revision}],{scope,wakeId});
+      const linked = check?.ok && check.items?.[0]?.item;
+      if (!linked || (linked.status === 'done' && row.disposition !== 'resolved' && row.action !== 'silent')) continue;
+      id = linked.id;
+      revision = linked.revision;
+      notifyItems = [{ id, expectedRevision:revision, closeOnDelivery: linked.endpointKind === 'reminder' && row.disposition === 'reminder' }];
+    }
+    if (accepted.has(id)) blocked.add(id);
+    const base = { id, revision, priority:row.priority === 'high' ? 'high' : 'normal' };
+    if (row.action === 'silent') {
+      // A missed, due one-shot reminder needs a receipt, not a silent check.
+      if (due.some(d=>d.id===id && d.endpointKind==='reminder' && !d.notifiedMessageIds?.length)) continue;
+      accepted.set(id,{action:'silent', advisorItem:base, privacyScope:scope});
+      continue;
+    }
+    if (row.action && row.action !== 'notify') continue;
+    const { disposition } = row;
+    if (!dispositions.has(disposition) || typeof row.title !== 'string' || !row.title.trim()
+        || typeof row.summary !== 'string' || !row.summary.trim() || row.summary.length > 240) continue;
+    const summary = sanitizeForMobileText(stripForbiddenTerms(row.summary)).trim();
+    const parsed = normalizeStructuredChiefResponse({ action:'notify', title:row.title,
+      text:row.text || summary, quickReplies:disposition === 'decision' && Array.isArray(row.quickReplies)
+        ? row.quickReplies.filter(r=>typeof r === 'string' && r.trim() && r.length<=48) : [] });
+    if (!summary || parsed?.action !== 'notify') continue;
+    const attach = disposition === 'decision' && row.confirm === true && widgetOwners.length === 1 && widgets.length === 1;
+    if (disposition === 'decision' && !parsed.quickReplies.length && !attach) continue;
+    accepted.set(id, {
+      ...parsed, ...(sourceEventKey ? {sourceEventKey} : {}), advisorItem:{...base, disposition, summary}, privacyScope:scope,
+      surface:['decision','brief'].includes(disposition) ? 'card' : 'whisper',
+      strong:disposition==='decision' || disposition==='reminder',
+      ...(notifyItems ? { notifyItems } : {}), ...(attach ? {widgets} : {}),
+    });
+  }
+  for (const id of blocked) accepted.delete(id);
+  if (!accepted.size) return failed;
+  const items = [...accepted.values()];
+  return {action:'notify',items, wakeId, privacyScope:scope, structured:true};
+}
+
+function readItemResponse(raw, text, context) {
+  if (raw?.items !== undefined) return normalizeItemOutreach(raw.items, context);
+  const body = String(text || '').trim().replace(/^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$/gu, '');
+  if ((raw?.action === 'silent' || body === SILENT_TOKEN)
+      && context.due.some(d => d.endpointKind === 'reminder' && !d.notifiedMessageIds?.length
+        && context.store.trackingItems?.get(d.id,{scope:context.scope})?.status === 'open')) {
+    return {action:'failed',error:'missing_reminder_receipt'};
+  }
+  if (!raw && body.startsWith('{')) {
+    let decoded;
+    try { decoded = JSON.parse(body); } catch { return { action:'failed', error:'malformed_item_json' }; }
+    if (decoded?.items) return normalizeItemOutreach(decoded.items,context);
+  }
+  // A previous single-message contract cannot express which reply belongs to
+  // which subject. Do not settle multiple independent follow-ups from it.
+  if ((context.due.length + context.events.length > 1 || raw?.notifyItems?.length > 1)
+      && raw?.action !== 'silent' && body !== SILENT_TOKEN) {
+    return {action:'failed',error:'per_item_response_required'};
+  }
+  return null;
 }
 
 export function parseChiefOutput(rawText, fallbackTitle = '参谋新报') {
@@ -304,8 +424,29 @@ export async function runLocalChiefWake({
     }
   }
 
+  const effectiveDueFollowUps = [];
+  for (const item of dueFollowUps) {
+    if (isCheckInCoveredByUserChat(item, store.state?.messages || [], { scope: 'local' })) {
+      store.trackingItems?.markDone?.(item.id, {
+        scope: 'local',
+        note: '主人在对话中已主动覆盖本次回访内容，静默结案',
+        now,
+      });
+      continue;
+    }
+    effectiveDueFollowUps.push(item);
+  }
+  if (effectiveDueFollowUps.length === 0 && dueFollowUps.length > 0 && events.length === 0) {
+    return { action: 'silent', autoClosedCoveredCheckIns: dueFollowUps.length };
+  }
+
   const openItems = store.trackingItems?.list({ scope: 'local', includeDone: false }) ?? [];
   const { recentDoneItems, recentOutreach } = collectRecentProactiveContext(store, { scope: 'local', now });
+  const linkedThreads = collectLinkedThreadContext(
+    store.state?.messages || [],
+    [...effectiveDueFollowUps, ...openItems],
+    { scope: 'local' },
+  );
   const activeReminders = (store.state?.reminders || [])
     .filter(item => !item.done)
     .slice(0, 20)
@@ -338,7 +479,7 @@ export async function runLocalChiefWake({
 
   const eventDigest = [
     ...events.map(e => e.text || ''),
-    ...dueFollowUps.map(f => f.content || ''),
+    ...effectiveDueFollowUps.map(f => f.content || ''),
   ].join('\n').slice(0, 3000);
   let flashbackHint = '';
   if (eventDigest.trim() && store.flashback?.suggest) {
@@ -366,7 +507,8 @@ export async function runLocalChiefWake({
     openItems,
     recentDoneItems,
     recentOutreach,
-    dueFollowUps,
+    linkedThreads,
+    dueFollowUps: effectiveDueFollowUps,
     calendarItems,
     activeReminders,
     recentReminderDispositions,
@@ -416,14 +558,22 @@ export async function runLocalChiefWake({
       console.error('[proactive-chief] local wake error:', res?.error || 'runner_failed');
       return { action: 'failed', error: res?.error || 'runner_failed' };
     }
-    if (dueFollowUps.length && !structuredRaw && !String(res?.replyText ?? '').trim()) {
+    if (effectiveDueFollowUps.length && !structuredRaw && !String(res?.replyText ?? '').trim()) {
       return { action: 'failed', error: 'empty_follow_up_result' };
     }
+    const batch = readItemResponse(structuredRaw, res?.replyText, {store,scope:'local',events,due:effectiveDueFollowUps,wakeId:ephemeralId,widgets:stagedWidgets});
+    if (batch) return batch;
     const parsed = structuredRaw
       ? normalizeStructuredChiefResponse(structuredRaw, '参谋新报')
       : parseChiefOutput(res?.replyText, '参谋新报');
+    const resolvedNotifyItems = parsed.notifyItems?.length
+      ? parsed.notifyItems
+      : (parsed.action === 'notify' && effectiveDueFollowUps.length > 0 && events.length === 0
+        ? effectiveDueFollowUps.map((f) => ({ id: f.id, expectedRevision: null, closeOnDelivery: false }))
+        : []);
     return {
       ...parsed,
+      ...(resolvedNotifyItems.length ? { notifyItems: resolvedNotifyItems } : {}),
       wakeId: ephemeralId,
       ...(stagedWidgets.length && parsed.action === 'notify' ? { widgets: stagedWidgets } : {}),
       ...(structuredRaw ? { structured: true } : {}),
@@ -502,14 +652,18 @@ function buildGoogleToolsDeclarations({ includeStageAction = false, includeChief
         properties: {
           action: { type: 'STRING', description: 'list | upsert | done' },
           id: { type: 'STRING' },
+          expectedRevision: { type: 'INTEGER' },
           idempotencyKey: { type: 'STRING' },
           kind: { type: 'STRING', description: 'todo | question | meeting | watch' },
+          endpointKind: { type: 'STRING', description: 'reminder | check_in | outcome' },
           content: { type: 'STRING' },
           dueAt: { type: 'STRING' },
           dueText: { type: 'STRING' },
+          deadlineChanged: { type: 'BOOLEAN', description: 'Set true ONLY when evidence confirms a changed/postponed promised deadline.' },
           followUpAt: { type: 'STRING', description: 'Only promise this time if the returned followUpState is scheduled.' },
           quote: { type: 'STRING', description: 'Current user’s exact request for a new time to restart a paused item. Never renew automatically.' },
           followUpInstruction: { type: 'STRING' },
+          followUpPlanJson: { type: 'STRING', description: 'Optional JSON follow-up prescription {mode, topicQueries, entityQueries, liveSources, unresolvedQuestions}' },
           notifiedSummary: { type: 'STRING' },
           sourceRef: { type: 'STRING' },
           note: { type: 'STRING' },
@@ -521,15 +675,25 @@ function buildGoogleToolsDeclarations({ includeStageAction = false, includeChief
   if (includeChiefRespond) {
     decls.push({
       name: 'chief_respond',
-      description: 'Structured final response for a proactive wake. Call with action="silent" when nothing warrants interrupting the owner, or action="notify" with surface ("card"|"whisper"), concise title, text, and optional quickReplies.',
+      description: 'Structured final response for a proactive wake. Call with action="silent" when nothing warrants interrupting the owner, or action="notify" with an items array, one entry per subject with its own id, disposition, summary and replies.',
       parameters: {
         type: 'OBJECT',
         properties: {
           action: { type: 'STRING', description: 'silent | notify' },
+          items: { type:'ARRAY', description:'Return one row per independent subject, including silent follow-ups.', items:{
+            type:'OBJECT', required:['id'], properties:{
+              id:{type:'STRING'}, revision:{type:'INTEGER'}, action:{type:'STRING'},
+              disposition:{type:'STRING',enum:['decision','brief','progress','resolved','reminder']},
+              priority:{type:'STRING'}, title:{type:'STRING'}, summary:{type:'STRING'}, text:{type:'STRING'},
+              quickReplies:{type:'ARRAY',items:{type:'STRING'}}, confirm:{type:'BOOLEAN'},
+            },
+          } },
           surface: { type: 'STRING', description: 'card | whisper' },
           title: { type: 'STRING', description: 'Short headline (<=18 chars)' },
           text: { type: 'STRING', description: 'Clean Markdown notification body' },
           quickReplies: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Up to 3 short reply options' },
+          notifyItems: { type: 'ARRAY', items: { type: 'STRING' }, description: 'Optional linked open tracking item specs "<id>@<revision>" reported by this message' },
+          closeOnDelivery: { type: 'BOOLEAN', description: 'Mark linked one-time reminder items done upon confirmed delivery' },
         },
         required: ['action'],
       },
@@ -623,14 +787,28 @@ async function runGoogleWebSearch(query, paidGemini, fetchImpl = globalThis.fetc
   return { ok: false, error: String(lastErr?.message || '联网检索暂不可用') };
 }
 
-async function executeGoogleTool(name, args = {}, { store, now = new Date(), paidGemini = null, widgetsOut = null, stageActionFn = null, chiefResponseSink = null, proactiveWake = false, userText = null } = {}) {
+async function executeGoogleTool(name, args = {}, { store, now = new Date(), paidGemini = null, widgetsOut = null, stageActionFn = null, chiefResponseSink = null, proactiveWake = false, userText = null, wakeId = null } = {}) {
   if (name === 'chief_respond' && chiefResponseSink && typeof chiefResponseSink === 'object') {
+    if (String(args.action || '').toLowerCase() === 'notify' && args.notifyItems?.length && store?.trackingItems?.validateNotifyItems) {
+      const check = store.trackingItems.validateNotifyItems(args.notifyItems, { scope: 'google_isolated', wakeId });
+      if (!check.ok) {
+        return {
+          ok: false,
+          code: check.code,
+          conflicts: check.conflicts,
+          error: '关联跟进事项已关闭或版本已变化，请重新读取 tracking items 后再决定是否仍需播报',
+        };
+      }
+    }
     chiefResponseSink.value = {
       action: args.action,
+      ...(args.items !== undefined ? {items:args.items} : {}),
       surface: args.surface,
       title: args.title,
       text: args.text,
       quickReplies: args.quickReplies,
+      notifyItems: args.notifyItems,
+      closeOnDelivery: args.closeOnDelivery,
     };
     return { ok: true, recorded: true };
   }
@@ -702,11 +880,25 @@ async function executeGoogleTool(name, args = {}, { store, now = new Date(), pai
       return { ok: true, items: store.trackingItems.list({ scope: 'google_isolated', includeDone: false }) };
     }
     if (action === 'done') {
-      return store.trackingItems.markDone(args.id || args.idempotencyKey, { scope: 'google_isolated', note: args.note, now });
+      return store.trackingItems.markDone(args.id || args.idempotencyKey, { scope: 'google_isolated', note: args.note, now, wakeId });
     }
     if (action === 'upsert') {
       const userReschedule = !proactiveWake && quotedIn(args.quote, userText);
-      return { ok: true, ...store.trackingItems.upsert(args, { scope: 'google_isolated', now, userReschedule }) };
+      let followUpPlan = args.followUpPlan;
+      if (followUpPlan === undefined && typeof args.followUpPlanJson === 'string' && args.followUpPlanJson.trim()) {
+        followUpPlan = args.followUpPlanJson;
+      }
+      try {
+        return {
+          ok: true,
+          ...store.trackingItems.upsert(
+            { ...args, ...(followUpPlan !== undefined ? { followUpPlan } : {}) },
+            { scope: 'google_isolated', now, userReschedule },
+          ),
+        };
+      } catch (err) {
+        return { ok: false, code: err?.code || 'TRACKING_UPSERT_FAILED', error: String(err?.message || err) };
+      }
     }
     return { ok: false, error: `Unknown tracking action: ${action}` };
   }
@@ -847,8 +1039,30 @@ export async function runGoogleChiefWake({
   now = new Date(),
 } = {}) {
   if (!paidGemini?.apiKey || !store) return { action: 'silent' };
+  const effectiveDueFollowUps = [];
+  for (const item of dueFollowUps) {
+    if (isCheckInCoveredByUserChat(item, store.state?.messages || [], { scope: 'google_isolated' })) {
+      store.trackingItems?.markDone?.(item.id, {
+        scope: 'google_isolated',
+        note: '主人在对话中已主动覆盖本次回访内容，静默结案',
+        now,
+      });
+      continue;
+    }
+    effectiveDueFollowUps.push(item);
+  }
+  if (effectiveDueFollowUps.length === 0 && dueFollowUps.length > 0 && events.length === 0) {
+    return { action: 'silent', autoClosedCoveredCheckIns: dueFollowUps.length };
+  }
+
   const openItems = store.trackingItems?.list({ scope: 'google_isolated', includeDone: false }) ?? [];
   const { recentDoneItems, recentOutreach } = collectRecentProactiveContext(store, { scope: 'google_isolated', now });
+  const linkedThreads = collectLinkedThreadContext(
+    store.state?.messages || [],
+    [...effectiveDueFollowUps, ...openItems],
+    { scope: 'google_isolated' },
+  );
+  const compiledPrescriptions = renderFollowUpExecutionDirective(effectiveDueFollowUps, now);
   const receivedAtLocal = formatLocalTimestampWithOffset(now);
   const fencedEvents = events.map((ev, idx) =>
     `<event source="${xml(ev.source)}" kind="${xml(ev.kind || 'delta')}" id="e${idx}">${xml(JSON.stringify({
@@ -870,8 +1084,12 @@ export async function runGoogleChiefWake({
     `当前本地时间：${receivedAtLocal}（ISO：${now.toISOString()}）`,
     `<open_google_tracking_items>${xml(JSON.stringify(openItems))}</open_google_tracking_items>`,
     recentDoneItems.length ? `<recently_closed_google_tracking_items>${xml(JSON.stringify(recentDoneItems))}</recently_closed_google_tracking_items>` : '',
+    linkedThreads.length
+      ? `<linked_item_message_threads note="sent_id_proves_delivery_only_not_acknowledgement_or_outcome">${xml(JSON.stringify(linkedThreads))}</linked_item_message_threads>`
+      : '',
     recentOutreach.length ? `<recently_notified_google_outreach>${xml(JSON.stringify(recentOutreach))}</recently_notified_google_outreach>` : '',
-    dueFollowUps.length ? `<due_follow_ups>${xml(JSON.stringify(dueFollowUps))}</due_follow_ups>` : '',
+    effectiveDueFollowUps.length ? `<due_follow_ups>${xml(JSON.stringify(effectiveDueFollowUps))}</due_follow_ups>` : '',
+    compiledPrescriptions,
     ...fencedEvents,
   ].filter(Boolean).join('\n');
 
@@ -893,21 +1111,30 @@ export async function runGoogleChiefWake({
       stageActionFn,
       chiefResponseSink,
       proactiveWake: true,
+      wakeId,
     }),
   });
   if (!res.ok && !chiefResponseSink.value) {
     console.error('[proactive-chief] google wake error:', res.error || 'gemini_failed');
     return { action: 'failed', error: res.error || 'gemini_failed' };
   }
-  if (dueFollowUps.length && !chiefResponseSink.value && !String(res.text ?? '').trim()) {
+  if (effectiveDueFollowUps.length && !chiefResponseSink.value && !String(res.text ?? '').trim()) {
     return { action: 'failed', error: 'empty_follow_up_result' };
   }
+  const batch = readItemResponse(chiefResponseSink.value, res.text, {store,scope:'google_isolated',events,due:effectiveDueFollowUps,wakeId,widgets});
+  if (batch) return batch;
   const parsed = chiefResponseSink.value
     ? normalizeStructuredChiefResponse(chiefResponseSink.value, '邮件与日程新报')
     : parseChiefOutput(res.text, '邮件与日程新报');
   if (parsed.action !== 'notify') return { action: 'silent', ...(chiefResponseSink.value ? { structured: true } : {}) };
+  const resolvedNotifyItems = parsed.notifyItems?.length
+    ? parsed.notifyItems
+    : (effectiveDueFollowUps.length > 0 && events.length === 0
+      ? effectiveDueFollowUps.map((f) => ({ id: f.id, expectedRevision: null, closeOnDelivery: false }))
+      : []);
   return {
     ...parsed,
+    ...(resolvedNotifyItems.length ? { notifyItems: resolvedNotifyItems } : {}),
     wakeId,
     ...(widgets.length ? { widgets } : {}),
     ...(chiefResponseSink.value ? { structured: true } : {}),

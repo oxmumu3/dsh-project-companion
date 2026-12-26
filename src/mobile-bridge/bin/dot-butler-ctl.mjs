@@ -355,6 +355,11 @@ function buildPayload(positionals, flags) {
   }
 
   if (domain === 'respond') {
+    if (flags['items-stdin']) {
+      const items = JSON.parse(readStdin());
+      if (!Array.isArray(items) || !items.length || items.length > 64) throw new Error('Expected 1–64 independent items');
+      return {tool:'respond', args:{ action:'notify', items, wakeId: String(flags['wake-id'] || process.env.DOT_CHIEF_WAKE_ID || '').trim() }};
+    }
     const isSilent = toBool(flags.silent, false) === true;
     const body = flags['body-stdin'] ? readStdin() : (flags.body ?? flags.text ?? '');
     let quickReplies = [];
@@ -366,6 +371,11 @@ function buildPayload(positionals, flags) {
         quickReplies = String(flags['quick-replies']).split(/[|,，]/u).map((s) => s.trim()).filter(Boolean);
       }
     }
+    let notifyItems = [];
+    const rawNotify = flags['notify-items'] ?? flags['notify-item'];
+    if (rawNotify) {
+      notifyItems = String(rawNotify).split(/[,;\s]+/u).map((s) => s.trim()).filter(Boolean);
+    }
     return {
       tool: 'respond',
       args: {
@@ -375,6 +385,8 @@ function buildPayload(positionals, flags) {
         ...(flags.title ? { title: String(flags.title) } : {}),
         ...(body ? { text: String(body) } : {}),
         ...(quickReplies.length ? { quickReplies } : {}),
+        ...(notifyItems.length ? { notifyItems } : {}),
+        ...(flags['close-on-delivery'] !== undefined ? { closeOnDelivery: toBool(flags['close-on-delivery'], false) } : {}),
       },
     };
   }
@@ -414,23 +426,40 @@ function buildPayload(positionals, flags) {
 
   if (domain === 'track') {
     const action = sub || flags.action || 'list';
+    let followUpPlan;
+    if (flags['plan-stdin'] || flags['plan-json']) {
+      const rawPlan = flags['plan-stdin'] ? readStdin() : String(flags['plan-json'] || '');
+      try {
+        followUpPlan = rawPlan.trim() ? JSON.parse(rawPlan) : null;
+      } catch {
+        throw new Error('track requires valid JSON for --plan-json or --plan-stdin');
+      }
+    }
     return {
       tool: 'track',
       args: {
         action,
         ...(flags.id ? { id: String(flags.id) } : {}),
+        ...(flags['expected-revision'] !== undefined ? { expectedRevision: Number(flags['expected-revision']) } : {}),
         ...(flags.key ? { idempotencyKey: String(flags.key) } : {}),
         ...(flags.kind ? { kind: String(flags.kind) } : {}),
+        ...(flags.endpoint ? { endpointKind: String(flags.endpoint) } : {}),
         ...((flags.content || flags.text || flags.title) ? { content: String(flags.content || flags.text || flags.title) } : {}),
         ...(flags['due-at'] ? { dueAt: String(flags['due-at']) } : {}),
         ...(flags['due-text'] ? { dueText: String(flags['due-text']) } : {}),
+        ...(flags['deadline-changed'] !== undefined ? { deadlineChanged: toBool(flags['deadline-changed'], false) } : {}),
         ...(flags['follow-up-at'] ? { followUpAt: String(flags['follow-up-at']) } : {}),
         ...(flags.quote ? { quote: String(flags.quote) } : {}),
         ...(flags.check ? { followUpInstruction: String(flags.check) } : {}),
+        ...(followUpPlan !== undefined ? { followUpPlan } : {}),
         ...(flags.notified ? { notifiedSummary: String(flags.notified) } : {}),
+        ...(flags['linked-reminder-id'] ? { linkedReminderId: String(flags['linked-reminder-id']) } : {}),
         ...(flags['source-ref'] ? { sourceRef: String(flags['source-ref']) } : {}),
         ...(flags.note ? { note: String(flags.note) } : {}),
         ...(flags['include-done'] !== undefined ? { includeDone: toBool(flags['include-done'], false) } : {}),
+        ...((flags['wake-id'] || process.env.DOT_CHIEF_WAKE_ID)
+          ? { wakeId: String(flags['wake-id'] || process.env.DOT_CHIEF_WAKE_ID).trim() }
+          : {}),
       },
     };
   }

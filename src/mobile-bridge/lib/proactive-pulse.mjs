@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { computeNextRunAt, normalizeRoutineTimeZone, refreshRoutineRuntimeFields } from './routines-engine.mjs';
+import { normalizeNotifyItemSpecs, validateStructuredProseOutput } from './context-proactivity-policy.mjs';
 import { readDeepSeekApiKey, stripForbiddenMarkdown, stripForbiddenTerms } from './router-llm.mjs';
 import {
   createPulseWatermarks, evaluateQuietGate, EVENT_SETTLE_MS, GOOGLE_PULSE_SOURCES,
@@ -218,6 +219,7 @@ const quickActions = {
 const proofHash = inputs => createHash('sha256').update(JSON.stringify(inputs)).digest('hex').slice(0, 32);
 export const followUpMessageId = items => 'pro-followup-' +
   proofHash(items.map(i => [i.scope, i.id, i.followUpAt, i.checkCount]).sort());
+const advisorMessageId = (scope, item) => 'pro-item-' + proofHash([scope, item.id, String(item.revision)]);
 const OUTREACH_DEDUP_WINDOW_MS = 12 * 60 * 60 * 1000;
 
 function normalizeOutreachText(value) {
@@ -259,6 +261,13 @@ export function extractOutreachSignatureKeys(message = {}) {
   const body = String(message.text ?? '').trim();
   const combined = `${title}\n${body}`;
   const hardKeys = new Set();
+  // Separately tracked promises may share a template. Bind similarity and persisted
+  // signatures to their identity so that a second promise cannot be silently consumed.
+  const tracking = normalizeNotifyItemSpecs(message.notifyItems).map(s => [s.id, s.expectedRevision]);
+  const itemKey = message.advisorItem ? advisorMessageId(scope, message.advisorItem) : null;
+  const trackKey = itemKey || (tracking.length ? proofHash(tracking.sort()) : null);
+  // Identity survives changes in phrasing, including short event-only messages on retry.
+  if (itemKey) hardKeys.add(itemKey);
   const normBody = normalizeOutreachText(body);
   if (normBody.length >= 16) {
     hardKeys.add(proofHash(['body', scope, normBody.slice(0, 240)]));
@@ -295,7 +304,8 @@ export function extractOutreachSignatureKeys(message = {}) {
     normTitle: normalizeOutreachText(title),
     bigrams: charBigrams(`${title} ${body.slice(0, 400)}`),
     mailUrls,
-    hardKeys: [...hardKeys],
+    trackKey,
+    hardKeys: [...hardKeys].map(key => trackKey ? proofHash([trackKey, key]) : key),
   };
 }
 
@@ -307,7 +317,7 @@ function resolveOutreachSig(msgOrSig) {
 export function isDuplicateOutreach(candidateMsg, existingMsgOrSig) {
   const cand = resolveOutreachSig(candidateMsg);
   const prev = resolveOutreachSig(existingMsgOrSig);
-  if (cand.scope !== prev.scope) return false;
+  if (cand.scope !== prev.scope || cand.trackKey !== prev.trackKey) return false;
   if (cand.hardKeys.some(k => prev.hardKeys.includes(k))) return true;
   if (cand.releaseKey && prev.releaseKey && cand.releaseKey !== prev.releaseKey) return false;
   const sim = diceSimilarity(cand.bigrams, prev.bigrams);
@@ -434,13 +444,21 @@ function classifierPrompt(events, { google, now, rules }) {
 }
 
 function parseProposal(response) {
+  let parsed = response;
   if (typeof response === 'string') {
     const body = response.trim();
     if (!body || body.length > 96_000) throw new Error('Proactive classification is missing');
-    return JSON.parse(body.startsWith('```') ? body.replace(/^```(?:json)?\s*|\s*```$/g, '') : body);
+    parsed = JSON.parse(body.startsWith('```') ? body.replace(/^```(?:json)?\s*|\s*```$/g, '') : body);
   }
-  if (!response || typeof response !== 'object') throw new Error('Proactive classification is missing');
-  return response;
+  if (!parsed || typeof parsed !== 'object') throw new Error('Proactive classification is missing');
+  if (parsed.state === 'Notify' || parsed.state === 'Prepare') {
+    const fields = ['title'];
+    if (parsed.draftMarkdown !== undefined && parsed.draftMarkdown !== null) fields.push('draftMarkdown');
+    if (parsed.prompt !== undefined && parsed.prompt !== null) fields.push('prompt');
+    const validProse = validateStructuredProseOutput(parsed, { proseFields: fields, minNonWhitespaceChars: 2 });
+    if (!validProse.ok) throw new Error(`Proactive output rejected (${validProse.code}): ${validProse.error}`);
+  }
+  return parsed;
 }
 
 function hardConflict(a, b, now) {
@@ -516,6 +534,7 @@ export function reminderDraftKey(item) {
 export function createStage4ProactivePulse({
   ledger = {}, readers = {}, readDraftReminders, classifyLocal, paidGemini, publishInsight, prebake, push, save,
   runLocalWake = null, runGoogleWake = null, readDueFollowUps = null, deliverProactiveMessage = null,
+  validateDeliveryItems = null, onProactiveMessageDelivered = null,
   decisionGate = null, onStageSuccess = null, onStageFailure = null,
   readSettings = () => null, readRules = () => [], lastChatActivity = () => null, clock = () => new Date(),
 } = {}) {
@@ -617,8 +636,8 @@ export function createStage4ProactivePulse({
     }
     if (deferredQueue.length >= MAX_DEFERRED_ITEMS) {
       // Accepted follow-ups have already spent their checks. Never evict one.
-      if (normalized.followUp) return false;
-      const replaceable = deferredQueue.findIndex(item => !item.followUp);
+      if (normalized.followUp || normalized.message?.advisorItem) return false;
+      const replaceable = deferredQueue.findIndex(item => !item.followUp && !item.message?.advisorItem);
       if (replaceable < 0) return false;
       deferredQueue.splice(replaceable, 1);
     }
@@ -659,7 +678,7 @@ export function createStage4ProactivePulse({
     return availability.every(Boolean);
   }
 
-  async function deliverChiefOutreach(delivery, settings, instant, events) {
+  async function deliverChiefOutreach(delivery, settings, instant, events, { fromDeferredDrain = false } = {}) {
     const current = normalizeProactiveSettings(readSettings());
     if (current.cadence === 'off') return false;
     if (delivery.readerSources?.length && !await canDeliver(delivery.readerSources)) return false;
@@ -668,9 +687,32 @@ export function createStage4ProactivePulse({
     if (delivery.message && isAlreadyDeliveredOutreach(delivery.message, nowMs)) {
       return true;
     }
+    // Last-millisecond pre-delivery recheck: if all linked Tracking Items were closed,
+    // retracted, or mutated past expectedRevision while waiting in quiet_hours / chat_active,
+    // drop the stale reminder immediately without disturbing the owner.
+    const stale = async () => {
+      if (!delivery.message?.notifyItems?.length || typeof validateDeliveryItems !== 'function') return false;
+      const check = await validateDeliveryItems({
+        notifyItems: delivery.message.notifyItems,
+        privacyScope: delivery.message.privacyScope || 'local',
+        wakeId: fromDeferredDrain ? null : (delivery.runId || null),
+      });
+      if (check && check.ok === false) {
+        events.push({ kind: 'suppressed_stale_tracking', conflicts: check.conflicts || [] });
+        return true;
+      }
+      return false;
+    };
     const isQuiet = !delivery.urgent && pulseIsQuiet(nowInstant, current.quietHours);
     if (isQuiet || chatActive(nowInstant)) {
+      if (await stale()) return true;
       const deliverAt = isQuiet ? nextQuietEndMs(nowInstant, current.quietHours) : null;
+      if (fromDeferredDrain) {
+        // A conversation may start while an earlier item is being delivered.
+        // Keep this very entry queued instead of de-duping it against itself.
+        if (deliverAt) delivery.deliverAt = deliverAt;
+        return false;
+      }
       if (queueDeferred(delivery, nowMs, { deliverAt, reason: isQuiet ? 'quiet_hours' : 'chat_active' })) {
         await save?.();
         return true;
@@ -678,19 +720,50 @@ export function createStage4ProactivePulse({
       return false;
     }
     if (typeof deliverProactiveMessage === 'function') {
-      const allowStrongPush = Boolean(delivery.strong) && ledger.daily.pushes < Math.min(settings.dailyPushCap, current.dailyPushCap);
+      // APNs collapses local or Google alerts by scope. Reserve one interrupt
+      // for the highest priority eligible decision, not one per stored card.
+      const pushKey = delivery.message.advisorItem && delivery.runId
+        ? proofHash(['advisor-push', delivery.message.privacyScope, delivery.runId]) : null;
+      const allowStrongPush = Boolean(delivery.strong) &&
+        (!pushKey || !Object.hasOwn(ledger.daily.seen, pushKey)) &&
+        ledger.daily.pushes < Math.min(settings.dailyPushCap, current.dailyPushCap);
+      const refund = async () => {
+        if (!allowStrongPush) return;
+        ledger.daily.pushes--;
+        if (pushKey) delete ledger.daily.seen[pushKey];
+        await save?.();
+      };
       if (allowStrongPush) {
         ledger.daily.pushes++;
+        if (pushKey) ledger.daily.seen[pushKey] = 'Reserved';
         await save?.();
+      }
+      if (await stale()) {
+        await refund();
+        return true;
       }
       const res = await deliverProactiveMessage({
         ...delivery.message,
-        ...(delivery.runId ? { runId: delivery.runId } : {}),
+        ...(delivery.message.notifyItems?.length || delivery.message.advisorItem ? { allowRecentDuplicate: true } : {}),
+        // Keep the original wake ID for tracking checks, but give each result its
+        // own send-once key so the store cannot alias two replies to one message.
+        ...(delivery.message.advisorItem ? { runId: delivery.message.id }
+          : delivery.runId ? { runId: delivery.runId } : {}),
         strongPush: allowStrongPush,
         urgent: Boolean(delivery.urgent),
         now: nowInstant,
       });
+      if (delivery.message.advisorItem && (res?.ok !== true || res.deduplicated)) await refund();
       if (res?.ok !== true) return false;
+      if (delivery.message?.notifyItems?.length && typeof onProactiveMessageDelivered === 'function') {
+        await onProactiveMessageDelivered({
+          notifyItems: delivery.message.notifyItems,
+          messageId: res.messageId || delivery.message.id,
+          privacyScope: delivery.message.privacyScope || 'local',
+          wakeId: delivery.runId || null,
+          now: nowInstant,
+        });
+      }
       recordDeliveredOutreach(delivery.message, nowMs);
       await save?.();
       events.push({ kind: 'chief_outreach', id: res.messageId || delivery.message?.id || 'msg' });
@@ -791,50 +864,95 @@ export function createStage4ProactivePulse({
       return false;
     }
 
-    const settle = async () => {
-      outcome.settleFollowUps?.();
-      onStageSuccess?.(google ? 'google_chief' : 'local_chief', now);
-      for (const row of changed) ledger.daily.seen[row.key] = 'Evaluated';
-      if (groups.length) watermarks.settle(groups);
-      await save?.();
-      return true;
-    };
-    if (outcome.action !== 'notify') return settle();
-    if (!outcome.text) return false;
+    const itemized = Array.isArray(outcome.items);
+    const privacyScope = google ? 'google_isolated' : 'local';
+    const dueById = new Map(dueFollowUps.map(row => [row.id, row]));
+    const dispatch = async result => {
+      const item = itemized ? result?.advisorItem : null;
+      const due = item && dueById.get(item.id);
+      const revision = Number(item?.revision);
+      let notifyItems = result?.notifyItems;
+      if (itemized) {
+        if (!item?.id || !Number.isSafeInteger(revision) || revision < 1 ||
+            (result.privacyScope && result.privacyScope !== privacyScope) ||
+            (outcome.privacyScope && outcome.privacyScope !== privacyScope) ||
+            (due?.scope && due.scope !== privacyScope)) return false;
+        const specs = normalizeNotifyItemSpecs(notifyItems);
+        const spec = specs[0];
+        if (notifyItems?.length && (specs.length !== 1 || spec.id !== item.id || spec.invalidRevision ||
+            (spec.expectedRevision != null && spec.expectedRevision !== revision))) return false;
+        // When the model omits a reference to a due item, still re-check its
+        // revision on send, including deferred delivery after a restart.
+        notifyItems = spec || due ? [{
+          id: item.id, expectedRevision: revision,
+          closeOnDelivery: spec?.closeOnDelivery === true ||
+            (item.disposition === 'reminder' && due?.endpointKind === 'reminder' && due.revision === revision),
+        }] : [];
+      }
+      if (result.action === 'silent') return true;
+      if (result.action !== 'notify' || !result.text) return false;
 
-    const readerSources = [...new Set(rows.map(row => row.readerSource).filter(Boolean))];
-    const activeQuiet = normalizeProactiveSettings(readSettings()).quietHours;
-    const quietGate = evaluateQuietGate(rows, {
-      now: instant(),
-      quietHours: activeQuiet,
-      explicitUrgent: Boolean(outcome.urgent) || isHardConflict(rows, now, true),
-    });
-    const urgent = quietGate.urgent;
-    const accepted = await deliverChiefOutreach({
-      readerSources,
-      followUp: dueFollowUps.length > 0,
-      urgent,
-      ...(outcome.wakeId ? { runId: outcome.wakeId } : {}),
-      ...(quietGate.gated ? { deliverAt: quietGate.deliverAt, reason: 'quiet_hours' } : {}),
-      strong: outcome.strong !== false,
-      message: {
-        id: dueFollowUps.length && !rows.length
-          ? followUpMessageId(dueFollowUps)
-          : 'pro-' + proofHash([google ? 'google' : 'local', outcome.title || '', outcome.text.slice(0, 120), now.toISOString()]),
-        title: outcome.title || (google ? '参谋邮件与日程新报' : '参谋新报'),
-        text: outcome.text,
-        surface: outcome.surface === 'whisper' ? 'whisper' : 'card',
-        quickReplies: Array.isArray(outcome.quickReplies) ? outcome.quickReplies : [],
-        widgets: Array.isArray(outcome.widgets) ? outcome.widgets : undefined,
-        briefCard: outcome.briefCard ?? undefined,
-        privacyScope: outcome.privacyScope || (google ? 'google_isolated' : 'local'),
-        insightPayload: outcome.insightPayload ?? null,
-      },
-    }, settings, instant, events);
-    if (accepted) return settle();
-    if (groups.length) watermarks.retry(groups, now);
-    onStageFailure?.(google ? 'google_chief' : 'local_chief', 'chief_delivery_failed', now);
-    return false;
+      // A sibling's calendar conflict must not bypass quiet hours for the rest.
+      const evidence = item ? rows.filter(row => row.key === result.sourceEventKey || row.key === item.id) : rows;
+      const decision = !item || item.disposition === 'decision';
+      const quietGate = evaluateQuietGate(decision ? evidence : [], {
+        now: instant(),
+        quietHours: normalizeProactiveSettings(readSettings()).quietHours,
+        explicitUrgent: decision && (Boolean(result.urgent) || isHardConflict(evidence, now, true)),
+      });
+      const id = item ? advisorMessageId(privacyScope, item)
+        : dueFollowUps.length && !rows.length ? followUpMessageId(dueFollowUps)
+        : 'pro-' + proofHash([google ? 'google' : 'local', result.title || '', result.text.slice(0, 120), now.toISOString()]);
+      return deliverChiefOutreach({
+        readerSources: readingSources,
+        followUp: item ? Boolean(notifyItems.length) : dueFollowUps.length > 0,
+        urgent: quietGate.urgent,
+        ...(outcome.wakeId ? { runId: outcome.wakeId } : {}),
+        ...(quietGate.gated ? { deliverAt: quietGate.deliverAt, reason: 'quiet_hours' } : {}),
+        strong: decision && result.strong !== false,
+        message: {
+          id,
+          ...(item ? { advisorItem: { ...item, revision: String(revision) } } : {}),
+          title: result.title || (google ? '参谋邮件与日程新报' : '参谋新报'),
+          text: result.text,
+          surface: result.surface === 'whisper' ? 'whisper' : 'card',
+          quickReplies: Array.isArray(result.quickReplies) ? result.quickReplies : [],
+          widgets: Array.isArray(result.widgets) ? result.widgets : undefined,
+          briefCard: result.briefCard ?? undefined,
+          privacyScope: item ? privacyScope : (result.privacyScope || privacyScope),
+          insightPayload: result.insightPayload ?? null,
+          ...(Array.isArray(notifyItems) && notifyItems.length ? { notifyItems } : {}),
+        },
+      }, settings, instant, events);
+    };
+
+    const highDecision = row => row?.advisorItem?.disposition === 'decision' && row.advisorItem.priority === 'high';
+    const results = itemized ? [...outcome.items].sort((a, b) => Number(highDecision(b)) - Number(highDecision(a))) : [outcome];
+    let failed = false;
+    for (const result of results) {
+      try {
+        if (await dispatch(result)) {
+          await result.settleFollowUps?.();
+        } else {
+          failed = true;
+        }
+      } catch (error) {
+        if (!itemized) throw error;
+        // The failed item's lease or source cursor remains retryable. Already
+        // accepted items have stable IDs, so retrying does not resend siblings.
+        failed = true;
+      }
+    }
+    if (failed) {
+      if (groups.length) watermarks.retry(groups, now);
+      onStageFailure?.(google ? 'google_chief' : 'local_chief', 'chief_delivery_failed', now);
+      return false;
+    }
+    onStageSuccess?.(google ? 'google_chief' : 'local_chief', now);
+    for (const row of changed) ledger.daily.seen[row.key] = 'Evaluated';
+    if (groups.length) watermarks.settle(groups);
+    await save?.();
+    return true;
   }
 
   async function evaluate(groups, { google, modelAvailable, settings, instant, now, events, shouldYield }) {
@@ -1078,8 +1196,16 @@ export function createStage4ProactivePulse({
         for (const next of dueItems) {
           // Keep a queued card durable through the write. Revoked sources are dropped.
           if (next.message && (!next.readerSources?.length || await canDeliver(next.readerSources))) {
-            if (!await deliverChiefOutreach(next, settings, instant, events)) {
-              next.deliverAt = drainNowMs + 15 * 60_000;
+            let sent;
+            try {
+              sent = await deliverChiefOutreach(next, settings, instant, events, { fromDeferredDrain: true });
+            } catch (error) {
+              if (!next.message.advisorItem) throw error;
+              onStageFailure?.(next.message.privacyScope === 'google_isolated' ? 'google_chief' : 'local_chief',
+                'chief_delivery_failed', drainNow);
+            }
+            if (!sent) {
+              if (!chatActive(instant())) next.deliverAt = Math.max(next.deliverAt || 0, drainNowMs + 15 * 60_000);
               continue;
             }
           }
@@ -1167,10 +1293,37 @@ export function createStage4ProactivePulse({
     return { triggered: events.length, events, pending: watermarks.pendingIn(sources) || deferredQueue.length > 0 };
   }
 
+  function retractDeferredByTrackingIds(retractedIds = [], removedDeliveries = null) {
+    if (!Array.isArray(retractedIds) || retractedIds.length === 0 || deferredQueue.length === 0) return 0;
+    const idSet = new Set(retractedIds.filter(Boolean));
+    if (idSet.size === 0) return 0;
+    let removed = 0;
+    for (let i = deferredQueue.length - 1; i >= 0; i -= 1) {
+      if (deferredQueue[i]?.message?.privacyScope === 'google_isolated') continue;
+      const specs = normalizeNotifyItemSpecs(deferredQueue[i]?.message?.notifyItems);
+      if (!specs.length) continue;
+      const remaining = specs.filter(spec => !idSet.has(spec.id));
+      if (remaining.length === 0) {
+        removedDeliveries?.push(deferredQueue[i]);
+        deferredQueue.splice(i, 1);
+        removed += 1;
+      } else if (remaining.length !== specs.length) {
+        deferredQueue[i].message.notifyItems = remaining;
+      }
+    }
+    if (removed > 0) syncDeferredLedger();
+    return removed;
+  }
+
   return {
     tick(options) {
       if (!inFlight) inFlight = run(options).finally(() => { inFlight = null; });
       return inFlight;
+    },
+    retractDeferredByTrackingIds,
+    restoreDeferred(item) {
+      if (!item?.message?.notifyItems?.length || item.message.privacyScope === 'google_isolated') return false;
+      return queueDeferred(item);
     },
   };
 }

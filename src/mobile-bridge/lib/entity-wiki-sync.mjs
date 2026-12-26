@@ -13,6 +13,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { computeContentHash, hashPrefix, MAX_LIST_ITEMS } from './entity-dossier-wiki.mjs';
+import { classifyAttributionAuthority } from './context-proactivity-policy.mjs';
 import { isNonRetryableConsolidationError, normalizeCalendarDate, sliceUnicodeSafe } from './text-hygiene.mjs';
 
 const FIXTURE_ROOT_RE = /\/output\/[^/]*fixtures\//i;
@@ -254,10 +255,12 @@ export function syncEntityWikiFromLocalState({
     const openCandidates = related
       .filter((d) => !d.archived && ['wait', 'stuck', 'run'].includes(d.status))
       .map((d) => `${squash(d.title, 140)}（${d.statusLabel || d.status}）[[ref:${safeRefId('dos', d.id)}]]`);
-    for (const h of relatedHandoffs.filter((h) => ['blocked', 'error', 'waiting'].includes(h.status))) {
+    for (const h of relatedHandoffs.filter((h) => ['blocked', 'error', 'waiting', 'proposed', 'in_review', 'waiting_approval'].includes(h.status) || classifyAttributionAuthority(h).isProposal)) {
       const hRef = safeRefId('hoff', h.id || `${slug}-${isoDay(h.ts, now)}`);
+      const attr = classifyAttributionAuthority(h);
       sources[hRef] = `${h.agent || 'agent'} 跨端交接 (${isoDay(h.ts, now)})`;
-      openCandidates.push(`[${h.agent || 'agent'}/${h.status}] ${squash(h.summary, 160)} [[ref:${hRef}]]`);
+      const prefix = attr.isProposal ? attr.badgePrefix : `[${h.agent || 'agent'}/${h.status}] `;
+      openCandidates.push(`${prefix}${squash(h.summary, 150)} [[ref:${hRef}]]`);
     }
 
     const factCandidates = related
@@ -265,8 +268,12 @@ export function syncEntityWikiFromLocalState({
       .map((d) => `近期会话：${squash(d.title, 120)}（更新于 ${isoDay(d.updatedAt, now)}）[[ref:${safeRefId('dos', d.id)}]]`);
     for (const h of relatedHandoffs.slice(0, 4)) {
       const hRef = safeRefId('hoff', h.id || `${slug}-${isoDay(h.ts, now)}`);
+      const attr = classifyAttributionAuthority(h);
       sources[hRef] = `${h.agent || 'agent'} 跨端交接 (${isoDay(h.ts, now)})`;
-      factCandidates.push(`[${h.agent || 'agent'} · ${isoDay(h.ts, now)}] ${squash(h.summary, 160)} [[ref:${hRef}]]`);
+      const prefix = attr.isProposal
+        ? `[待拍板候选 · ${h.agent || 'agent'} · ${isoDay(h.ts, now)}] `
+        : `[${h.agent || 'agent'} · ${isoDay(h.ts, now)}] `;
+      factCandidates.push(`${prefix}${squash(h.summary, 150)} [[ref:${hRef}]]`);
     }
     for (const wp of relatedProgress.slice(0, 2)) {
       const pRef = safeRefId('prog', `${slug}-${isoDay(wp.updatedAt, now)}`);
@@ -318,9 +325,13 @@ export function syncEntityWikiFromLocalState({
       }
     }
 
-    const decisionCandidates = checklist
-      .filter((s) => s && s.checked)
-      .map((s) => `已完成：${squash(s.text, 200)} [[ref:${refId}]]`);
+    const isUnadoptedPrebakeOrProposal = dossier.origin === 'proactive_prebake'
+      || (!dossier.archived && classifyAttributionAuthority(dossier).isProposal && dossier.ownerConfirmed !== true && dossier.status === 'wait');
+    const decisionCandidates = isUnadoptedPrebakeOrProposal
+      ? []
+      : checklist
+          .filter((s) => s && s.checked)
+          .map((s) => `已完成：${squash(s.text, 200)} [[ref:${refId}]]`);
     if (dossier.archived && decisionCandidates.length === 0) {
       decisionCandidates.push(`会话已归档办妥（${day}）[[ref:${refId}]]`);
     }

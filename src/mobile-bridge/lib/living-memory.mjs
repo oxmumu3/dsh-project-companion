@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { classifyAttributionAuthority } from './context-proactivity-policy.mjs';
 import { count, isoDate, record, storageError } from './dsh-storage.mjs';
 import { detectCrossScriptDrift, isValidCalendarDate, sliceUnicodeSafe } from './text-hygiene.mjs';
 
@@ -272,16 +273,23 @@ export function runNightlyDreaming({ memory, observations = [], handoffs = [], w
     if (!topic || !summary) continue;
     const ts = isoDate(h.ts ?? h.updatedAt) ?? endedAt;
     const key = topic.normalize('NFKC').trim().toLowerCase();
+    const attr = classifyAttributionAuthority(h);
     const prev = focusUpdates.get(key);
-    if (prev && Date.parse(prev.ts) > Date.parse(ts)) continue;
-    const text = sliceUnicodeSafe(`${topic}：${summary}`, TEXT_LENGTH);
+    // Never let an unconfirmed agent proposal overwrite an owner-confirmed update on the same topic
+    if (prev && prev.isProposal === false && attr.isProposal === true) continue;
+    if (prev && prev.isProposal === attr.isProposal && Date.parse(prev.ts) > Date.parse(ts)) continue;
+    const text = sliceUnicodeSafe(`${attr.badgePrefix}${topic}：${summary}`, TEXT_LENGTH);
     const quote = sliceUnicodeSafe(summary, QUOTE_LENGTH);
     const quoteSource = sliceUnicodeSafe(String(h.id || `handoff:${topic}`), SOURCE_LENGTH);
     focusUpdates.set(key, {
       topic,
       ts,
+      isProposal: attr.isProposal,
       text,
-      provenance: sliceUnicodeSafe(`来自 ${h.agent || 'agent'} 跨端交接`, TEXT_LENGTH),
+      provenance: sliceUnicodeSafe(
+        attr.isProposal ? `来自 ${h.agent || 'agent'} 待拍板候选提案` : `来自 ${h.agent || 'agent'} 跨端交接`,
+        TEXT_LENGTH,
+      ),
       quote,
       quoteSource,
       sourceText: `${h.title || ''}\n${summary}`,
@@ -298,11 +306,13 @@ export function runNightlyDreaming({ memory, observations = [], handoffs = [], w
     const ts = isoDate(wp.updatedAt) ?? endedAt;
     const key = topic.normalize('NFKC').trim().toLowerCase();
     const prev = focusUpdates.get(key);
-    // Same-day cross-agent handoff is more specific than generic workspace progress.md
-    if (prev && (Date.parse(prev.ts) >= Date.parse(ts) || Date.parse(ts) - Date.parse(prev.ts) < DAY_MS)) continue;
+    // Same-day owner-confirmed handoff is more specific than generic workspace progress.md,
+    // EXCEPT when the handoff was merely an unconfirmed agent proposal!
+    if (prev && prev.isProposal !== true && (Date.parse(prev.ts) >= Date.parse(ts) || Date.parse(ts) - Date.parse(prev.ts) < DAY_MS)) continue;
     focusUpdates.set(key, {
       topic,
       ts,
+      isProposal: false,
       text: sliceUnicodeSafe(text, TEXT_LENGTH),
       provenance: sliceUnicodeSafe(String(wp.provenance || `来自工作区 ${topic}`), TEXT_LENGTH),
       quote: sliceUnicodeSafe(quote, QUOTE_LENGTH),
@@ -314,6 +324,10 @@ export function runNightlyDreaming({ memory, observations = [], handoffs = [], w
   for (const upd of focusUpdates.values()) {
     const focusId = stableId('focus', upd.topic.normalize('NFKC').trim().toLowerCase());
     const existing = next.items.find(item => item.id === focusId);
+    // Protect manual/chat owner-confirmed focus memories from being overwritten by unconfirmed agent proposals
+    if (existing && upd.isProposal === true && ['manual', 'chat'].includes(existing.sourceKind) && !existing.text.startsWith('[待拍板候选')) {
+      continue;
+    }
     if (existing && Date.parse(existing.updatedAt) >= Date.parse(upd.ts) && existing.text === upd.text) continue;
     try {
       const result = updateStage4Memory(next, {
