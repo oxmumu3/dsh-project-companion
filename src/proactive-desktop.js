@@ -230,12 +230,13 @@ export function createProactiveDesktop({
     const candidates = access.grants.filter(grant => roots.has(grant.root));
     const grant = candidates.find(row => row.label === proposal.workspace) ?? (candidates.length === 1 ? candidates[0] : null);
     const controller = ctx.get('sessionController', false);
-    const markdown = typeof proposal.markdown === 'string' && proposal.markdown.trim() ? proposal.markdown : null;
+    const markdown = typeof proposal.markdown === 'string' && [...proposal.markdown.replace(/\s+/gu, '')].length >= 2 ? proposal.markdown : null;
     if (!grant || !markdown || typeof controller?.create !== 'function' || !await canRun() ||
       (await authorizeEvents(evidence)).length !== evidence.length) return null;
     await workspaceAccess.assertCurrent(access);
     signal?.throwIfAborted();
-    const title = typeof proposal.title === 'string' ? proposal.title.trim().slice(0, 200) : '参谋预办';
+    const rawTitle = typeof proposal.title === 'string' ? proposal.title.trim().slice(0, 200) : '';
+    const title = [...rawTitle.replace(/\s+/gu, '')].length >= 2 ? rawTitle : '参谋预办';
     const created = await controller.create({sessionId: id, cwd: grant.root, agentPreset: 'standard', title});
     if (created?.sessionId !== id) return null;
     try {

@@ -256,6 +256,19 @@ function sanitizePortableMessage(raw) {
     ...(typeof raw.source === 'string' ? { source: sanitizeCrossAgentText(raw.source, '', 48) } : {}),
     ...(typeof raw.tier === 'string' ? { tier: raw.tier.slice(0, 24) } : {}),
     ...(raw.proactive === true ? { proactive: true } : {}),
+    ...(typeof raw.replyToMessageId === 'string' ? {replyToMessageId:raw.replyToMessageId.slice(0,120)} : {}),
+    ...(raw.advisorItem?.id && raw.proactive && ['decision','brief','progress','reminder','resolved'].includes(raw.advisorItem.disposition) ? {
+      advisorItem: {
+        id: sanitizeCrossAgentText(raw.advisorItem.id, '', 120),
+        revision: String(raw.advisorItem.revision).slice(0,16),
+        disposition: raw.advisorItem.disposition,
+        priority: raw.advisorItem.priority === 'high' ? 'high' : 'normal',
+        summary: sanitizeCrossAgentText(raw.advisorItem.summary, '',240),
+      },
+      ...(Array.isArray(raw.quickReplies) && raw.advisorItem.disposition==='decision' ? {
+        quickReplies:raw.quickReplies.slice(0,3).map(q=>sanitizeCrossAgentText(q,'',48)).filter(Boolean),
+      } : {}),
+    } : {}),
     ...(typeof raw.proactiveTitle === 'string' ? { proactiveTitle: sanitizeCrossAgentText(raw.proactiveTitle, '', 80) } : {}),
     ...(raw.proactiveSurface === 'whisper' || raw.proactiveSurface === 'card' ? { proactiveSurface: raw.proactiveSurface } : {}),
     ...(typeof raw.unread === 'boolean' ? { unread: raw.unread } : {}),
@@ -272,7 +285,7 @@ function sanitizePortableReminder(raw) {
     id,
     text,
     timeLabel: sanitizeCrossAgentText(raw.timeLabel || '随时', '随时', 48),
-    ...(Number.isFinite(Number(raw.dueTimestamp)) ? { dueTimestamp: Number(raw.dueTimestamp) } : {}),
+    dueTimestamp: Number(raw.dueTimestamp) > 0 && Number(raw.dueTimestamp) <= 8.64e15 ? Number(raw.dueTimestamp) : null,
     done: Boolean(raw.done),
     sourceLabel: sanitizeCrossAgentText(raw.sourceLabel || '提醒', '提醒', 32),
     createdAt: typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : new Date().toISOString(),
@@ -357,7 +370,10 @@ function sanitizePortableTrackingItem(raw) {
     content,
     status: raw.status === 'done' ? 'done' : 'open',
     ...(typeof raw.dueAt === 'string' ? { dueAt: raw.dueAt } : {}),
-    ...(typeof raw.followUpAt === 'string' ? { followUpAt: raw.followUpAt } : {}),
+    ...(typeof raw.followUpAt === 'string' || raw.followUpAt === null ? { followUpAt: raw.followUpAt } : {}),
+    ...(['reminder','check_in','outcome'].includes(raw.endpointKind) ? { endpointKind: raw.endpointKind } : {}),
+    ...(typeof raw.linkedReminderId === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(raw.linkedReminderId) ? { linkedReminderId: raw.linkedReminderId } : {}),
+    ...(typeof raw.receiptMessageId === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(raw.receiptMessageId) ? { receiptMessageId: raw.receiptMessageId } : {}),
     ...(typeof raw.followUpInstruction === 'string' ? { followUpInstruction: sanitizeCrossAgentText(raw.followUpInstruction, '', 200) } : {}),
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : new Date().toISOString(),
   };
@@ -855,7 +871,7 @@ export function createPeerMesh({
     const primaryPeers = state.peers.filter((p) => p.preferPeerForWorkstation !== false);
     const targetPeers = primaryPeers.length > 0 ? primaryPeers : state.peers;
     const anyOfflineOrUnacked = targetPeers.some(
-      (p) => !p.online || (Number(p.ackedDeltaSeq || 0) < state.standbyDeltaSeq),
+      (p) => !isPeerLeaseFresh(p) || (Number(p.ackedDeltaSeq || 0) < state.standbyDeltaSeq),
     );
     if (!anyOfflineOrUnacked) return null;
     if (containsGoogleIsolated(payload)) return null;
