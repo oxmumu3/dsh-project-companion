@@ -163,6 +163,7 @@ const REMOTE_MOBILE_EXACT_ROUTES = Object.freeze({
     '/api/widgets/act',
     '/api/routines',
     '/api/proactive/tick',
+    '/api/review/retry',
     '/api/proactive/settings',
     '/api/proactive/insight',
     '/api/proactive/dream',
@@ -543,6 +544,8 @@ export function createDotMobileServer({
     return safeTimingEqualString(candidate.toLowerCase(), ensureLatestConfig().bearerToken.toLowerCase());
   };
 
+  // Aggregate only. Do not retain identifiers, headers, query strings or payloads.
+  const remoteSync = { bootstrap: 0, events: 0, library: 0, device: 0, sessions: 0 };
   const server = http.createServer(async (req, res) => {
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
@@ -831,6 +834,18 @@ export function createDotMobileServer({
       if (!isAuthorized(req, urlObj)) {
         sendJson(res, 401, { ok: false, code: 'unauthorized', error: '凭证已失效，请在「连接」页重新配对电脑' });
         return;
+      }
+
+      if (isStrictLoopbackRequest(req) && req.method === 'GET' && pathname === '/api/diagnostics/mobile-sync') {
+        sendJson(res, 200, { ...remoteSync, streams: sseClients.size }, req);
+        return;
+      }
+      if (!isStrictLoopbackRequest(req)) {
+        if (pathname === '/api/bootstrap') remoteSync.bootstrap++;
+        if (pathname === '/api/events') remoteSync.events++;
+        if (pathname === '/api/library') remoteSync.library++;
+        if (pathname.startsWith('/api/device')) remoteSync.device++;
+        if (pathname === '/api/sessions') remoteSync.sessions++;
       }
 
       // Stage 31: Opt-in Always-On AC Host Power Guard Settings
@@ -1630,6 +1645,12 @@ export function createDotMobileServer({
         const body = await readJsonBody(req);
         const out = await store.manageRoutine(body || {});
         sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/review/retry') {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, await store.retryReviewSource(body?.sourceId));
         return;
       }
 

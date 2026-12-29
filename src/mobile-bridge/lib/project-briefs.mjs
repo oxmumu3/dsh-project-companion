@@ -4,7 +4,7 @@ const list = x => Array.isArray(x) ? x : [];
 const ms = x => Date.parse(x || '') || 0;
 const key = x => String(x || '').trim().normalize('NFC').toLowerCase();
 const safe = x => x && !/google_isolated|dot-butler-/iu.test([
-  x.privacyScope, x.scope, x.id, x.source, x.provenance, x.workspace, x.workspaceTitle, x.key, x.title, x.sessionId,
+  x.privacyScope, x.scope, x.id, x.source, x.provenance, x.workspace, x.workspaceId, x.workspaceTitle, x.key, x.title, x.sessionId,
 ].join(' '));
 export function clean(value, limit = 150) {
   if (typeof value !== 'string' || /(?:file|https?):\/\/|(?:~|\/Users|\/home|\/Volumes|\/private)\/|[a-z]:\\/iu.test(value)) return '';
@@ -29,20 +29,67 @@ export function projectWindow(rows, limit, label) {
   return rows.filter((_, index) => keep.has(index));
 }
 
+// A title can be reused on two computers, or by two grants on one computer.
+// Qualify only collisions. Older senders without a grant ID stay unassigned
+// when more than one project on that computer could own the record.
+export function peerProjectLabels(peers, local = []) {
+  const owners = new Map(), names = new Map(), grants = new Map();
+  function claim(title, owner) {
+    const k = key(title);
+    if (!k) return;
+    if (!owners.has(k)) owners.set(k, new Set());
+    owners.get(k).add(owner);
+  }
+  for (const w of list(local)) claim(w.title || w.label, null);
+  for (const peer of list(peers)) {
+    const name = clean(peer.label || peer.deviceName, 40) || '协同电脑';
+    names.set(name, (names.get(name) || 0) + 1);
+    const snap = peer.cachedSnapshot || {}, ids = new Map();
+    grants.set(peer, { name, ids });
+    for (const w of list(snap.workspaces).filter(safe)) {
+      const k = key(w.title);
+      if (!ids.has(k)) ids.set(k, new Set());
+      if (w.id) ids.get(k).add(w.id);
+      claim(w.title, peer);
+    }
+  }
+  return (peer, title, id) => {
+    const k = key(title), entry = grants.get(peer);
+    if (!entry || !k) return title;
+    let label = title;
+    if (owners.get(k)?.size > 1) {
+      label += ' · ' + entry.name;
+      if (names.get(entry.name) > 1) label += ' ' + (peers.indexOf(peer) + 1);
+    }
+    const ids = entry.ids.get(k);
+    if (ids?.size > 1) {
+      label += ids.has(id) ? ' · ' + ([...ids].sort().indexOf(id) + 1) : ' · 归属待核对';
+    }
+    return label;
+  };
+}
+
 // Read only sanitized mirrored data. Never copy instructions, file bodies or grants into the index.
-export function projectBriefs(snapshot = {}) {
+export function projectBriefs(snapshot = {}, labelFor = null) {
+  const peer = { cachedSnapshot: snapshot };
+  const format = labelFor ? null : peerProjectLabels([peer]);
+  const label = (title, id) => {
+    const name = clean(title, 60);
+    if (!name) return '';
+    return labelFor ? labelFor(name, id) : format(peer, name, id);
+  };
   const groups = new Map();
   // The peer lists its current workspaces. Stale wiki pages and ambiguous names cannot add projects.
   for (const w of list(snapshot.workspaces).slice(0, 128)) {
     if (!safe(w)) continue;
-    const title = clean(w.title, 60), k = key(title);
+    const title = label(w.title, w.id), k = key(title);
     if (!k) continue;
     groups.set(k, groups.has(k) ? null : { title, records: [], open: '', decision: '', fact: '', wiki: '' });
   }
-  const group = title => groups.get(key(clean(title, 60)));
+  const group = (title, id) => groups.get(key(label(title, id)));
   function add(x, type, title, at) {
     if (!safe(x) || x.archived || x.kind === 'wiki') return;
-    const g = group(title);
+    const g = group(title, x.workspaceId);
     if (!g) return;
     const heading = clean(x.title, 65);
     const note = clean(x.summary);
@@ -56,13 +103,13 @@ export function projectBriefs(snapshot = {}) {
   for (const x of list(snapshot.recentOutputs)) add(x, '成品', x?.workspaceTitle || x?.workspace, x?.updatedAt);
   for (const page of list(snapshot.portableContext?.entityWikiPages)) {
     if (!safe(page) || page.type !== 'project') continue;
-    const g = group(page.title);
+    const g = group(page.title, page.workspaceId);
     if (!g) continue;
     g.fact = latestText(page.facts);
     g.decision = latestText(page.decisions);
     g.open = latestText(page.openItems);
     const summary = clean(page.summary);
-    g.wiki = generic(summary) || key(summary) === key(g.title) ? '' : summary;
+    g.wiki = generic(summary) || key(summary) === key(page.title) ? '' : summary;
     g.wikiDate = ms(page.updatedAt);
   }
   return [...groups.values()].filter(Boolean).map(g => {
@@ -76,7 +123,7 @@ export function projectBriefs(snapshot = {}) {
   });
 }
 
-export function mergeBriefs(streams, briefs, local) {
+export function mergeBriefs(streams, briefs, local = []) {
   if (!briefs?.length) return streams;
   const known = new Map(local.map(w => [key(w.label), null]));
   for (const b of briefs) {

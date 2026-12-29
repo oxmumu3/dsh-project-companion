@@ -1,3 +1,4 @@
+import { canRestoreDecision, followThrough } from './review-receipts.mjs';
 import { mergeBriefs, projectWindow } from './project-briefs.mjs';
 import crypto, { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -34,6 +35,7 @@ import {
   refreshRoutineRuntimeFields,
 } from './routines-engine.mjs';
 import { stripForbiddenMarkdown, stripForbiddenTerms } from './router-llm.mjs';
+import { changedPreparationSources, preparationId, prepareForOwner } from './preparation.mjs';
 import { EntityDossierWiki, EntityWikiValidationError } from './entity-dossier-wiki.mjs';
 import { syncEntityWikiFromLocalState } from './entity-wiki-sync.mjs';
 import { FlashbackEngine, renderFlashbackHint } from './flashback-engine.mjs';
@@ -151,7 +153,7 @@ export function buildButlerStaticGuide(ctl) {
     `- ${ctl} wiki list [--type <project|contact|client|topic|session>] | get --key <type/slug> | timeline --key <type/slug> | history --key <type/slug> | upsert --json-stdin`,
     `- ${ctl} verify-brief --json-stdin（高严谨账单/税率/政策调研结论机械校验引文、数学复算、分歧对照与未核实项）`,
     `- ${ctl} worker status [--session-id <id>] | steer --session-id <id> --instruction "<改向指令>"（不打断查看后台进度或一键改向）`,
-    `- ${ctl} track list [--include-done true] | upsert --kind <todo|question|meeting|watch> --content "<内容>" [--key <去重键>] [--due-at <ISO>] [--id <id>] [--follow-up-at <ISO>] [--check "<复查指令>"] [--quote "<用户明确改期的原话>"] | done --id <id>`,
+    `- ${ctl} track list [--id <id>] [--include-done true] | upsert --kind <todo|question|meeting|watch> --content "<内容>" [--key <去重键>] [--due-at <ISO>] [--id <id>] [--follow-up-at <ISO>] [--check "<复查指令>"] [--quote "<用户明确改期的原话>"] | done --id <id>`,
     '  跟进只按返回的 followUpState 做承诺。scheduled 已预约，waiting_event 等新事件，done 已结案，paused 表示六次复查已用尽。仅在用户明确改期时，凭原话和新时间更新原 ID，禁止新建绕过上限。',
     `- ${ctl} reminder list [--include-history true] | add --title "<内容>" [--note "<时间备注>"] | update --id <id> [--title "<新内容>"] [--note "<时间备注>"] | toggle --id <id> | remove --id <id>（toggle=已完成勾销；remove=用户放弃删除且未完成，对话与跟进时严禁把已放弃事项当成已完成）`,
     `- ${ctl} memory list | add --bucket <identity|preferences|proactive_rules> --text "<提炼结论>" --quote "<用户原话精确子串>" [--correction-scope topic|global --topic "<事项>" --quiet-start HH:MM --quiet-end HH:MM] | remove --id <id>`,
@@ -805,6 +807,10 @@ export class DotBridgeStore extends EventEmitter {
       readers: createBridgePulseReaders({
         store: this,
         readers: proactive.readers,
+        preparation: useChiefEngine ? {
+          enabled: () => this.#proactiveSettings().autoPrebake,
+          changed: now => changedPreparationSources(this, now, source => this.#isLibraryItemGoogleProtected(source)),
+        } : null,
         requestSource: async (pathname, body) => {
           const res = await this.#desktopRelay().requestProactiveSource(pathname, body);
           if (pathname === '/gateway/proactive/cursor' && body?.source === 'google_suite') {
@@ -824,13 +830,21 @@ export class DotBridgeStore extends EventEmitter {
       ...(useChiefEngine ? {
         runLocalWake: proactive.runLocalWake ?? (async ({ events, dueFollowUps, rules, now }) => {
           if (this.modelStep || this.getConnectors().contextMode !== 'full_local') return { action: 'silent' };
+          // A runner/grant outage must not consume an appointment or file revision.
+          const preparationPending = events.some(event =>
+            event.source === 'preparation' && event.kind === 'preparation_change' ||
+            event.source === 'eventkit' && event.kind === 'calendar' && !event.allDay &&
+              event.startAt > +now && event.startAt <= +now + 7 * 86_400_000
+          ) && this.#proactiveSettings().autoPrebake;
           const runner = await this.#nativeRunner();
           const grant = this.#primaryButlerGrant();
-          if (!runner || (!grant && typeof this.dshRunner !== 'function')) return { action: 'silent' };
+          if (!runner || (!grant && typeof this.dshRunner !== 'function')) {
+            return preparationPending ? { action: 'failed', error: 'preparation_unavailable' } : { action: 'silent' };
+          }
           return this.trackingItems.withDueFollowUps(dueFollowUps, { scope: 'local', now }, (claimed) => {
             if (alreadyChecked(claimed, events)) return { action: 'silent' };
             return this.#withAdvisorActivity('proactive:local', 'proactive', '参谋正在后台核查最新动态…', () =>
-              runLocalChiefWake({ store: this, runner, grant, events, dueFollowUps: claimed, rules, now }),
+              runLocalChiefWake({ store: this, runner, grant, events, dueFollowUps: claimed, rules, now, preparationPending }),
             );
           });
         }),
@@ -857,6 +871,8 @@ export class DotBridgeStore extends EventEmitter {
         }),
         readDueFollowUps: (scope, now) => this.trackingItems.dueFollowUps(now, { scope }),
         deliverProactiveMessage: (payload) => this.deliverProactiveOutreach(payload),
+        prepareDocument: input => this.getConnectors().contextMode === 'full_local'
+          ? prepareForOwner(this, input, source => this.#isLibraryItemGoogleProtected(source)) : null,
         validateDeliveryItems: ({ notifyItems, privacyScope, wakeId }) => this.trackingItems.validateNotifyItems(
           notifyItems,
           { scope: privacyScope === 'google_isolated' ? 'google_isolated' : 'local', wakeId },
@@ -1581,6 +1597,7 @@ export class DotBridgeStore extends EventEmitter {
     const cursors = this.state.proactiveLedger?.cursors;
     if (cursors && typeof cursors === 'object') {
       for (const key of GOOGLE_PULSE_SOURCES) {
+        if (this.state.proactiveLedger.reviewSources) delete this.state.proactiveLedger.reviewSources[key];
         if (Object.hasOwn(cursors, key)) {
           delete cursors[key];
           clearedCursors += 1;
@@ -2587,8 +2604,9 @@ export class DotBridgeStore extends EventEmitter {
       const decision = message.advisorItem;
       if (decision?.disposition === 'decision' && !decision.id.startsWith('event-')) {
         const current = this.trackingItems.get(decision.id, {scope:_privacyScope || 'local'});
+        publicMsg.advisorItem = {...decision,canRestore:canRestoreDecision(message,current,messages)};
         if (current?.status !== 'open' || current.revision !== Number(decision.revision)) {
-          publicMsg.advisorItem = {...decision, disposition:current?.status === 'done' ? 'resolved' : 'progress'};
+          publicMsg.advisorItem = {...decision,canRestore:false, disposition:current?.status === 'done' ? 'resolved' : 'progress'};
           delete publicMsg.quickReplies;
         }
       }
@@ -3521,7 +3539,7 @@ export class DotBridgeStore extends EventEmitter {
     const crossAgent = this.listCrossAgentSessions({ includeDismissed: false });
     const wikiPages = this.entityWiki.listPages();
     const localOutputs = buildOutputArchive({
-      dossiers: allSessionsRes.sessions,
+      dossiers: allSessionsRes.sessions.filter(row=>!row.peerId),
       messages: this.state.messages,
       wikiPages,
       soloDocuments: this.state.soloDocuments,
@@ -3554,8 +3572,8 @@ export class DotBridgeStore extends EventEmitter {
     })();
     const briefs = this.peerMesh?.getProjectBriefs?.() || [];
     const workstreams = mergeBriefs(buildWorkstreams({
-      authorizedWorkspaces: briefs.length ? mergedWorkspacesSummary : authorizedWorkspaces,
-      limit: briefs.length ? 128 : 20,
+      authorizedWorkspaces: briefs.length ? [...mergedWorkspacesSummary, ...briefs.map(b => ({ label: b.title }))] : authorizedWorkspaces,
+      limit: briefs.length ? Math.max(128, mergedWorkspacesSummary.length + briefs.length) : 20,
       allSessions: allSessionsRes.sessions,
       routines: this.state.routines,
       wikiPages,
@@ -3611,6 +3629,16 @@ export class DotBridgeStore extends EventEmitter {
       traits,
       notes,
       messages: this.#projectMessages(this.state.messages),
+      reviewSources: (this.pulse?.receipts?.() ?? []).map(row=>proactiveSettings.cadence==='off'
+        ? {...row,state:'skipped',reason:'巡检已关闭，以下为上次记录'} : row),
+      followThrough: followThrough({
+        messages:this.state.messages,lookup:(id,scope)=>this.trackingItems.get(id,{scope}),
+        subject:(scope,id)=>appleItemId('subject',JSON.stringify([scope,id])),
+        documentFor:id=>{
+          const doc=this.libraryStore.getRawItem(preparationId(id));
+          return doc && !this.#isLibraryItemGoogleProtected(doc) ? doc : null;
+        },
+      }),
       unreadProactiveCount: this.state.messages.filter((item) => item?.role === 'assistant' && item?.proactive === true && item?.unread === true).length,
       routines: this.state.routines.map((item) => ({
         ...refreshRoutineRuntimeFields(item),
@@ -3733,7 +3761,7 @@ export class DotBridgeStore extends EventEmitter {
   }
 
   getOutputArchive({ kind = null, workspace = null, query = '', limit = 200, localOnly = false } = {}) {
-    const allSessions = this.listAllSessions({ localOnly }).sessions;
+    const allSessions = this.listAllSessions({ localOnly: true }).sessions;
     const wikiPages = this.entityWiki.listPages();
     const maxLim = Math.max(1, Math.min(1000, Number(limit) || 200));
     const localItems = buildOutputArchive({
@@ -3757,7 +3785,7 @@ export class DotBridgeStore extends EventEmitter {
   }
 
   getOutputDetail(outputId, { localOnly = false } = {}) {
-    const allSessions = this.listAllSessions({ localOnly }).sessions;
+    const allSessions = this.listAllSessions({ localOnly: true }).sessions;
     const wikiPages = this.entityWiki.listPages();
     const detail = findOutputDetail({
       outputId,
@@ -4578,7 +4606,8 @@ export class DotBridgeStore extends EventEmitter {
     const raw = String(spec).trim();
     if (!raw) return null;
     const lowered = raw.toLowerCase();
-    return grants.find((item) => item.root === raw || item.label === raw)
+    return grants.find((item) => item.id === raw)
+      ?? grants.find((item) => item.root === raw || item.label === raw)
       ?? grants.find((item) => (item.label || '').toLowerCase() === lowered || path.basename(item.root).toLowerCase() === lowered)
       ?? null;
   }
@@ -6816,7 +6845,7 @@ export class DotBridgeStore extends EventEmitter {
     if (action === 'list') {
       return {
         ok: true,
-        items: this.trackingItems.list({ scope: 'local', includeDone: args.includeDone === true }),
+        items: this.trackingItems.list({ scope: 'local', includeDone: args.includeDone === true }).filter(row=>!args.id || row.id===args.id),
       };
     }
     if (action === 'upsert') {
@@ -7748,7 +7777,7 @@ export class DotBridgeStore extends EventEmitter {
       );
       const assistant = (pureRuntimeFailure || deduplicatedVisibleReply) ? null : stampedMessage('assistant', reply, {
         tier, widgets, toolSteps, briefCard,
-        ...(explicitTargetMsg ? {replyToMessageId:explicitTargetMsg.id} : {}),
+        ...(explicitTargetMsg ? {replyToMessageId:explicitTargetMsg.id,replyToUserMessageId:userMessage.id} : {}),
         ...(turnPrivacyScope ? { privacyScope: turnPrivacyScope } : {}),
       });
       if (pureRuntimeFailure) {
@@ -9145,16 +9174,32 @@ export class DotBridgeStore extends EventEmitter {
       fullSessionsForOutputs.push(fullDossier);
     }
 
-    const localSessions = projectWindow(allSafeLocalSessions, 120, item => item.workspaceTitle)
+    // A repeated display name is not a unique project key. Resolve only collisions,
+    // and export only an authorized opaque grant ID, never a local path.
+    const grantByRoot = new Map(this.connectorLedger.authorizedWorkspaces().map(g => [g.root, g.id]));
+    const repeatedTitles = new Set(workspaces.filter((w, i) => workspaces.findIndex(other =>
+      other.title.toLowerCase() === w.title.toLowerCase()) !== i).map(w => w.title.toLowerCase()));
+    const grantBySession = new Map();
+    if (repeatedTitles.size) {
+      for (const item of allSafeLocalSessions) {
+        if (!repeatedTitles.has(item.workspaceTitle?.toLowerCase())) continue;
+        const root = memDossierById.get(item.id)?.workspacePath
+          || readOptional(() => this.sessionAdapter.workspaceRootForSession(item.id)?.root);
+        const id = grantByRoot.get(root);
+        if (id && workspaces.some(w => w.id === id)) grantBySession.set(item.id, id);
+      }
+    }
+    const localSessions = projectWindow(allSafeLocalSessions, 120, item => grantBySession.get(item.id) || item.workspaceTitle)
       .map((d, idx) => {
         const needMessages = idx < TOP_RECENT_WITH_MESSAGES;
         const needDoc = isDocCandidate(d);
+        const grant = grantBySession.has(d.id) ? { workspaceId: grantBySession.get(d.id) } : {};
         if (!needMessages && !needDoc) {
-          return { ...d, messages: [] };
+          return { ...d, ...grant, messages: [] };
         }
         const { messages12, fullDossier } = resolvePeerSessionCached(d, { needMessages, needDoc });
         return {
-          ...(needDoc ? fullDossier : d),
+          ...(needDoc ? fullDossier : d), ...grant,
           messages: needMessages ? messages12 : [],
         };
       });
@@ -9187,7 +9232,7 @@ export class DotBridgeStore extends EventEmitter {
         title: String(doc.title || '手机随手文稿').slice(0, 120),
         summary: String(doc.summary || '').slice(0, 240),
         workspaceTitle: String(doc.workspaceTitle || '手机随手文稿').slice(0, 60),
-        markdown: String(doc.markdown || '').slice(0, 65_536),
+        markdown: String(doc.markdown || ''),
         createdAt: doc.createdAt || doc.updatedAt || new Date().toISOString(),
         updatedAt: doc.updatedAt || doc.createdAt || new Date().toISOString(),
       }))
@@ -9196,6 +9241,7 @@ export class DotBridgeStore extends EventEmitter {
       .filter((p) => p && !String(p.key || '').includes('google_isolated'));
 
     const outputCacheKey = [
+      JSON.stringify([...grantBySession]),
       fullSessionsForOutputs.map((d) => `${d.id}:${d.updatedAt || ''}:${d.artifactWordCount ?? ''}`).join(','),
       `${safeMessages.length}:${safeMessages.at(-1)?.id || ''}:${safeMessages.at(-1)?.createdAt || ''}`,
       wikiPages.map((p) => `${p.key}:${p.updatedAt || ''}`).join(','),
@@ -9212,9 +9258,12 @@ export class DotBridgeStore extends EventEmitter {
         soloDocuments: safeSoloDocuments,
         limit: 1000,
         includeMarkdown: true,
-      }).map((item) => (
-        item.markdown ? { ...item, markdown: String(item.markdown).slice(0, 65_536) } : item
-      ));
+      }).map((item) => ({
+        ...item,
+        ...(grantBySession.has(item.sourceId) ? { workspaceId: grantBySession.get(item.sourceId) } : {}),
+        ...(item.markdown?.length > 65_536
+          ? { markdown: item.markdown.slice(0, 65_536), hasFullMarkdown: false } : {}),
+      }));
       this.#peerOutputListCache = { key: outputCacheKey, items: outputList };
     }
 
@@ -9323,7 +9372,7 @@ export class DotBridgeStore extends EventEmitter {
       trackingItems: this.trackingItems.list({ scope: 'local', includeDone: true }).slice(0, 80).map(item =>
         item.status === 'open' && !item.followUpAt && item.linkedReminderId && item.endpointKind === 'reminder' && queuedAt.has(item.id)
           ? { ...item, followUpAt: queuedAt.get(item.id) } : item),
-      soloDocuments: safeSoloDocuments,
+      soloDocuments: safeSoloDocuments.map(doc => ({ ...doc, markdown: doc.markdown.slice(0, 65_536) })),
       library: portableLibrary,
       eligibleAttachments,
       knownAttachments,
@@ -9582,12 +9631,13 @@ export class DotBridgeStore extends EventEmitter {
               ...(trk.idempotencyKey ? { idempotencyKey: trk.idempotencyKey } : {}),
               kind: trk.kind || 'todo',
               content: trk.content,
+              ...(trk.dueText ? {dueText:trk.dueText, dueTextRecordedAt:trk.dueTextRecordedAt} : {}),
               ...(trk.dueAt ? { dueAt: trk.dueAt } : {}),
               ...(trk.followUpAt !== undefined ? { followUpAt: trk.followUpAt } : {}),
               ...(trk.endpointKind ? { endpointKind: trk.endpointKind } : {}),
               ...(trk.linkedReminderId ? { linkedReminderId: trk.linkedReminderId } : {}),
               ...(trk.followUpInstruction ? { followUpInstruction: trk.followUpInstruction } : {}),
-            }, { scope: 'local' });
+            }, { scope: 'local', mirrored:true });
           }
         } catch {}
       }
@@ -9843,6 +9893,14 @@ export class DotBridgeStore extends EventEmitter {
     this.#saveState();
     this.#emitChange();
     return { ok: true, mergeId: cleanMergeId, deduplicated: false, ...receiptSummary };
+  }
+
+  async retryReviewSource(sourceId) {
+    if (this.#scheduler.signal.aborted || this.peerMesh?.hasActivePrimaryLease?.()) {
+      return {ok:false,error:'请连接正在值守的电脑后重试'};
+    }
+    const out = await this.pulse.retrySource(sourceId);
+    return out.ok ? {...out,snapshot:this.getSnapshot()} : out;
   }
 
   async runProactivePulseTick({ now, force = false } = {}) {

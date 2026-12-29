@@ -7,8 +7,7 @@ import {pathToFileURL} from 'node:url';
 import {readOfficialChannels} from './official-channels.mjs';
 const versionPattern=/^0\.\d+\.\d+(?:-(?:rc|alpha)\.\d+)?$/;
 export function formatCompatibilityRange(verified=matrixVersions){
- const pre030=verified.filter(v=>!v.startsWith('0.3.'));
- return (verified.some(v=>v.startsWith('0.3.'))?[...pre030,'>=0.3.0-rc.1 <0.4.0-0']:pre030).join(' || ');
+ return [...new Set(verified.map(v=>v.startsWith('0.3.')?'>=0.3.0-rc.1 <0.4.0-0':v))].join(' || ');
 }
 // These contracts intentionally enumerate validated prereleases (and the 0.3.x
 // compatibility range). Never bypass Host admission or silently widen

@@ -346,7 +346,7 @@ function computeRelevance(item, context = {}, nowMs = Date.now()) {
 }
 
 function toPublicItem(item, context = null, nowMs = Date.now()) {
-  const { searchText: _searchText, ...rest } = item;
+  const { searchText: _searchText, preparationMeta: _preparationMeta, ...rest } = item;
   const versionCount = 1 + (Array.isArray(item.versions) ? item.versions.length : 0);
   const relevance = context ? computeRelevance(item, context, nowMs) : {
     relevanceScore: item.relevanceScore || 0,
@@ -359,6 +359,19 @@ function toPublicItem(item, context = null, nowMs = Date.now()) {
     relevanceScore: relevance.relevanceScore,
     relevanceReason: relevance.relevanceReason,
   };
+}
+
+// Only fingerprints and opaque library references travel between paired Macs.
+function preparationMetadata(item) {
+  const meta = item.preparationMeta;
+  if (!item.id?.startsWith('lib-prep-') || !meta || !Number.isSafeInteger(meta.length) ||
+      meta.length < 1 || meta.length > MAX_EXTRACT_READ_BYTES) return {};
+  const { body, title, summary, basis, length } = meta;
+  if (![body,title,summary,basis].every(s => typeof s === 'string' && /^[0-9a-f]{64}$/.test(s))) return {};
+  const references = (Array.isArray(meta.references) ? meta.references : []).slice(0,16)
+    .filter(ref => /^lib-[A-Za-z0-9_-]{4,80}$/.test(ref?.id) && /^att-[A-Za-z0-9_-]{6,80}$/.test(ref?.attachmentId))
+    .map(({id,attachmentId}) => ({id,attachmentId}));
+  return { preparationMeta: {body, title, summary, basis, length, references} };
 }
 
 export class DotLibraryStore {
@@ -691,6 +704,33 @@ export class DotLibraryStore {
     return toPublicItem(found, context);
   }
 
+  // The owner is an accepted local tracking item, never a display name supplied by a model.
+  // Keep manual organization and pinned state across updates. A deletion is an opt-out.
+  savePreparation({ id, attachment, title, summary, projectTag, category, meta, now }) {
+    const [verified] = this.#resolveVerifiedAttachments([attachment]);
+    if (!verified || !/^lib-prep-[a-f0-9]{32}$/.test(id) || this.data.removedItems[id]) return null;
+    const primary = verified.publicAtt;
+    const old = this.data.items.find(row => row.id === id);
+    const extracted = extractTextExcerptFromFile(verified.absPath, primary.kind, primary.mimeType);
+    const stamp = new Date(Math.max(+now, (Date.parse(old?.updatedAt) || 0) + 1)).toISOString();
+    const versions = old ? [{
+      version: (old.versions?.[0]?.version || 0) + 1, attachment: old.primaryAttachment,
+      savedAt: old.updatedAt, summary: old.summary,
+    }, ...old.versions].slice(0, MAX_VERSIONS_PER_ITEM) : [];
+    const item = {
+      id, kind: primary.kind, normalizedNameKey: '', pinned: false, tags: [category],
+      savedAt: stamp, projectTag: projectTag || UNCLASSIFIED_PROJECT, projectLocked: !!projectTag,
+      projectConfidence: projectTag ? 1 : 0, sourceTitle: category, sourceMessageId: null, sourceText: null,
+      ...old, title, summary, primaryAttachment: primary, attachments: [primary], versions,
+      sizeBytes: primary.sizeBytes, autoOfflineRecommended: primary.sizeBytes <= AUTO_OFFLINE_MAX_BYTES,
+      searchText: extracted.searchText, updatedAt: stamp, preparationMeta: meta,
+    };
+    const before = this.data.items;
+    this.data.items = [item, ...before.filter(row => row.id !== id)];
+    try { this.#save(); } catch (error) { this.data.items = before; throw error; }
+    return toPublicItem(item);
+  }
+
   getForButler(id, context = {}) {
     const cleanId = String(id || '').trim();
     const found = this.data.items.find((item) => item.id === cleanId);
@@ -776,6 +816,7 @@ export class DotLibraryStore {
       if (!primary && attachments.length === 0) continue;
       items.push({
         id: String(item.id).slice(0, 100),
+        ...preparationMetadata(item),
         kind: String(item.kind || (primary || attachments[0]).kind || 'file').toLowerCase(),
         title: stripPaths(item.title || '').slice(0, 120),
         summary: stripPaths(item.summary || '').slice(0, 240),
@@ -892,6 +933,7 @@ export class DotLibraryStore {
         : [];
       const normalizedItem = {
         id: cleanId,
+        ...preparationMetadata(raw),
         kind,
         title: stripPaths(raw.title || resolvedPrimary.displayName || '已收藏资料').trim().slice(0, 120) || '已收藏资料',
         summary: stripPaths(raw.summary || '').trim().slice(0, 240),

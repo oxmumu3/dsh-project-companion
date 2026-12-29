@@ -160,3 +160,41 @@ test('the mobile output list stays capped while representing less active project
   assert.equal(snap.recentOutputs.at(-1).workspaceTitle, 'Sea');
   assert.equal(snap.workstreams.find(w => w.workspaceTitle === 'Sea').outputCount, 1);
 });
+
+test('an explicitly chosen same-title workspace dispatches by its id, and survives live detail refresh', async t => {
+  const workspaces = [{ id: 'grantA', title: 'Forest' }, { id: 'grantB', title: 'Forest' }];
+  const requests = [];
+  const { mesh } = fixture(t, { workspaces }, true, [], async (_, options) => {
+    const body = JSON.parse(options.body);
+    requests.push(body);
+    return Response.json({ ok: true, dossier: row(3, 'Forest'), sessionId: 'row-3', messages: [] });
+  });
+  const grants = mesh.getMergedPeerWorkspaces();
+  assert.notEqual(grants[0].title, grants[1].title);
+  const task = { title: 'Compose', prompt: 'Start', workspace: 'Forest' };
+  await assert.rejects(mesh.dispatchNewWorkstationSession(task), /归属待核对/);
+  await assert.rejects(mesh.dispatchNewWorkstationSession({ ...task, peerId: grants[0].peerId }), /归属待核对/);
+  const result = await mesh.dispatchNewWorkstationSession({ ...task, workspace: grants[1].title });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].workspace, 'grantB');
+  assert.equal(result.dossier.workspaceTitle, grants[1].title);
+  assert.equal((await mesh.federateGetSession('row-3')).dossier.workspaceTitle, grants[1].title);
+});
+
+test('offline reply receipts and partial documents cannot pass for a completed turn or full original', async t => {
+  const { mesh } = fixture(t, {
+    workspaces: [project('Forest')], dossiers: [row(7, 'Forest')],
+    recentOutputs: [
+      { ...row(8, 'Forest'), hasFullMarkdown: true },
+      { ...row(9, 'Forest'), hasFullMarkdown: true, markdown: 'a'.repeat(65537) },
+      { ...row(10, 'Forest'), hasFullMarkdown: false, markdown: 'partial' },
+      { ...row(11, 'Forest'), hasFullMarkdown: true, markdown: 'full text' },
+    ],
+  }, false, [{ id: 'q-3', kind: 'session_reply', sessionId: 'row-7', status: 'queued_for_peer', updatedAt }]);
+  assert.match(mesh.getMergedPeerDossiers()[0].peerStatusLabel, /已排队/);
+  const missing = await mesh.findPeerOutputDetail('row-8');
+  assert.equal(missing.hasFullMarkdown, false);
+  assert.equal(missing.markdown, undefined);
+  for (const id of ['row-9', 'row-10']) assert.equal((await mesh.findPeerOutputDetail(id)).hasFullMarkdown, false);
+  assert.equal((await mesh.findPeerOutputDetail('row-11')).markdown, 'full text');
+});

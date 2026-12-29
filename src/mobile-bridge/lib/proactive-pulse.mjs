@@ -535,7 +535,7 @@ export function reminderDraftKey(item) {
 export function createStage4ProactivePulse({
   ledger = {}, readers = {}, readDraftReminders, classifyLocal, paidGemini, publishInsight, prebake, push, save,
   runLocalWake = null, runGoogleWake = null, readDueFollowUps = null, deliverProactiveMessage = null,
-  validateDeliveryItems = null, onProactiveMessageDelivered = null,
+  validateDeliveryItems = null, onProactiveMessageDelivered = null, prepareDocument = null,
   decisionGate = null, onStageSuccess = null, onStageFailure = null,
   readSettings = () => null, readRules = () => [], lastChatActivity = () => null, clock = () => new Date(),
 } = {}) {
@@ -839,6 +839,9 @@ export function createStage4ProactivePulse({
       dueFollowUps.length > 0
       || rows.some(row =>
         ['flomo', 'dida', 'workspace', 'desktop', 'gmail', 'drive'].includes(row.source)
+        || (prepareDocument && settings.autoPrebake && row.source === 'preparation')
+        || (prepareDocument && settings.autoPrebake && row.source === 'eventkit' && row.kind === 'calendar'
+            && !row.allDay && row.startAt > +now && row.startAt <= +now + 7 * 86_400_000)
         || userQuestion(row) || externalAction(row) || overdueReminder(row)
         || groupedBirthdays(row) || groundedInvoice(row),
       )
@@ -896,6 +899,18 @@ export function createStage4ProactivePulse({
             (item.disposition === 'reminder' && due?.endpointKind === 'reminder' && due.revision === revision),
         }] : [];
       }
+      let prepared;
+      if (!google && item && result.preparation && prepareDocument && settings.autoPrebake) {
+        const current = normalizeProactiveSettings(readSettings());
+        if (current.autoPrebake && current.cadence !== 'off' && await canDeliver(readingSources)) {
+          prepared = prepareDocument({
+            item, preparation: result.preparation, events: rows, now: instant(),
+            allowNew: ledger.daily.prebakes < Math.min(settings.dailyPrebakeCap, current.dailyPrebakeCap),
+          });
+          if (prepared?.created) ledger.daily.prebakes++;
+          if (prepared && !prepared.current) events.push({ kind: 'prepared', id: prepared.id });
+        }
+      }
       if (result.action === 'silent') return true;
       if (result.action !== 'notify' || !result.text) return false;
 
@@ -919,9 +934,10 @@ export function createStage4ProactivePulse({
         strong: decision && result.strong !== false,
         message: {
           id,
-          ...(item ? { advisorItem: { ...item, revision: String(revision) } } : {}),
+          ...(item ? { advisorItem: { ...item, revision: String(revision),
+            ...(prepared ? { preparationId: prepared.id } : {}) } } : {}),
           title: result.title || (google ? '参谋邮件与日程新报' : '参谋新报'),
-          text: result.text,
+          text: prepared ? result.text + '\n\n资料库 · ' + prepared.title : result.text,
           surface: result.surface === 'whisper' ? 'whisper' : 'card',
           quickReplies: Array.isArray(result.quickReplies) ? result.quickReplies : [],
           widgets: Array.isArray(result.widgets) ? result.widgets : undefined,
@@ -1227,6 +1243,9 @@ export function createStage4ProactivePulse({
     const googleAvailable = isGeminiBinding(paidGemini);
     const sources = new Set([...watermarks.localSources, ...(googleAvailable ? GOOGLE_PULSE_SOURCES : [])]);
     if (due || watermarks.ready(now, sources)) {
+      if (!googleAvailable) {
+        for (const id of GOOGLE_PULSE_SOURCES) watermarks.skip(id,now,'独立核查未连接，请检查授权');
+      }
       dirty = await watermarks.poll(now, sources) || dirty;
       if (due) lastPoll = now.getTime();
     }
@@ -1325,8 +1344,29 @@ export function createStage4ProactivePulse({
     return removed;
   }
 
+  // A manual retry is a read-only probe. Leave changed cursors queued
+  // for the normal permission, batching and quiet-hours path.
+  let probing = false;
   return {
+    receipts: watermarks.receipts,
+    async retrySource(id) {
+      if (!watermarks.registered(id)) return {ok:false,error:'找不到这个来源'};
+      if (inFlight || probing) return {ok:false,error:'正在核查，请稍后重试'};
+      if (normalizeProactiveSettings(readSettings()).cadence==='off') return {ok:false,error:'请先开启巡检'};
+      probing = true;
+      try {
+        const now = new Date(clock());
+        if (GOOGLE_PULSE_SOURCES.has(id) && !isGeminiBinding(paidGemini)) {
+          watermarks.skip(id,now,'独立核查未连接，请检查授权');
+        } else {
+          await watermarks.poll(now,new Set([id]));
+        }
+        await save?.();
+        return {ok:true};
+      } finally { probing = false; }
+    },
     tick(options) {
+      if (probing) return Promise.resolve({triggered:0,events:[],pending:true});
       if (!inFlight) inFlight = run(options).finally(() => { inFlight = null; });
       return inFlight;
     },

@@ -1,3 +1,4 @@
+import { reviewJournal } from './review-receipts.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -5,7 +6,7 @@ import { runWorkspaceContext } from './context-linker.mjs';
 import { readDomain, readOptional, record } from './dsh-storage.mjs';
 
 export const GOOGLE_PULSE_SOURCES = new Set(['google_suite', 'gmail', 'calendar', 'drive', 'docs', 'sheets', 'slides']);
-const LOCAL_PULSE_SOURCES = new Set(['flomo', 'dida', 'eventkit', 'workspace', 'desktop']);
+const LOCAL_PULSE_SOURCES = new Set(['flomo', 'dida', 'eventkit', 'workspace', 'desktop', 'preparation']);
 export const PULSE_DEBOUNCE_MS = 90_000;
 export const EVENT_SETTLE_MS = 60_000;
 export const MAX_SETTLE_WAIT_MS = 180_000;
@@ -192,6 +193,7 @@ export function createPulseWatermarks({ readers, ledger }) {
   const saved = record(ledger.cursors) ? ledger.cursors : {};
   ledger.cursors = saved;
   const missing = new Set();
+  const journal = reviewJournal(ledger, entries);
 
   async function allowed(source, action = 'read') {
     const reader = entries.get(source);
@@ -205,7 +207,9 @@ export function createPulseWatermarks({ readers, ledger }) {
     let dirty = false;
     await Promise.all([...entries].filter(([source]) => sources.has(source)).map(async ([source, reader]) => {
       try {
+        dirty = true;
         if (!await allowed(source)) {
+          journal.record(source,'skipped',now,'来源未启用或授权已失效，请先检查连接');
           if (Object.hasOwn(saved, source)) {
             delete saved[source];
             dirty = true;
@@ -215,16 +219,21 @@ export function createPulseWatermarks({ readers, ledger }) {
           return;
         }
         const cursor = safeCursor(await reader.readCursor({ now }));
-        if (!cursor) {
+        if (!cursor || !await allowed(source)) {
+          journal.record(source,'failed',now,'未得到有效检查结果，请检查连接或重新授权');
           missing.add(source);
           return;
         }
         missing.delete(source);
         if (cursor.token === saved[source]?.token) {
+          journal.record(source,'checked',now,'与上次相比无变化');
           pending.delete(source);
           return;
         }
-        if (!saved[source] && reader.includeInitial !== true) {
+        journal.record(source,'pending',now,'发现变化，等待核对详情');
+        if (!saved[source] && reader.includeInitial !== true && !reader.hasInitialRows?.()) {
+          journal.record(source,'checked',now,cursor.items && !Object.keys(cursor.items).length
+            ? '返回空列表，暂无记录' : '首次记录变化位置，尚无上次结果可比较');
           saved[source] = cursor;
           dirty = true;
         } else if (pending.get(source)?.cursor.token !== cursor.token) {
@@ -251,6 +260,7 @@ export function createPulseWatermarks({ readers, ledger }) {
           }
         }
       } catch {
+        journal.record(source,'failed',now,'读取失败，请检查连接或重新授权');
         missing.add(source);
       }
     }));
@@ -268,11 +278,14 @@ export function createPulseWatermarks({ readers, ledger }) {
           previousCursor: saved[source] ?? null, cursor: entry.cursor.token, now,
         });
         if (!Array.isArray(rows) || rows.length > MAX_EVENTS_PER_DELTA || !await allowed(source)) {
+          journal.record(source,'failed',now,'变化详情暂不可用');
           entry.readyAt = now.getTime() + PULSE_DEBOUNCE_MS;
           continue;
         }
+        journal.record(source,'checked',now,rows.length ? '已读取变化，等待判断' : '变化列表为空');
         groups.push({ source, entry, events: rows.map(row => pulseEvent(source, row, now)).filter(Boolean) });
       } catch {
+        journal.record(source,'failed',now,'读取变化详情失败');
         entry.readyAt = now.getTime() + PULSE_DEBOUNCE_MS;
       }
     }
@@ -281,6 +294,9 @@ export function createPulseWatermarks({ readers, ledger }) {
 
   return {
     allowed,
+    receipts: journal.receipts,
+    registered: id => entries.has(id),
+    skip: (id,now,reason) => journal.record(id,'skipped',now,reason),
     poll,
     ready(now, sources) {
       const nowMs = now.getTime();
@@ -308,7 +324,8 @@ export function createPulseWatermarks({ readers, ledger }) {
       }
     },
     settle(groups) {
-      for (const { source, entry } of groups) {
+      for (const { source, entry, events } of groups) {
+        journal.record(source,'checked',new Date(ledger.reviewSources[source].checkedAt),events?.length ? '已核对本次变化' : '没有可处理的新变化');
         saved[source] = entry.cursor;
         pending.delete(source);
       }
@@ -316,6 +333,7 @@ export function createPulseWatermarks({ readers, ledger }) {
     retry(groups, now) {
       const nowMs = now.getTime();
       for (const { source, entry } of groups) {
+        journal.record(source,'held',now,'已读到变化，后续核对未完成');
         const queuedAt = Number(entry.firstQueuedAt || nowMs);
         if (nowMs - queuedAt >= STALE_RETRY_MAX_MS) {
           saved[source] = entry.cursor;
@@ -335,6 +353,7 @@ export function createPulseWatermarks({ readers, ledger }) {
         if (nowMs - queuedAt >= limit) {
           saved[source] = entry.cursor;
           pending.delete(source);
+          journal.record(source,'held',now,'上次变化未完成核对，已过重试时间');
           expired.push(source);
         }
       }
@@ -343,12 +362,13 @@ export function createPulseWatermarks({ readers, ledger }) {
   };
 }
 
-function snapshotReader(readRows, readText = null, { includeInitial = false, authorizeRows } = {}) {
+function snapshotReader(readRows, readText = null, { includeInitial = false, initialRows, authorizeRows } = {}) {
   let latest;
   let observed = [];
 
   return {
     includeInitial,
+    hasInitialRows: () => Boolean(initialRows && latest?.rows.some(initialRows)),
     canUseDelta: () => !authorizeRows || authorizeRows(observed),
     async readCursor({ now }) {
       const rows = await readRows(now);
@@ -367,7 +387,8 @@ function snapshotReader(readRows, readText = null, { includeInitial = false, aut
     },
     async readDelta({ previousCursor, cursor, now }) {
       if (latest?.token !== cursor) return [];
-      const changed = latest.rows.filter(row => previousCursor?.items?.[hash(row.id)] !== latest.items[hash(row.id)]);
+      const changed = latest.rows.filter(row => !previousCursor && initialRows
+        ? initialRows(row) : previousCursor?.items?.[hash(row.id)] !== latest.items[hash(row.id)]);
       observed = changed;
       if (!readText) return changed;
       return (await Promise.all(changed.map(row => readText(row, now)))).filter(Boolean);
@@ -427,11 +448,28 @@ function reminderIsOverdue(item, now) {
  * host owns OAuth and validates each grant before returning its opaque cursor
  * or typed delta. The bridge never opens Desktop OAuth credential stores.
  */
-export function createBridgePulseReaders({ store, readers = {}, requestSource, readDesktopInput } = {}) {
+export function createBridgePulseReaders({ store, readers = {}, requestSource, readDesktopInput, preparation } = {}) {
   readers = Object.fromEntries(pulseReaderEntries(readers));
   const workspaceEnabled = () => store.getConnectors().contextMode === 'full_local';
   const workspaceGrants = () => workspaceEnabled() ? store.connectorLedger.authorizedWorkspaces() : [];
   const eventKitAuthorized = () => store.state.rhythm.calendarAuthorized === true || store.state.rhythm.remindersAuthorized === true;
+  const preparing = () => Boolean(preparation && workspaceEnabled() && preparation.enabled());
+  const calendarRows = now => {
+    const enabled = preparing();
+    return (store.state.appleCalendarItems ?? []).map(item => {
+      // A pre-existing appointment crosses the preparation window even if
+      // EventKit never sends a new revision. Do not replay old reminders.
+      const upcoming = enabled && !item.isAllDay && item.status !== 'cancelled' &&
+        item.startTimestamp > +now && item.startTimestamp <= +now + 48 * 3_600_000;
+      return {
+        id: item.id, upcoming,
+        state: hash([item.startTimestamp, item.endTimestamp, item.title, item.subtitle, ...(upcoming ? [true] : [])]),
+        text: [item.title, item.subtitle].filter(Boolean).join('\n'),
+        kind: 'calendar', startAt: item.startTimestamp, endAt: item.endTimestamp,
+        allDay: item.isAllDay === true, permission: 'calendarAuthorized',
+      };
+    });
+  };
   const external = {};
   for (const source of ['flomo', 'dida', ...GOOGLE_PULSE_SOURCES]) {
     // The aggregate route or the individual Google routes can be injected.
@@ -483,15 +521,13 @@ export function createBridgePulseReaders({ store, readers = {}, requestSource, r
 
   return {
     ...external,
+    ...(preparation ? {preparation:{
+      ...snapshotReader(preparation.changed, null, {initialRows: () => true}),
+      allowed: preparing,
+    }} : {}),
     eventkit: {
       ...snapshotReader(now => [
-        ...(store.state.rhythm.calendarAuthorized === true ? (store.state.appleCalendarItems ?? []).map(item => ({
-          id: item.id,
-          state: hash([item.startTimestamp, item.endTimestamp, item.title, item.subtitle]),
-          text: [item.title, item.subtitle].filter(Boolean).join('\n'),
-          kind: 'calendar', startAt: item.startTimestamp, endAt: item.endTimestamp,
-          allDay: item.isAllDay === true, permission: 'calendarAuthorized',
-        })) : []),
+        ...(store.state.rhythm.calendarAuthorized === true ? calendarRows(now) : []),
         ...(store.state.rhythm.calendarAuthorized === true
           ? (store.getSnapshot?.().scheduleItems ?? []).filter(item => item.isAllDayBirthday && item.groupedNames?.length > 1)
             .map(item => ({ id: 'birthdays:' + pulseDay(now), state: hash(item.groupedNames),
@@ -505,7 +541,7 @@ export function createBridgePulseReaders({ store, readers = {}, requestSource, r
           kind: item.done ? 'completed_reminder' : item.actionKind === 'invoice' && item.actionEvidence ? 'invoice_evidence' : 'reminder',
           permission: 'remindersAuthorized',
         })) : []),
-      ].filter(item => item.id), null, { authorizeRows: rows =>
+      ].filter(item => item.id), null, { initialRows: row => row.upcoming === true, authorizeRows: rows =>
         rows.every(row => store.state.rhythm[row.permission] === true) }),
       allowed: eventKitAuthorized,
     },
@@ -532,7 +568,7 @@ export function createBridgePulseReaders({ store, readers = {}, requestSource, r
         return rows.every(({ grant }) => grants.some(current =>
           current.id === grant.id && current.root === grant.root && current.grantedAt === grant.grantedAt));
       } }),
-      allowed: workspaceEnabled,
+      allowed: () => workspaceEnabled() && workspaceGrants().length > 0,
     },
     desktop: {
       ...snapshotReader(async () => {

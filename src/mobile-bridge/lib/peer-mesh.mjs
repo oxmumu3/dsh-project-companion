@@ -23,7 +23,7 @@
  *    stream on Standby to settle before cutover).
  */
 
-import { clean as cleanIndexText, projectBriefs, projectWindow, libraryBrief } from './project-briefs.mjs';
+import { clean as cleanIndexText, projectBriefs, projectWindow, libraryBrief, peerProjectLabels } from './project-briefs.mjs';
 import crypto, { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -256,6 +256,7 @@ function sanitizePortableMessage(raw) {
     ...(typeof raw.source === 'string' ? { source: sanitizeCrossAgentText(raw.source, '', 48) } : {}),
     ...(typeof raw.tier === 'string' ? { tier: raw.tier.slice(0, 24) } : {}),
     ...(raw.proactive === true ? { proactive: true } : {}),
+    ...(typeof raw.replyToUserMessageId === 'string' ? {replyToUserMessageId:raw.replyToUserMessageId.slice(0,120)} : {}),
     ...(typeof raw.replyToMessageId === 'string' ? {replyToMessageId:raw.replyToMessageId.slice(0,120)} : {}),
     ...(raw.advisorItem?.id && raw.proactive && ['decision','brief','progress','reminder','resolved'].includes(raw.advisorItem.disposition) ? {
       advisorItem: {
@@ -369,6 +370,9 @@ function sanitizePortableTrackingItem(raw) {
     kind: ['todo', 'question', 'meeting', 'watch'].includes(raw.kind) ? raw.kind : 'todo',
     content,
     status: raw.status === 'done' ? 'done' : 'open',
+    ...(typeof raw.dueText === 'string' ? { dueText: sanitizeCrossAgentText(raw.dueText,'',160) } : {}),
+    ...(typeof raw.dueTextRecordedAt === 'string' && Number.isFinite(Date.parse(raw.dueTextRecordedAt))
+      ? { dueTextRecordedAt: new Date(raw.dueTextRecordedAt).toISOString() } : {}),
     ...(typeof raw.dueAt === 'string' ? { dueAt: raw.dueAt } : {}),
     ...(typeof raw.followUpAt === 'string' || raw.followUpAt === null ? { followUpAt: raw.followUpAt } : {}),
     ...(['reminder','check_in','outcome'].includes(raw.endpointKind) ? { endpointKind: raw.endpointKind } : {}),
@@ -520,6 +524,11 @@ function sanitizePortableContext(raw = {}) {
   };
 }
 
+function projectGrant(raw) {
+  return typeof raw.workspaceId === 'string' && /^[a-zA-Z0-9_-]{1,80}$/.test(raw.workspaceId)
+    && !/google_isolated/iu.test(raw.workspaceId) ? { workspaceId: raw.workspaceId } : {};
+}
+
 function sanitizeIncomingDossier(raw) {
   if (!raw || typeof raw !== 'object' || containsGoogleIsolated(raw)) return null;
   const id = String(raw.id || '').trim().slice(0, 120);
@@ -550,6 +559,7 @@ function sanitizeIncomingDossier(raw) {
         }))
     : [];
   return {
+    ...projectGrant(raw),
     id,
     title,
     summary,
@@ -576,6 +586,7 @@ function sanitizeIncomingOutput(raw) {
   const summary = sanitizeCrossAgentText(raw.summary || '', '', 280);
   const excerpt = sanitizeCrossAgentText(raw.excerpt || summary || '', '', 280);
   return {
+    ...projectGrant(raw),
     id,
     kind: ['document', 'brief', 'wiki'].includes(raw.kind) ? raw.kind : 'document',
     kindLabel: sanitizeCrossAgentText(raw.kindLabel || '成品文稿', '成品文稿', 24),
@@ -588,7 +599,8 @@ function sanitizeIncomingOutput(raw) {
     wordCount: Number.isFinite(Number(raw.wordCount)) ? Number(raw.wordCount) : markdown.length,
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : new Date().toISOString(),
     relativeTime: sanitizeCrossAgentText(raw.relativeTime || '', '', 32),
-    hasFullMarkdown: Boolean(markdown || raw.hasFullMarkdown),
+    hasFullMarkdown: raw.hasFullMarkdown !== false && Boolean(markdown || raw.hasFullMarkdown)
+      && !(raw.markdown?.length > 65_536 || (raw.markdown?.length === 65_536 && Number(raw.wordCount) > 65_536)),
     ...(markdown ? { markdown } : {}),
   };
 }
@@ -624,6 +636,7 @@ function sanitizeIncomingHandoff(raw) {
   const sessionId = String(raw.sessionId || raw.id || '').trim().slice(0, 120);
   if (!sessionId) return null;
   return {
+    ...projectGrant(raw),
     id: String(raw.id || `${agent}:${sessionId}`).slice(0, 140),
     agent,
     sessionId,
@@ -688,7 +701,7 @@ function sanitizeIncomingSnapshot(raw = {}) {
     workspaces,
     dossiers: projectWindow((Array.isArray(raw?.dossiers) ? raw.dossiers : [])
       .map(sanitizeIncomingDossier)
-      .filter(Boolean), MAX_CACHED_DOSSIERS, item => item.workspaceTitle),
+      .filter(Boolean), MAX_CACHED_DOSSIERS, item => item.workspaceId || item.workspaceTitle),
     recentOutputs: (Array.isArray(raw?.recentOutputs) ? raw.recentOutputs : [])
       .map(sanitizeIncomingOutput)
       .filter(Boolean)
@@ -699,7 +712,7 @@ function sanitizeIncomingSnapshot(raw = {}) {
       .slice(0, 24),
     handoffs: projectWindow((Array.isArray(raw?.handoffs) ? raw.handoffs : [])
       .map(sanitizeIncomingHandoff)
-      .filter(Boolean), MAX_CACHED_HANDOFFS, item => item.workspace),
+      .filter(Boolean), MAX_CACHED_HANDOFFS, item => item.workspaceId || item.workspace),
     ...(raw?.portableContext ? { portableContext: sanitizePortableContext(raw.portableContext) } : {}),
   };
 }
@@ -3293,6 +3306,21 @@ export function createPeerMesh({
 
   // --- Unified Project Stream Projections (Standby/Hub Side) ---
 
+  function projectLabels() {
+    return peerProjectLabels(state.peers, store?.listAuthorizedWorkspaces?.({ localOnly: true }));
+  }
+
+  function publicPeerDossier(peer, row, label = projectLabels()) {
+    if (!row) return null;
+    const tagged = {
+      ...row,
+      workspaceTitle: label(peer, row.workspaceTitle, row.workspaceId),
+      peerId: peer.peerId, peerDeviceName: peer.label || peer.deviceName || '随身工作电脑',
+      peerOnline: Boolean(peer.online), peerStatusLabel: row.peerStatusLabel || (peer.online ? '在线' : '待机休眠'),
+    };
+    return store?.projectPeerDossier?.(tagged) ?? tagged;
+  }
+
   function getMergedPeerDossiers() {
     if (!hasPeers()) return [];
     const out = [];
@@ -3301,6 +3329,8 @@ export function createPeerMesh({
       const online = Boolean(peer.online);
       const peerDeviceName = peer.label || peer.deviceName || '随身工作电脑';
       const peerStatusLabel = online ? '在线' : '待机休眠';
+      const queuedReplies = new Set(state.outbox.filter(q => q.peerId === peer.peerId
+        && q.kind === 'session_reply' && q.status === 'queued_for_peer').map(q => q.sessionId));
       for (const raw of peer.cachedSnapshot?.dossiers || []) {
         if (!raw?.id || seen.has(raw.id) || /^dot-butler-/iu.test(raw.id) || containsGoogleIsolated(raw)) continue;
         seen.add(raw.id);
@@ -3313,12 +3343,13 @@ export function createPeerMesh({
           peerId: peer.peerId,
           peerDeviceName,
           peerOnline: online,
-          peerStatusLabel,
+          peerStatusLabel: queuedReplies.has(raw.id) ? '已排队，等原电脑' : peerStatusLabel,
         });
       }
       for (const qItem of state.outbox) {
         if (qItem.peerId !== peer.peerId || qItem.status !== 'queued_for_peer' || qItem.kind !== 'create_session') continue;
         const qid = qItem.placeholderSessionId || qItem.id;
+        const queuedWorkspace = peer.cachedSnapshot?.workspaces?.find(w => w.id === qItem.workspace);
         if (seen.has(qid)) continue;
         seen.add(qid);
         out.push({
@@ -3326,7 +3357,8 @@ export function createPeerMesh({
           title: qItem.title || '待唤醒执行事项',
           summary: '随身电脑当前待机休眠，任务已暂存队列，唤醒后自动在该电脑工作区执行。',
           whyHere: '随身电脑当前待机休眠，任务已暂存队列，唤醒后自动在该电脑工作区执行。',
-          workspaceTitle: qItem.workspace || '工作区',
+          workspaceTitle: queuedWorkspace?.title || qItem.workspace || '工作区',
+          ...(queuedWorkspace ? { workspaceId: queuedWorkspace.id } : {}),
           status: 'quiet',
           statusLabel: '待机休眠',
           archived: false,
@@ -3338,17 +3370,20 @@ export function createPeerMesh({
           peerId: peer.peerId,
           peerDeviceName,
           peerOnline: online,
-          peerStatusLabel: '待机休眠',
+          peerStatusLabel: '已排队，等原电脑',
         });
       }
     }
-    return out.map(projectDossier);
+    const label = projectLabels();
+    const byId = new Map(state.peers.map(peer => [peer.peerId, peer]));
+    return out.map(row => publicPeerDossier(byId.get(row.peerId), row, label));
   }
 
   function getMergedPeerOutputs({ kind = null, workspace = null, query = '' } = {}) {
     if (!hasPeers()) return [];
     const cleanQ = String(query || '').trim().toLowerCase();
     const cleanWs = workspace ? normalizeWorkspaceKey(workspace) : '';
+    const label = projectLabels();
     const out = [];
     const seen = new Set();
     for (const peer of state.peers) {
@@ -3358,7 +3393,7 @@ export function createPeerMesh({
       for (const item of peer.cachedSnapshot?.recentOutputs || []) {
         if (!item?.id || seen.has(item.id) || containsGoogleIsolated(item)) continue;
         if (kind && item.kind !== kind) continue;
-        const itemWs = item.workspaceTitle || item.workspace || '';
+        const itemWs = label(peer, item.workspaceTitle || item.workspace || '', item.workspaceId);
         if (cleanWs && normalizeWorkspaceKey(itemWs) !== cleanWs) continue;
         if (cleanQ && !`${item.title} ${item.summary} ${item.excerpt || ''} ${itemWs}`.toLowerCase().includes(cleanQ)) continue;
         seen.add(item.id);
@@ -3378,36 +3413,29 @@ export function createPeerMesh({
 
   async function findPeerOutputDetail(outputId) {
     if (!hasPeers() || !outputId) return null;
-    for (const peer of state.peers) {
-      const online = Boolean(peer.online);
-      const peerDeviceName = peer.label || peer.deviceName || '随身工作电脑';
-      const peerStatusLabel = online ? '在线' : '待机休眠';
-      const cached = (peer.cachedSnapshot?.recentOutputs || []).find((o) => o.id === outputId);
-      if (cached) {
-        if (cached.markdown && cached.markdown.length > 0) {
-          return { ...cached, peerId: peer.peerId, peerDeviceName, peerOnline: online, peerStatusLabel };
-        }
-        if (peer.online) {
-          const res = await callPeer(peer, `/api/peer-node/outputs/${encodeURIComponent(outputId)}`, { method: 'GET' });
-          if (res.ok && res.data?.item) {
-            return { ...sanitizeIncomingOutput(res.data.item), peerId: peer.peerId, peerDeviceName, peerOnline: true, peerStatusLabel: '在线' };
-          }
-        }
-        return { ...cached, markdown: cached.markdown || cached.summary || '', peerId: peer.peerId, peerDeviceName, peerOnline: online, peerStatusLabel };
-      }
+    const label = projectLabels();
+    function project(peer, item, workspaceId = item?.workspaceId) {
+      if (!item || item.id !== outputId) return null;
+      return {
+        ...item,
+        workspaceTitle: label(peer, item.workspaceTitle || item.workspace, workspaceId),
+        peerId: peer.peerId, peerDeviceName: peer.label || peer.deviceName || '随身工作电脑',
+        peerOnline: Boolean(peer.online), peerStatusLabel: peer.online ? '在线' : '待机休眠',
+      };
     }
-    for (const peer of state.peers) {
-      if (!peer.online) continue;
-      const res = await callPeer(peer, `/api/peer-node/outputs/${encodeURIComponent(outputId)}`, { method: 'GET' });
-      if (res.ok && res.data?.item) {
-        return {
-          ...sanitizeIncomingOutput(res.data.item),
-          peerId: peer.peerId,
-          peerDeviceName: peer.label || peer.deviceName || '随身工作电脑',
-          peerOnline: true,
-          peerStatusLabel: '在线',
-        };
+    const owners = state.peers.filter(p => p.cachedSnapshot?.recentOutputs?.some(o => o.id === outputId));
+    for (const peer of owners.length ? owners : state.peers) {
+      const cached = sanitizeIncomingOutput(peer.cachedSnapshot?.recentOutputs?.find(o => o.id === outputId));
+      if (cached?.markdown && cached.hasFullMarkdown) return project(peer, cached);
+      if (peer.online) {
+        const res = await callPeer(peer, '/api/peer-node/outputs/' + encodeURIComponent(outputId), { method: 'GET' });
+        if (res.ok && res.data?.item) {
+          const fetched = sanitizeIncomingOutput(res.data.item);
+          if (fetched) return project(peer, fetched, fetched.workspaceId || cached?.workspaceId);
+        }
       }
+      // Never substitute an excerpt for a full, downloadable original.
+      if (cached) return project(peer, { ...cached, hasFullMarkdown: false });
     }
     return null;
   }
@@ -3629,6 +3657,7 @@ export function createPeerMesh({
   function getMergedPeerHandoffs({ sinceDays = 7 } = {}) {
     if (!hasPeers()) return [];
     const cutoffMs = Date.now() - Math.max(1, Number(sinceDays) || 7) * 86_400_000;
+    const label = projectLabels();
     const out = [];
     for (const peer of state.peers) {
       const online = Boolean(peer.online);
@@ -3639,6 +3668,7 @@ export function createPeerMesh({
         if (tsMs > 0 && tsMs < cutoffMs) continue;
         out.push({
           ...h,
+          workspace: label(peer, h.workspace, h.workspaceId),
           peerId: peer.peerId,
           peerDeviceName,
           peerOnline: online,
@@ -3668,13 +3698,14 @@ export function createPeerMesh({
 
   function getMergedPeerWorkspaces() {
     if (!hasPeers()) return [];
+    const label = projectLabels();
     const out = [];
     for (const peer of state.peers) {
       const peerDeviceName = peer.label || peer.deviceName || '随身工作电脑';
       for (const ws of peer.cachedSnapshot?.workspaces || []) {
         out.push({
           id: ws.id,
-          title: ws.title,
+          title: label(peer, ws.title, ws.id),
           peerId: peer.peerId,
           peerDeviceName,
           peerOnline: Boolean(peer.online),
@@ -3700,23 +3731,17 @@ export function createPeerMesh({
     return null;
   }
 
-  function projectDossier(raw) {
-    return store?.projectPeerDossier?.(raw) ?? raw;
-  }
-
-  function onlineDossier(peer, raw) {
-    return raw && projectDossier({
-      ...raw, peerId: peer.peerId, peerDeviceName: peer.label || peer.deviceName || '随身工作电脑',
-      peerOnline: true, peerStatusLabel: '在线',
-    });
-  }
-
   function rememberDossier(peer, dossier) {
     peer.cachedSnapshot ??= sanitizeIncomingSnapshot({});
     const list = peer.cachedSnapshot.dossiers ??= [];
     const index = list.findIndex(d => d.id === dossier.id);
-    if (index >= 0) list[index] = dossier;
-    else list.unshift(dossier);
+    if (index >= 0) {
+      const prior = list[index];
+      if (!dossier.workspaceId && prior.workspaceTitle === dossier.workspaceTitle && prior.workspaceId) {
+        dossier.workspaceId = prior.workspaceId;
+      }
+      list[index] = dossier;
+    } else list.unshift(dossier);
     persist();
   }
 
@@ -3733,7 +3758,7 @@ export function createPeerMesh({
         if (cleanDossier) {
           rememberDossier(peer, cleanDossier);
           return {
-            dossier: onlineDossier(peer, cleanDossier),
+            dossier: publicPeerDossier(peer, cleanDossier),
             messages: cleanDossier.messages || [],
             ...(res.data.compactHistory ? { compactHistory: res.data.compactHistory } : {}),
           };
@@ -3766,7 +3791,7 @@ export function createPeerMesh({
         return {
           ok: true,
           reply: res.data.reply || '',
-          dossier: onlineDossier(peer, cleanDossier),
+          dossier: publicPeerDossier(peer, cleanDossier),
         };
       }
     }
@@ -3777,7 +3802,7 @@ export function createPeerMesh({
       text,
       prompt: text,
     });
-    const receiptReply = '随身电脑当前待机休眠，已暂存这条指令，唤醒后自动继续推进。';
+    const receiptReply = '已排队，等原电脑上线后投递。';
     const cached = (peer.cachedSnapshot?.dossiers || []).find((d) => d.id === sessionId);
     if (cached) {
       const nowIso = new Date().toISOString();
@@ -3813,7 +3838,7 @@ export function createPeerMesh({
         await probeSinglePeerObject(peer).catch(() => {});
         return {
           ok: true,
-          dossier: getMergedPeerDossiers().find((d) => d.id === dossierId) || onlineDossier(peer, sanitizeIncomingDossier(res.data?.dossier)),
+          dossier: getMergedPeerDossiers().find((d) => d.id === dossierId) || publicPeerDossier(peer, sanitizeIncomingDossier(res.data?.dossier)),
         };
       }
     }
@@ -3921,13 +3946,15 @@ export function createPeerMesh({
   }
 
   function getProjectBriefs() {
-    return state.peers.flatMap(peer => projectBriefs(peer.cachedSnapshot || {}));
+    const label = projectLabels();
+    return state.peers.flatMap(peer => projectBriefs(peer.cachedSnapshot || {}, (title, id) => label(peer, title, id)));
   }
 
   function buildInheritedContextBlock({ workspace = null, maxItems = 6 } = {}) {
     if (store?.getConnectors?.().contextMode !== 'full_local') return '';
     const key = text => String(text || '').trim().normalize('NFC').toLowerCase();
     const wsKey = key(workspace);
+    const label = projectLabels();
     const lines = [];
     let remaining = 6400;
     function append(line) {
@@ -3941,8 +3968,8 @@ export function createPeerMesh({
       const name = cleanIndexText(peer.label || peer.deviceName, 60) || '随身工作电脑';
       const snap = peer.cachedSnapshot || {};
       const match = (snap.workspaces || []).find(w => wsKey && key(w.id) === wsKey);
-      const target = match ? key(match.title) : wsKey;
-      const briefs = projectBriefs(snap).filter(b => !target || key(b.title) === target);
+      const target = match ? key(label(peer, match.title, match.id)) : wsKey;
+      const briefs = projectBriefs(snap, (title, id) => label(peer, title, id)).filter(b => !target || key(b.title) === target);
       if (!briefs.length) continue;
       const sync = Date.parse(peer.lastSyncAt || snap.ts || '');
       append(name + (Number.isFinite(sync) ? ' · 同步于 ' + new Date(sync).toISOString() : ''));
@@ -3979,14 +4006,37 @@ export function createPeerMesh({
       return { action: 'run_local', inheritedContext: '' };
     }
 
+    const targets = workspace ? getMergedPeerWorkspaces().filter(w =>
+      (!peerId || peerId === w.peerId) && (w.id === workspace || normalizeWorkspaceKey(w.title) === normalizeWorkspaceKey(workspace))) : [];
+    if (targets.length > 1) throw new Error('有多个同名项目，请选择具体工作区。');
+    const destination = targets[0];
+    if (destination) {
+      const owner = state.peers.find(p => p.peerId === destination.peerId);
+      if (!peerHasWorkspace(owner, workspace)) {
+        // A qualified display title must resolve to the grant on its original computer.
+        peerId = owner.peerId;
+        workspace = destination.id;
+        requirePeerLocal = true;
+      } else if (workspace === destination.id) {
+        peerId = owner.peerId;
+      }
+    }
     const explicitPeer = peerId ? state.peers.find((p) => p.peerId === peerId) : null;
+    if (peerId && !explicitPeer) throw new Error('原电脑已解除配对，未派发任务。');
     const wsMatchedPeers = workspace ? state.peers.filter((p) => peerHasWorkspace(p, workspace)) : [];
+    if (workspace && !destination) {
+      if (!explicitPeer && hasLocalWorkspace && target === 'auto') return { action: 'run_local', inheritedContext: '' };
+      const matches = (explicitPeer?.cachedSnapshot?.workspaces || []).filter(w =>
+        normalizeWorkspaceKey(w.title) === normalizeWorkspaceKey(workspace));
+      if ((wsMatchedPeers.length && matches.length !== 1) || String(workspace).endsWith(' · 归属待核对')) {
+        throw new Error('同名项目的归属待核对，请选择具体工作区。');
+      }
+    }
     const onlineWsPeer = wsMatchedPeers.find((p) => p.online);
     const onlinePreferredPeer = state.peers.find((p) => p.online && p.preferPeerForWorkstation !== false);
 
-    const chosenOnlinePeer = (explicitPeer?.online ? explicitPeer : null)
-      || onlineWsPeer
-      || onlinePreferredPeer;
+    const chosenOnlinePeer = explicitPeer ? (explicitPeer.online ? explicitPeer : null)
+      : (onlineWsPeer || (!wsMatchedPeers.length ? onlinePreferredPeer : null));
 
     if (chosenOnlinePeer) {
       if (hasUnackedDeltaForPeer(chosenOnlinePeer)) {
@@ -4007,6 +4057,10 @@ export function createPeerMesh({
           status: 'run',
         });
         if (cleanDossier) {
+          if (targets.length === 1) {
+            const grant = chosenOnlinePeer.cachedSnapshot?.workspaces?.find(w => w.id === targets[0].id);
+            if (grant && grant.title === cleanDossier.workspaceTitle) Object.assign(cleanDossier, projectGrant({ workspaceId: grant.id }));
+          }
           rememberDossier(chosenOnlinePeer, cleanDossier);
           onMeshChanged();
         }
@@ -4016,7 +4070,7 @@ export function createPeerMesh({
           peerDeviceName,
           sessionId: res.data.sessionId,
           dossierId: res.data.dossierId || res.data.sessionId,
-          dossier: onlineDossier(chosenOnlinePeer, cleanDossier),
+          dossier: publicPeerDossier(chosenOnlinePeer, cleanDossier),
         };
       }
     }
@@ -4027,7 +4081,7 @@ export function createPeerMesh({
       || state.peers[0];
 
     const isPeerExclusiveWorkspace = Boolean(workspace && wsMatchedPeers.length > 0 && !hasLocalWorkspace);
-    if (offlineTargetPeer && (requirePeerLocal === true || target === 'peer' || isPeerExclusiveWorkspace)) {
+    if (offlineTargetPeer && (explicitPeer || requirePeerLocal === true || target === 'peer' || isPeerExclusiveWorkspace)) {
       const queued = await enqueueOrDeliverOutbox(offlineTargetPeer.peerId, {
         kind: 'create_session',
         title,
@@ -4058,10 +4112,11 @@ export function createPeerMesh({
     if (!hasPeers() || store?.getConnectors?.().contextMode !== 'full_local') return '';
     const lines = ['<dot_peer_topology>'];
     let remaining = 2200;
+    const label = projectLabels();
     for (const peer of state.peers) {
       const name = cleanIndexText(peer.label || peer.deviceName, 60) || '随身工作电脑';
       const statusText = peer.online ? '在线' : '待机休眠';
-      const wsNames = (peer.cachedSnapshot?.workspaces || []).filter(w => w && !containsGoogleIsolated(w)).map(w => cleanIndexText(w.title, 60)).filter(Boolean);
+      const wsNames = (peer.cachedSnapshot?.workspaces || []).filter(w => w && !containsGoogleIsolated(w)).map(w => cleanIndexText(label(peer, w.title, w.id), 110)).filter(Boolean);
       const qCount = queuedCountForPeer(peer.peerId);
       const line = `主力工作电脑：${name}（peerId=${cleanIndexText(peer.peerId, 48)}｜状态：${statusText}｜本地仓库：${wsNames.join(', ').slice(0, 1200) || '无'}${qCount ? `｜待唤醒队列：${qCount} 项` : ''}）`;
       if (line.length > remaining) break;

@@ -80,6 +80,7 @@ function normalizeItem(raw) {
     content,
     dueAt: isoOrNull(raw.dueAt),
     dueText: cleanText(raw.dueText, 160) || null,
+    ...(raw.dueText && isoOrNull(raw.dueTextRecordedAt) ? { dueTextRecordedAt: isoOrNull(raw.dueTextRecordedAt) } : {}),
     followUpAt: status === 'open' && checkCount < MAX_CHECKS ? isoOrNull(raw.followUpAt) : null,
     ...(status === 'open' && lease?.id && Number.isFinite(lease.until)
       ? { followUpLease: { id: lease.id, until: lease.until } } : {}),
@@ -272,7 +273,7 @@ export class TrackingItemsStore {
 
   // Only a verified user turn can grant a new budget. Never accept that
   // authority from the model's input object or an automatic wake.
-  upsert(input = {}, { scope = 'local', now = new Date(), userReschedule = false } = {}) {
+  upsert(input = {}, { scope = 'local', now = new Date(), userReschedule = false, mirrored = false } = {}) {
     const targetScope = normalizeScope(scope);
     const nowIso = new Date(now).toISOString();
     const idParam = cleanText(input.id, 120);
@@ -389,6 +390,9 @@ export class TrackingItemsStore {
       content,
       dueAt: resolvedDueAt,
       dueText: resolvedDueText,
+      dueTextRecordedAt: resolvedDueText && (resolvedDueText !== existing?.dueText ||
+        (explicitDeadlineChange && input.dueText && resolvedDueAt !== existing?.dueAt))
+        ? (mirrored ? isoOrNull(input.dueTextRecordedAt) : nowIso) : existing?.dueTextRecordedAt,
       followUpAt,
       followUpLease: settled ? null : existing?.followUpLease,
       followUpInstruction: nextInstruction,
