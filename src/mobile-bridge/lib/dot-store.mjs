@@ -756,7 +756,13 @@ export class DotBridgeStore extends EventEmitter {
     this.entityWiki = new EntityDossierWiki(path.join(stateDir, 'entity-wiki'));
     this.#outboundDeliveryGuard = new OutboundDeliveryGuard(stateDir);
     this.flashback = new FlashbackEngine(this.entityWiki, path.join(stateDir, 'flashback-history.json'));
-    this.trackingItems = new TrackingItemsStore(path.join(stateDir, 'tracking-items.json'));
+    this.trackingItems = new TrackingItemsStore(path.join(stateDir, 'tracking-items.json'), {
+      beginStandbyCheck: () => {
+        const mesh = this.peerMesh;
+        if (!mesh?.isActingAsOfflineStandby?.()) return null;
+        return checks => mesh.recordStandbyMutation('tracking_checked', { checks }, { startedOffline: true });
+      },
+    });
     this.delegationLedger = createDelegationLedger(path.join(stateDir, 'delegation-ledger.json'));
     this.decisionGate = createDecisionGate({
       stateDir,
@@ -9369,9 +9375,12 @@ export class DotBridgeStore extends EventEmitter {
       entityWikiPages: wikiPages,
       reminders: this.state.reminders,
       reminderLedger: list(this.state.reminderLedger).slice(0, 120),
-      trackingItems: this.trackingItems.list({ scope: 'local', includeDone: true }).slice(0, 80).map(item =>
+      trackingItems: this.trackingItems.list({ scope: 'local', includeDone: true }).map(item =>
         item.status === 'open' && !item.followUpAt && item.linkedReminderId && item.endpointKind === 'reminder' && queuedAt.has(item.id)
-          ? { ...item, followUpAt: queuedAt.get(item.id) } : item),
+          ? { ...item, followUpAt: queuedAt.get(item.id) } : item)
+        // Keep the portable limit, but do not let older due checks fall behind inactive rows.
+        .sort((a, b) => Number(!!b.followUpAt) - Number(!!a.followUpAt)
+          || (a.followUpAt && b.followUpAt ? a.followUpAt.localeCompare(b.followUpAt) : 0)).slice(0, 80),
       soloDocuments: safeSoloDocuments.map(doc => ({ ...doc, markdown: doc.markdown.slice(0, 65_536) })),
       library: portableLibrary,
       eligibleAttachments,
@@ -9628,6 +9637,9 @@ export class DotBridgeStore extends EventEmitter {
           } else {
             this.trackingItems.upsert({
               id: trk.id,
+              updatedAt: trk.updatedAt,
+              checkCount: trk.checkCount,
+              revision: trk.revision,
               ...(trk.idempotencyKey ? { idempotencyKey: trk.idempotencyKey } : {}),
               kind: trk.kind || 'todo',
               content: trk.content,
@@ -9872,7 +9884,9 @@ export class DotBridgeStore extends EventEmitter {
       removedLibraryItems = libMerge.appliedTombstones || 0;
     }
 
+    const mergedChecks = this.trackingItems.mergePeerChecks(delta.trackingChecks);
     const receiptSummary = {
+      ...(Array.isArray(delta.trackingChecks) ? { mergedChecks } : {}),
       mergedMessages,
       mergedReminders,
       mergedMemories,

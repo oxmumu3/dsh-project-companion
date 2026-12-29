@@ -361,7 +361,7 @@ function sanitizePortableWikiPage(raw) {
 
 function sanitizePortableTrackingItem(raw) {
   if (!raw || typeof raw !== 'object' || containsGoogleIsolated(raw)) return null;
-  const id = String(raw.id || '').trim().slice(0, 100);
+  const id = String(raw.id || '').trim().slice(0, 120);
   const content = sanitizeCrossAgentText(raw.content || '', '', 240);
   if (!id || !content) return null;
   return {
@@ -375,11 +375,13 @@ function sanitizePortableTrackingItem(raw) {
       ? { dueTextRecordedAt: new Date(raw.dueTextRecordedAt).toISOString() } : {}),
     ...(typeof raw.dueAt === 'string' ? { dueAt: raw.dueAt } : {}),
     ...(typeof raw.followUpAt === 'string' || raw.followUpAt === null ? { followUpAt: raw.followUpAt } : {}),
+    ...(Number.isSafeInteger(raw.revision) && raw.revision > 0 ? { revision: raw.revision } : {}),
+    ...(Number.isInteger(raw.checkCount) && raw.checkCount >= 0 ? { checkCount: raw.checkCount } : {}),
     ...(['reminder','check_in','outcome'].includes(raw.endpointKind) ? { endpointKind: raw.endpointKind } : {}),
     ...(typeof raw.linkedReminderId === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(raw.linkedReminderId) ? { linkedReminderId: raw.linkedReminderId } : {}),
     ...(typeof raw.receiptMessageId === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(raw.receiptMessageId) ? { receiptMessageId: raw.receiptMessageId } : {}),
     ...(typeof raw.followUpInstruction === 'string' ? { followUpInstruction: sanitizeCrossAgentText(raw.followUpInstruction, '', 200) } : {}),
-    updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : new Date().toISOString(),
+    updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : null,
   };
 }
 
@@ -878,7 +880,7 @@ export function createPeerMesh({
 
   // --- Standby Delta Recording & Materialization (#10B & #10C) ---
 
-  function recordStandbyMutation(kind, payload = {}) {
+  function recordStandbyMutation(kind, payload = {}, { startedOffline = false } = {}) {
     if (!hasPeers() || applyingMirrorOrMerge) return null;
     // Record delta whenever Primary workstation peer is offline (or while unacked delta is still active)
     const primaryPeers = state.peers.filter((p) => p.preferPeerForWorkstation !== false);
@@ -886,7 +888,7 @@ export function createPeerMesh({
     const anyOfflineOrUnacked = targetPeers.some(
       (p) => !isPeerLeaseFresh(p) || (Number(p.ackedDeltaSeq || 0) < state.standbyDeltaSeq),
     );
-    if (!anyOfflineOrUnacked) return null;
+    if (!anyOfflineOrUnacked && !(kind === 'tracking_checked' && startedOffline)) return null;
     if (containsGoogleIsolated(payload)) return null;
 
     state.standbyDeltaSeq += 1;
@@ -937,6 +939,7 @@ export function createPeerMesh({
     const removedMemoryIds = new Set();
     const wikiByKey = new Map();
     const trackById = new Map();
+    const trackingChecks = [];
     const dossierById = new Map();
     const docById = new Map();
     const libraryById = new Map();
@@ -989,6 +992,12 @@ export function createPeerMesh({
       } else if (entry.kind === 'wiki_upsert') {
         const cleanPage = sanitizePortableWikiPage(p);
         if (cleanPage) wikiByKey.set(cleanPage.key, cleanPage);
+      } else if (entry.kind === 'tracking_checked' && Array.isArray(p.checks)) {
+        for (const check of p.checks) {
+          if (!check || typeof check !== 'object') continue;
+          const { id, revision, followUpAt, checkCount, baseUpdatedAt, checkedAt } = check;
+          trackingChecks.push({ id, revision, followUpAt, checkCount, baseUpdatedAt, checkedAt });
+        }
       } else if (entry.kind === 'tracking_upsert') {
         const cleanTrack = sanitizePortableTrackingItem(p);
         if (cleanTrack) trackById.set(cleanTrack.id, cleanTrack);
@@ -1035,6 +1044,7 @@ export function createPeerMesh({
       removedMemoryIds: [...removedMemoryIds],
       entityWikiPages: [...wikiByKey.values()],
       trackingItems: [...trackById.values()],
+      ...(trackingChecks.length ? { trackingChecks } : {}),
       dossiers: [...dossierById.values()],
       documents: [...docById.values()],
       libraryItems: [...libraryById.values()],

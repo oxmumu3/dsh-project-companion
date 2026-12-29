@@ -93,6 +93,8 @@ function normalizeItem(raw) {
     note: cleanText(raw.note, 500) || null,
     sourceRef: cleanText(raw.sourceRef, 300) || null,
     checkCount,
+    ...(isoOrNull(raw.lastCheckedAtSlot) ? { lastCheckedAtSlot: isoOrNull(raw.lastCheckedAtSlot) } : {}),
+    ...(Number.isInteger(raw.peerBaseCount) ? { peerBaseCount: raw.peerBaseCount } : {}),
     createdAt: isoOrNull(raw.createdAt) || new Date().toISOString(),
     updatedAt: isoOrNull(raw.updatedAt) || new Date().toISOString(),
   };
@@ -103,7 +105,7 @@ function withoutLease({ followUpLease, closedByWakeId, ...item }) {
 }
 
 function publicItem(raw) {
-  const item = withoutLease(raw);
+  const { lastCheckedAtSlot, peerBaseCount, ...item } = withoutLease(raw);
   const followUpState = item.status === 'done' ? 'done'
     : item.checkCount >= MAX_CHECKS ? 'paused'
       : item.followUpAt ? 'scheduled' : 'waiting_event';
@@ -123,7 +125,8 @@ function normalizeMatchText(text) {
 export class TrackingItemsStore {
   #running = new Map();
 
-  constructor(filePath) {
+  constructor(filePath, { beginStandbyCheck } = {}) {
+    this.beginStandbyCheck = beginStandbyCheck;
     this.filePath = filePath;
     this.items = this.#load();
   }
@@ -192,6 +195,7 @@ export class TrackingItemsStore {
         && previous.checkCount === item.checkCount;
     });
     if (!due.length) return run([]);
+    const onChecked = scope === 'local' ? this.beginStandbyCheck?.() : null;
     const ids = new Set(due.map(item => item.id));
     const lease = { id: crypto.randomUUID(), until: new Date(now).getTime() + FOLLOW_UP_LEASE_MS };
     this.#replaceItems(this.items.map(item => item.scope === scope && ids.has(item.id)
@@ -215,15 +219,18 @@ export class TrackingItemsStore {
       const matches = item => item.scope === scope && item.followUpLease?.id === lease.id
         && (!selection || (selection.id === item.id && Number(selection.revision) === item.revision));
       if (!this.items.some(matches)) return;
-      this.#replaceItems(this.items.map(item => matches(item)
-        ? {
-            ...item,
-            followUpLease: undefined,
-            followUpAt: null,
-            checkCount: item.checkCount + 1,
-            updatedAt: new Date(now).toISOString(),
-          }
-        : item));
+      const checkedAt = new Date(now).toISOString();
+      const receipts = [];
+      this.#replaceItems(this.items.map(item => {
+        if (!matches(item)) return item;
+        if (onChecked) receipts.push({
+          id: item.id, revision: item.revision, followUpAt: item.followUpAt, checkCount: item.peerBaseCount ?? item.checkCount,
+          baseUpdatedAt: item.updatedAt, checkedAt,
+        });
+        return { ...withoutLease(item), peerBaseCount: undefined, lastCheckedAtSlot: item.followUpAt,
+          followUpAt: null, checkCount: item.checkCount + 1, updatedAt: checkedAt };
+      }));
+      if (receipts.length) onChecked(receipts);
     };
     // A single model wake can check several unrelated matters. Omitted and failed
     // items retain their own lease and retry budget even if a sibling was accepted.
@@ -244,6 +251,34 @@ export class TrackingItemsStore {
     return result;
   }
 
+  // A check consumes a scheduled slot. It never closes the item, creates
+  // a missing one, overwrites an edit, or carries content across the wire.
+  mergePeerChecks(receipts) {
+    if (!Array.isArray(receipts) || !receipts.length) return 0;
+    const matches = new Map();
+    for (const r of receipts) {
+      if (!r || typeof r.id !== 'string' || !r.id || r.id.length > 120 ||
+          !Number.isSafeInteger(r.revision) || r.revision < 1 ||
+          !Number.isInteger(r.checkCount) || r.checkCount < 0 || r.checkCount >= MAX_CHECKS ||
+          ![r.followUpAt, r.checkedAt, r.baseUpdatedAt].every(x => typeof x === 'string' && isoOrNull(x) === x) ||
+          r.followUpAt > r.checkedAt || r.baseUpdatedAt > r.checkedAt ||
+          Date.parse(r.checkedAt) > Date.now() + 5 * 60_000) continue;
+      matches.set(r.id, r);
+    }
+    let count = 0;
+    const next = this.items.map(item => {
+      const r = matches.get(item.id);
+      if (!r || item.scope !== 'local' || item.status !== 'open' ||
+          item.followUpLease?.until > Date.now() || this.#running.has('local:' + item.id) ||
+          item.updatedAt !== r.baseUpdatedAt || item.followUpAt !== r.followUpAt ||
+          item.checkCount !== r.checkCount || item.revision !== r.revision) return item;
+      count++;
+      return { ...withoutLease(item), lastCheckedAtSlot: item.followUpAt, followUpAt: null, checkCount: item.checkCount + 1, updatedAt: r.checkedAt };
+    });
+    if (count) this.#replaceItems(next);
+    return count;
+  }
+
   #replaceItems(items) {
     const previous = this.items;
     this.items = items;
@@ -262,6 +297,7 @@ export class TrackingItemsStore {
     const nowIso = new Date(now).toISOString();
     const claimed = {
       ...item,
+      lastCheckedAtSlot: item.followUpAt,
       followUpAt: null,
       checkCount: item.checkCount + 1,
       updatedAt: nowIso,
@@ -379,9 +415,37 @@ export class TrackingItemsStore {
       || existing.followUpInstruction !== nextInstruction
       || existing.note !== (input.note !== undefined ? (cleanText(input.note, 500) || null) : (existing?.note ?? null));
 
+    // Only a signed snapshot can supply source version metadata. Older
+    // receivers used arrival time and did not copy the primary's check count.
+    const sourceTime = mirrored ? isoOrNull(input.updatedAt) : null;
+    const hasCount = mirrored && Number.isInteger(input.checkCount)
+      && input.checkCount >= 0 && input.checkCount <= MAX_CHECKS;
+    const sourceRevision = sourceTime && hasCount && Number.isSafeInteger(input.revision)
+      && input.revision > 0 ? input.revision : null;
+    const advanced = existing && sourceRevision && sourceRevision > existing.revision;
+    if (mirrored && existing) {
+      const sameSlot = followUpAt && existing.followUpAt === followUpAt;
+      const alignLegacy = sameSlot && hasCount && !businessChanged
+        && existing.linkedReminderId === (input.linkedReminderId || undefined)
+        && existing.idempotencyKey === (keyParam || null);
+      if (existing.id !== idParam || existing.status === 'done' ||
+          (sourceRevision && sourceRevision < existing.revision) ||
+          existing.followUpLease?.until > Date.now() || this.#running.has(targetScope + ':' + existing.id) ||
+          (!advanced && followUpAt && existing.lastCheckedAtSlot === followUpAt) ||
+          (!sourceTime && existing.lastCheckedAtSlot) ||
+          (sourceTime && sourceTime <= existing.updatedAt && !alignLegacy)) {
+        return { created: false, item: publicItem(existing) };
+      }
+      if (!advanced && !businessChanged && sourceTime === existing.updatedAt &&
+          (!hasCount || input.checkCount === (existing.peerBaseCount ?? existing.checkCount))) {
+        return { created: false, item: publicItem(existing) };
+      }
+    }
+    const mirrorCount = hasCount && existing?.followUpAt === followUpAt
+      ? Math.max(checked, input.checkCount) : input.checkCount;
     const next = normalizeItem({
       id: existing?.id || idParam || `trk-${crypto.randomUUID().slice(0, 12)}`,
-      revision: existing ? (businessChanged ? existing.revision + 1 : existing.revision) : 1,
+      revision: sourceRevision ?? (existing ? (businessChanged ? existing.revision + 1 : existing.revision) : 1),
       idempotencyKey: keyParam || existing?.idempotencyKey || null,
       kind,
       endpointKind,
@@ -407,9 +471,12 @@ export class TrackingItemsStore {
       closedByWakeId: status === 'done' ? (existing?.closedByWakeId ?? null) : null,
       note: input.note !== undefined ? input.note : existing?.note ?? null,
       sourceRef: input.sourceRef !== undefined ? input.sourceRef : existing?.sourceRef ?? null,
-      checkCount: resume ? 0 : checked,
+      checkCount: hasCount ? mirrorCount : resume ? 0 : checked,
+      lastCheckedAtSlot: userReschedule || advanced ? null : hasCount && input.followUpAt === null
+        && input.checkCount > (existing?.checkCount ?? 0) ? existing?.followUpAt : existing?.lastCheckedAtSlot,
+      peerBaseCount: hasCount && mirrorCount !== input.checkCount ? input.checkCount : undefined,
       createdAt: existing?.createdAt ?? nowIso,
-      updatedAt: businessChanged ? nowIso : (existing?.updatedAt ?? nowIso),
+      updatedAt: sourceTime || (businessChanged ? nowIso : (existing?.updatedAt ?? nowIso)),
     });
 
     if (existingIdx >= 0) {
