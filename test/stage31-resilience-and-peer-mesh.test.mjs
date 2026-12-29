@@ -607,6 +607,11 @@ test('Stage 31.2: Live 2-Node Primary (MBP) <-> Standby (Mac Mini) Mirror, Feder
   assert.equal(miniBoot1.snapshot.reminders.some((r) => r.id === seedRemId && r.text === '给客户发测试包说明'), true);
   assert.equal(miniBoot1.snapshot.memoryItems.some((m) => m.text.includes('跨端汇报先给结论')), true);
   assert.equal(miniBoot1.snapshot.dossiers.some((d) => d.title === '整理 Alpha 架构清单' && d.peerDeviceName === '随身 MacBook Pro'), true);
+  const mirroredCard = miniBoot1.snapshot.dossiers.find(d => d.title === '整理 Alpha 架构清单');
+  assert.deepEqual(mirroredCard.timeline, []);
+  const liveDetail = await miniSrv.store.peerMesh.federateGetSession(mirroredCard.id);
+  assert.equal(liveDetail.dossier.peerOnline, true);
+  assert.deepEqual(liveDetail.dossier.timeline, []);
   assert.ok(miniSrv.store.entityWiki.readPage('project', 'alpha-workstation'));
 
   // All 4 external agent types from MBP appear in Mini's cross-agent overview with preserved IDs

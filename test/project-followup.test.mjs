@@ -553,3 +553,10 @@ test('an old project-only Family follow-up cannot borrow a renewed source delega
  await h.reopen();await h.adapter.resume(args);h.advance(30);await h.tick();assert.deepEqual(h.messages,[],'restart must not update a saved plan binding');assert.deepEqual(sent,[]);
  await delegation.close();
 });
+
+test('an execution host cannot accept a local check under an identical directory name',async t=>{
+  const h=await harness(t);h.setBinding(null);
+  h.ctx.get('workingDirectory').host=()=>({id:'remote',cwd:h.root});
+  await assert.rejects(h.adapter.checkOnce(onceArgs(h)),/root|native|project/i);
+  assert.equal(h.schedulers.length,0);
+});

@@ -15,3 +15,10 @@ test('oversized or forked sessions fail before reading content',async()=>{for(co
 test('working-directory changes and revocation during page discard result',async()=>{for(const kind of ['cwd','grant']){const f=fixture(),page=f.controller.page;f.controller.page=async(...a)=>{const r=await page(...a);kind==='cwd'?f.setCwd('/other'):f.revoke();return r;};await assert.rejects(f.host.readSession(f.snapshot.grants[0],'s1',{snapshot:f.snapshot}));}});
 test('dedicated conversation is native-created once per request and never submitted',async()=>{const f=fixture(),result=await f.host.create({projectId:'goal1'});assert.match(result.sessionId,/^dot-goal-/);assert.equal(f.created,1);assert.equal(await f.host.verify(result.sessionId,{projectId:'goal1',linked:false}),true);assert.equal(await f.host.verify('family_owner_1',{linked:true}),false);assert.equal(await f.host.verify(result.sessionId,{projectId:'other',linked:false}),false);assert.deepEqual(f.calls,[]);});
 test('restart trusts only persisted goal linkage plus ordinary dedicated header',async()=>{const f=fixture();f.setHeader({id:'dot-goal-old',isSeeded:false});assert.equal(await f.host.verify('dot-goal-old',{projectId:'goal1',linked:true}),true);assert.equal(await f.host.verify('dot-goal-old',{projectId:'goal1',linked:false}),false);f.setHeader({id:'dot-goal-old',isSeeded:false,origin:'subagent'});assert.equal(await f.host.verify('dot-goal-old',{linked:true}),false);});
+
+test('a remote execution host is not a local grant even at the identical cwd',async()=>{
+ const f=fixture(),project=f.controller.projections;
+ f.controller.projections=async()=>{const result=await project();result.values.workingDirectoryHost={id:'remote',cwd:result.values.workingDirectory};return result;};
+ await assert.rejects(f.host.readSession(f.snapshot.grants[0],'s1',{snapshot:f.snapshot}));
+ assert.deepEqual(f.calls,[]);
+});

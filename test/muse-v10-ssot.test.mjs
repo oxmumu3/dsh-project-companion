@@ -593,3 +593,13 @@ test('finished consultations move to history only after transcript coverage and 
   await ledger.apply({...scope,kind:'start'});
   assert.equal((await host.snapshot()).todayFocus.state,'doing');
 });
+
+test('workspace-root/change suppresses out-of-scope and remote artifacts on return', async () => {
+  for (const data of [{cwd:'/other/project'}, {cwd:'/work/project',host:{id:'remote',cwd:'/work/project'}}]) {
+    const {host, id, append} = await transcriptFixture({pageSize:1});
+    append('workspace-root/change', 0, data);
+    append('todo/write', 1, {todos:[{content:'Other scope'}]});
+    append('workspace-root/change', 2, {cwd:'/work/project'});
+    assert.equal((await host.readSession(id)).artifactKind, 'none');
+  }
+});

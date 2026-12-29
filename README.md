@@ -180,3 +180,10 @@ DSH Dot 的部分机制设计受到以下开源社区项目的思路启发（**�
 - [simplexai-labs/linger](https://github.com/simplexai-labs/linger)：零向量双路检索、实体档案引用守恒与触景生情联想、跨源事件聚合并发、静默过夜延期队列、静态 Prompt 前缀缓存分离与跨文字漂移检测，以及点击前遮挡检测、域名风控路由记忆、CJK 裸链标点截断、单轮重复回复守卫、远端白名单路由与仅限本机解锁后钥匙串、`At-Most-Once` 出站防重栅栏、严格线性时间 Markdown 清洗与 `O_NOFOLLOW` 附件安全流式传输、实体 Wiki 阅读态去噪、20 秒前台静默窗、`SIGSTOP/SIGCONT` 休眠唤醒混沌验真、长静音 PCM 压缩等机制思路。
 
 [linger desktop-v0.2.7](https://github.com/simplexai-labs/linger/tree/desktop-v0.2.7) 也启发了单页人工交接、关键进度截图、审批失效和录音恢复等设计。Dot 独立实现，未复制上游源码。可选本地转录通过独立进程调用用户自行安装的 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) 命令行程序，包内不含该程序或模型。
+
+
+### 本机主动巡检的模型授权
+
+默认沿用 Harness 的 headless 配置。桌面已登录时，后台任务仍可能缺少模型授权。若希望本机主动巡检通过官方账号使用 deepseek-flash，可在桥接程序所在的 Mac 上执行 `dot-mobile-bridge local-chief-model deepseek-account --accept-usage`。该操作允许后续巡检消耗本机当前登录账号的额度，含重新登录后的账号。已有显式 API Key 时仍优先使用原配置。切换账号前请先恢复默认。
+
+用 `dot-mobile-bridge local-chief-model status` 查看选择，用 `dot-mobile-bridge local-chief-model default` 取消。选择只保存在本机，不向配对设备同步，不复制凭据，也不修改全局 headless 配置。缺少授权或余额不足时，本机主动巡检在当前进程中等待约 15 分钟后再尝试。查验授权状态与实际模型调用成功是两项独立检查。

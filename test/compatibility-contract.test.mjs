@@ -29,3 +29,20 @@ test('desktop 0.3.0 RC1, RC2, RC3, RC4 and RC5 run native and PTC registry on th
   assert.throws(() => validateCompatibility(metadata, '0.3.0-alpha.1'));
   assert.throws(() => validateCompatibility(metadata, '0.3.0-rc.6'));
 });
+
+test('0.4 RCs pin their host ABI and reject untested versions', async () => {
+  const {planSdk} = await import('../scripts/ci-sdk.mjs');
+  for (const sdk of ['0.4.0-rc.1', '0.4.0-rc.2']) {
+    const {dependencies, compatibilityOverride} = await planSdk(['--sdk', sdk, '--plan']);
+    assert.equal(compatibilityOverride, false);
+    assert.equal(dependencies['@deepseek-ai/cordis'], '4.3.0');
+    assert.equal(dependencies['@deepseek-ai/schemastery'], '3.21.0');
+    for (const name of ['dsh-tool-registry-native','dsh-tool-registry-ptc','dsh-session-projection','dsh-session-store','dsh-session-data','dsh-session-data-persisted']) {
+      assert.equal(dependencies['@deepseek-ai/' + name], sdk);
+    }
+    assert.ok(metadata.engines.dsh.split(' || ').includes(sdk));
+  }
+  for (const version of ['0.4.0-rc.3', '0.4.0', '0.4.1-alpha.1']) {
+    assert.throws(() => validateCompatibility(metadata, version));
+  }
+});

@@ -1,3 +1,4 @@
+import { classifyBackgroundFailure } from './background-health.mjs';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -392,7 +393,7 @@ export async function runLocalChiefWake({
         }
         return freshId;
       },
-      ...(typeof store.dshRunner === 'function' ? {} : { permissionMode: 'danger-full-access', approvalPolicy: 'never', fallbackHeadless: true }),
+      ...(typeof store.dshRunner === 'function' ? {} : { permissionMode: 'danger-full-access', approvalPolicy: 'never', fallbackHeadless: true, localChiefStateDir: store.stateDir }),
       extraEnv: {
         DOT_BRIDGE_STATE_DIR: store.stateDir,
         DOT_CHIEF_WAKE_ID: ephemeralId,
@@ -413,8 +414,9 @@ export async function runLocalChiefWake({
     const stagedWidgets = store.consumeChiefWakeWidgets?.(ephemeralId) ?? [];
     const structuredRaw = store.consumeChiefWake?.(ephemeralId) ?? null;
     if (!res?.ok && !structuredRaw) {
-      console.error('[proactive-chief] local wake error:', res?.error || 'runner_failed');
-      return { action: 'failed', error: res?.error || 'runner_failed' };
+      const error = res?.code === 'ACCOUNT_QUOTA' ? 'ACCOUNT_QUOTA' : res?.error || 'runner_failed';
+      console.error('[proactive-chief] local wake error:', classifyBackgroundFailure(error).code);
+      return { action: 'failed', error };
     }
     if (dueFollowUps.length && !structuredRaw && !String(res?.replyText ?? '').trim()) {
       return { action: 'failed', error: 'empty_follow_up_result' };

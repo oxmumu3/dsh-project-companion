@@ -239,6 +239,7 @@ function matchWikiPageForWorkspace(workspaceTitle, wikiPages) {
  * into unified long-lived workstreams without exposing multiple bot personas.
  */
 export function buildWorkstreams({
+  limit = 20,
   authorizedWorkspaces = [],
   allSessions = [],
   routines = [],
@@ -324,5 +325,5 @@ export function buildWorkstreams({
     return (Date.parse(b.updatedAt || 0) || 0) - (Date.parse(a.updatedAt || 0) || 0);
   });
 
-  return workstreams.slice(0, 20);
+  return workstreams.slice(0, limit);
 }

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { readStoredWorkspaces } from './workspace-roots.mjs';
 import { sanitizeRemoteAuthUrl } from './channel-pipeline.mjs';
 import { readSuperProductivityConfigSync } from './super-productivity.mjs';
 import {
@@ -93,10 +94,11 @@ function localWorkspace(grant, catalog) {
   if (!record(grant) || typeof grant.root !== 'string' || !path.isAbsolute(grant.root) ||
       path.resolve(grant.root) !== grant.root || grant.id !== 'project_' + hash(grant.root).slice(0, 24) ||
       typeof grant.workspaceId !== 'string' || !grant.workspaceId || !isoDate(grant.grantedAt)) return null;
-  const workspace = catalog?.[grant.workspaceId];
+  const workspace = catalog && Object.hasOwn(catalog, grant.workspaceId) ? catalog[grant.workspaceId] : null;
   // Desktop stores unregistered but granted live roots with a synthetic identity.
   const synthetic = grant.workspaceId === grant.id;
-  if (catalog && !synthetic && (!record(workspace) || workspace.path !== grant.root)) return null;
+  if (!synthetic && (!record(workspace) || workspace.path !== grant.root)) return null;
+  if (synthetic && catalog && Object.values(catalog).some(row => row.path === grant.root)) return null;
   try {
     const root = fs.realpathSync(grant.root);
     if (!fs.statSync(root).isDirectory() || root !== grant.root) return null;
@@ -189,8 +191,7 @@ export function createConnectorLedger({
     return readOptional(() => {
       const grant = workspaceAccess().row;
       const workspace = readOwnedJson(home, workspaceFile);
-      const catalog = workspace === null ? null : workspace?.tables?.workspaces;
-      if (workspace !== null && !record(catalog)) return [];
+      const catalog = workspace === null ? null : readStoredWorkspaces(workspace);
       return grant.grants.map(row => localWorkspace(row, catalog)).filter(Boolean);
     }, []);
   }

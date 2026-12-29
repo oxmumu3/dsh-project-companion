@@ -1,3 +1,4 @@
+import { mergeBriefs, projectWindow } from './project-briefs.mjs';
 import crypto, { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -1669,6 +1670,18 @@ export class DotBridgeStore extends EventEmitter {
     };
   }
 
+  // Mobile decodes one dossier schema for both local and mirrored projects.
+  projectPeerDossier(raw) {
+    const view = publicDossier(raw);
+    return {
+      ...view,
+      statusLabel: sanitizeForMobileText(raw.statusLabel, view.statusLabel),
+      isLiveRunning: Boolean(raw.peerOnline && view.status === 'run'),
+      peerId: raw.peerId, peerDeviceName: raw.peerDeviceName,
+      peerOnline: raw.peerOnline, peerStatusLabel: raw.peerStatusLabel,
+    };
+  }
+
   getHealthActivityCounts() {
     const pendingActions = Object.values(this.state.pendingActions || {}).filter((item) => visibleApproval(item)?.status === 'pending').length;
     const pendingDesktopApprovals = (this.dshProjection?.desktopDossiers || [])
@@ -2469,6 +2482,16 @@ export class DotBridgeStore extends EventEmitter {
       prunedBytes,
       prunedFiles,
     };
+  }
+
+  // Reuse the export guard for linked messages and every attachment version.
+  getStandbyLibraryTitles() {
+    const { items } = this.libraryStore.listPublic({ limit: 12 });
+    if (!items.length) return [];
+    const blocked = this.#createBatchAttachmentProtectionChecker();
+    const isAttProtected = att => att?.privacyScope === 'google_isolated' || att?.scope === 'google_isolated' || blocked(att);
+    return items.filter(item => item?.primaryAttachment && item.scope !== 'google_isolated'
+      && !this.#isLibraryItemGoogleProtected(item, { isAttProtected })).map(item => item.title);
   }
 
   #isLibraryItemGoogleProtected(item, { isAttProtected = null, isSessionAllowed = null } = {}) {
@@ -3464,12 +3487,12 @@ export class DotBridgeStore extends EventEmitter {
     });
     const peerOutputs = this.peerMesh?.hasPeers?.() ? this.peerMesh.getMergedPeerOutputs() : [];
     const seenOutputIds = new Set(localOutputs.map((o) => o.id));
-    const recentOutputs = [
+    const sortedOutputs = [
       ...localOutputs,
       ...peerOutputs.filter((o) => o?.id && !seenOutputIds.has(o.id)),
     ]
-      .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
-      .slice(0, 24);
+      .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0));
+    const recentOutputs = peerOutputs.length ? projectWindow(sortedOutputs, 24, row => row.workspaceTitle) : sortedOutputs.slice(0, 24);
     const mergedPendingInputs = this.peerMesh?.hasPeers?.()
       ? [...this.desktopPendingInputs, ...this.peerMesh.getOnlinePeerPendingInputs()]
       : this.desktopPendingInputs;
@@ -3487,13 +3510,15 @@ export class DotBridgeStore extends EventEmitter {
       }
       return base;
     })();
-    const workstreams = buildWorkstreams({
-      authorizedWorkspaces,
+    const briefs = this.peerMesh?.getProjectBriefs?.() || [];
+    const workstreams = mergeBriefs(buildWorkstreams({
+      authorizedWorkspaces: briefs.length ? mergedWorkspacesSummary : authorizedWorkspaces,
+      limit: briefs.length ? 128 : 20,
       allSessions: allSessionsRes.sessions,
       routines: this.state.routines,
       wikiPages,
       recentOutputs,
-    });
+    }), briefs, mergedWorkspacesSummary.slice(0, authorizedWorkspaces.length));
     const scheduleItems = this.#scheduleItems();
     const proposals = this.getOnboardingProposals({
       activeDossiers,
@@ -8949,8 +8974,7 @@ export class DotBridgeStore extends EventEmitter {
       fullSessionsForOutputs.push(fullDossier);
     }
 
-    const localSessions = allSafeLocalSessions
-      .slice(0, 120)
+    const localSessions = projectWindow(allSafeLocalSessions, 120, item => item.workspaceTitle)
       .map((d, idx) => {
         const needMessages = idx < TOP_RECENT_WITH_MESSAGES;
         const needDoc = isDocCandidate(d);

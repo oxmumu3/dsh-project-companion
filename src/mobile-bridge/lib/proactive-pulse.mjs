@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { classifyBackgroundFailure } from './background-health.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -520,6 +521,7 @@ export function createStage4ProactivePulse({
   readSettings = () => null, readRules = () => [], lastChatActivity = () => null, clock = () => new Date(),
 } = {}) {
   const watermarks = createPulseWatermarks({ readers, ledger });
+  let localModelRetryAt = 0;
   let inFlight;
   let lastPoll;
   const MAX_DEFERRED_ITEMS = 12;
@@ -787,10 +789,15 @@ export function createStage4ProactivePulse({
 
     if (!outcome || outcome.action === 'failed') {
       if (groups.length) watermarks.retry(groups, now);
-      onStageFailure?.(google ? 'google_chief' : 'local_chief', outcome?.error || 'chief_wake_failed', now);
+      const failure = outcome?.error || 'chief_wake_failed';
+      if (!google && ['model_auth_missing', 'balance_insufficient'].includes(classifyBackgroundFailure(failure).code)) {
+        localModelRetryAt = now.getTime() + 15 * 60_000;
+      }
+      onStageFailure?.(google ? 'google_chief' : 'local_chief', failure, now);
       return false;
     }
 
+    if (!google) localModelRetryAt = 0;
     const settle = async () => {
       outcome.settleFollowUps?.();
       onStageSuccess?.(google ? 'google_chief' : 'local_chief', now);
@@ -1099,14 +1106,17 @@ export function createStage4ProactivePulse({
     }
 
     if (shouldYield()) return yieldPending();
-    const localDueFollowUps = typeof readDueFollowUps === 'function' ? await readDueFollowUps('local', now) : [];
+    // During a model authorization or balance cooldown, leave local changes queued and follow-ups
+    // unclaimed. Other sources and reminder preparation continue independently.
+    const localReady = force || now.getTime() >= localModelRetryAt;
+    const localDueFollowUps = localReady && typeof readDueFollowUps === 'function' ? await readDueFollowUps('local', now) : [];
     const googleDueFollowUps = googleAvailable && typeof readDueFollowUps === 'function'
       ? await readDueFollowUps('google_isolated', now)
       : [];
 
     const hasReadyEvents = watermarks.ready(now, sources);
     if (hasReadyEvents || localDueFollowUps.length > 0 || googleDueFollowUps.length > 0) {
-      const localGroups = hasReadyEvents ? await watermarks.collect(now, watermarks.localSources) : [];
+      const localGroups = localReady && hasReadyEvents ? await watermarks.collect(now, watermarks.localSources) : [];
       const googleGroups = (hasReadyEvents && googleAvailable) ? await watermarks.collect(now, GOOGLE_PULSE_SOURCES) : [];
       if (shouldYield()) return yieldPending();
 

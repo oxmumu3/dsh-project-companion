@@ -142,10 +142,11 @@ function extractTranscriptSignals(records, {id, cwd, grant, contextMode, through
       signals.nativeDocumentPath = event.data.files.find(file => typeof file?.path === 'string' && /\.(?:md|markdown)$/i.test(file.path))?.path;
       signals.documentAt = Number(event.time) || 0;
       if (!signals.cwdChanged) signals.documentCwd = cwd;
-    } else if (grant && event.type === 'working-directory/change' && typeof event.data?.cwd === 'string') {
+    } else if (grant && (event.type === 'workspace-root/change' || event.type === 'working-directory/change')) {
+      const local = event.data?.host === undefined && typeof event.data?.cwd === 'string' ? event.data.cwd : '';
       signals.cwdChanged = true;
-      if (signals.checklist?.length && signals.todoCwd === undefined) signals.todoCwd = event.data.cwd;
-      if (signals.nativeDocumentPath && signals.documentCwd === undefined) signals.documentCwd = event.data.cwd;
+      if (signals.checklist?.length && signals.todoCwd === undefined) signals.todoCwd = local;
+      if (signals.nativeDocumentPath && signals.documentCwd === undefined) signals.documentCwd = local;
     } else if (includeMessages && signals.messages.length < messageLimit) {
       const isUser = event.type === 'user/message' && event.data?.source?.kind === 'user';
       const isAssistant = event.type === 'assistant/message' && event.data?.interrupted !== true;
@@ -273,7 +274,7 @@ export function createMuseSessionHost({ctx, ledger, workspaceAccess, foregroundS
       const projection = await api.projections({sessionId: id}, signal);
       const cwd = projection?.values?.workingDirectory;
       if (projection?.kind !== 'sequenced' || !Number.isSafeInteger(projection.asOfSeq) ||
-        projection.asOfSeq < 0 || typeof cwd !== 'string' ||
+        projection.asOfSeq < 0 || projection.values?.workingDirectoryHost != null || typeof cwd !== 'string' ||
         (cwd !== header.cwd && (!selected || !await permits({...header, cwd})))) return emptyTranscript();
       const contextMode = selected?.snapshot.contextMode;
       const grant = selected?.grant;

@@ -1,3 +1,4 @@
+import { localChiefAccount, localChiefPatch } from './local-chief-account.mjs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -271,6 +272,7 @@ export async function runDshHeadlessTurn({
   approvalPolicy = null,
   extraEnv = null,
   dshCliPath = process.env.DOT_DSH_CLI_PATH || DEFAULT_DSH_CLI_PATH,
+  localChiefStateDir = null,
   spawnImpl = spawn,
 } = {}) {
   const args = [
@@ -287,6 +289,9 @@ export async function runDshHeadlessTurn({
     && fs.existsSync(path.join(dshHome, '.credentials.yaml'))
     ? readDeepSeekApiKey(dshHome)
     : null;
+  if (!process.env.DEEPSEEK_API_KEY && !extraEnv?.DEEPSEEK_API_KEY && !resolvedApiKey && localChiefAccount(localChiefStateDir)) {
+    args.splice(2, 0, '--patch', localChiefPatch);
+  }
   let stderr = '';
   let child;
   try {

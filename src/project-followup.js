@@ -192,6 +192,7 @@ export function createProjectFollowup(options={}){
     const agent=ctx.get('agents')?.get(entry.meta.sessionId);
     if(!agent||String(agent.id)!==entry.meta.sessionId||entry.nativeAgent&&entry.nativeAgent!==agent)return;
     const directory=agent.ctx?.get?.('workingDirectory')??ctx.get('workingDirectory',false);
+    if(directory?.host?.(agent.session)!==undefined)return;
     const cwd=typeof directory?.get==='function'?directory.get(agent.session):agent.session?.header?.cwd;
     if(typeof cwd!=='string'||!isAbsolute(cwd)||resolve(cwd)!==cwd)return;
     if(cwd===entry.root)return agent;

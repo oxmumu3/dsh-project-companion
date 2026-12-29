@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+export {readWorkspaceRegistry} from './mobile-bridge/lib/workspace-roots.mjs';
 import {basename,dirname,isAbsolute,resolve} from 'node:path';
 
 const clean=(value,max=80)=>String(value??'').replace(/[\u0000-\u001f\u007f]/g,' ').replace(/\s+/g,' ').trim().slice(0,max);

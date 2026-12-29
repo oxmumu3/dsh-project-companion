@@ -2,6 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {isAbsolute,resolve} from 'node:path';
 import {createUserMessage} from '@deepseek-ai/dsh-llm';
 import {safeProjectRoot} from './sources.js';
+import {readWorkspaceRegistry} from './project-catalog.js';
 import {isGoogleWorkspaceSource} from './google-data-isolation.js';
 
 export function isChildAgent(agent){
@@ -14,8 +15,26 @@ export function effectiveCwd(ctx,subject){
   const session=subject?.session??subject;
   if(!session)return null;
   const directory=subject?.ctx?.get?.('workingDirectory')??ctx.get('workingDirectory');
+  if(directory?.host?.(session)!==undefined)return null;
   const value=typeof directory?.get==='function'?directory.get(session):session.header?.cwd;
   return typeof value==='string'&&isAbsolute(value)?resolve(value):null;
+}
+
+// v3 can register several workspaces at one path. Pin one exact identity
+// before a cold create/resume and re-check it after asynchronous host calls.
+function bindEnvironment(ctx,project){
+  const registry=ctx.get('workspaceRegistry',false);
+  if(registry?.environments===undefined)return null;
+  const read=()=>readWorkspaceRegistry(registry).find(row=>row.path===project.root);
+  const row=read();
+  if(!row||project.workspaceId!==undefined&&project.workspaceId!==row.id)throw new Error('无法确认唯一的本机工作区，尚未提交任务。');
+  return{id:row.id,current(sessionId){
+    try{
+      if(ctx.get('workspaceRegistry',false)!==registry||!registry.environments)return false;
+      const latest=read();
+      return latest?.id===row.id&&(sessionId===undefined||latest.sessionIds.includes(String(sessionId)));
+    }catch{return false;}
+  }};
 }
 
 const clean=error=>String(error?.message??error).replace(/[\u0000-\u001f\u007f]/g,' ').slice(0,200);
@@ -79,7 +98,7 @@ export function createCoordinator({ctx,service,owner,liveAgents,taskResults,read
     signal.throwIfAborted();
     return sameBinding(binding,trusted.binding);
   }
-  async function submit(target,project,task,signal,{cold=false,agent,callId,trusted,authorizeAdmission,authorizeAdmissionSync,authorizeProjectSync,resolveProject,ledgerKey,familyOrigin,reviewOrigin,googleSources=[],retainHandle=()=>{}}={}){
+  async function submit(target,project,task,signal,{cold=false,workspace,agent,callId,trusted,authorizeAdmission,authorizeAdmissionSync,authorizeProjectSync,resolveProject,ledgerKey,familyOrigin,reviewOrigin,googleSources=[],retainHandle=()=>{}}={}){
     const routing={resolveProject};
     signal.throwIfAborted();
     if(!await trustedRoute(project,agent,trusted,signal,routing))return blocked('上次交办的项目会话或原微信绑定已变化，尚未提交；请重新选定目标会话。');
@@ -133,6 +152,7 @@ export function createCoordinator({ctx,service,owner,liveAgents,taskResults,read
       const check=await assertTargetAllowed(target,googleSources);
       if(check&&check.allowed===false)return rejectPrepared(blocked(check.message||'目标会话当前使用的模型不可处理 Google Workspace 资料，尚未提交任务。'));
     }
+    if(workspace&&(!workspace.current(target.id)||effectiveCwd(ctx,target)!==project.root))return rejectPrepared(blocked('目标会话已离开原本机工作区，尚未提交任务。'));
     // No await between the final status check and official synchronous inbox admission.
     try{retainHandle();target.followup(message);if(googleSources.length&&typeof onTargetAdmitted==='function'){try{onTargetAdmitted(target,googleSources);}catch{}}}catch{
       return rejectPrepared(uncertainResult('目标会话的接收结果不确定，已停止自动重试；可以查询最近交办状态。'),true);
@@ -152,6 +172,8 @@ export function createCoordinator({ctx,service,owner,liveAgents,taskResults,read
     if(meta.reviewOrigin&&typeof service.refreshCoordinationTarget==='function')await service.refreshCoordinationTarget(owner(agent),{projectId:project.id,projectRoot:project.root,authorizeSync:meta.authorizeAdmissionSync});
     project=await targetFor(project.id,meta);
     if(!project)return blocked('这个项目已取消关注，尚未提交任务。');
+    const workspace=bindEnvironment(ctx,project);
+    meta={...meta,workspace};
     let live=liveAgents(ctx).filter(target=>withinProject(target,project));
     if(selector!==undefined){
       const views=live.map(target=>sessionView(ctx,target));
@@ -206,11 +228,12 @@ export function createCoordinator({ctx,service,owner,liveAgents,taskResults,read
         await setupAgent(agentCtx,restored);
       };
       if(!await preAdmission(meta))throw new Error('原 Owner 请求或项目授权已变化');
+      if(workspace&&(!workspace.current(ids[0])||(!ids.length&&typeof sessionController?.create!=='function')))throw new Error('本机工作区或会话归属无法确认');
       if(ids.length)handle=await agents.resume({resumeSessionId:ids[0],setup,signal});
       else if(typeof sessionController?.create!=='function')handle=await agents.create({sessionId:`session-${randomUUID()}`,meta:{cwd:project.root,...(presets.defaultId?{agentPreset:presets.defaultId}:{})},setup,signal});
       else{
         const sessionId=`session-${randomUUID()}`;
-        const created=await sessionController.create({sessionId,cwd:project.root,agentPreset:'standard'});
+        const created=await sessionController.create({sessionId,...(workspace?{workspaceId:workspace.id}:{cwd:project.root}),agentPreset:'standard'});
         const createdId=typeof created?.sessionId==='string'?created.sessionId:typeof created?.id==='string'?created.id:sessionId;
         let createdAgent=created?.agent??null;
         if(!createdAgent&&typeof sessionController.resolveAgent==='function')createdAgent=(await sessionController.resolveAgent(createdId))?.agent??null;
@@ -220,16 +243,17 @@ export function createCoordinator({ctx,service,owner,liveAgents,taskResults,read
         handle={agent:createdAgent,dispose:async()=>{}};
       }
       handles.add(handle);signal.throwIfAborted();
-      if(!handle?.agent||String(handle.agent.id)!==String(ids[0]??handle.agent.id)||effectiveCwd(ctx,handle.agent)!==project.root||isChildAgent(handle.agent))throw new Error('恢复后的会话目录或身份与目标项目不一致');
+      if(!handle?.agent||workspace&&!workspace.current(handle.agent.id)||String(handle.agent.id)!==String(ids[0]??handle.agent.id)||effectiveCwd(ctx,handle.agent)!==project.root||isChildAgent(handle.agent))throw new Error('恢复后的会话目录或身份与目标项目不一致');
       if(!await trustedRoute(project,agent,trusted,signal,meta))throw new Error('原微信绑定或项目目标已变化，未提交任务');
       // A trusted restore is already a member; re-watching could undo a concurrent unwatch.
       if(!trusted&&!meta.resolveProject&&!meta.reviewOrigin)await service.act(owner(agent),{action:'watch',project:project.root});
       if(!await preAdmission(meta))throw new Error('原 Owner 请求或项目授权已变化');
-      const workspace=await ctx.get('workspaceRegistry')?.resolveByPath?.(project.root);
+      // v3 sessionController.create already attaches to the exact workspace.
+      const legacy=workspace?null:await ctx.get('workspaceRegistry')?.resolveByPath?.(project.root);
       // Workspace accounting belongs to the original project; changing the effective
       // directory must not reassign the persisted session to a different workspace.
       const original=handle.agent.session?.header?.cwd;
-      if(typeof original==='string'&&isAbsolute(original)&&resolve(original)===project.root&&typeof workspace?.attachSession==='function')await workspace.attachSession(String(handle.agent.id));
+      if(typeof original==='string'&&isAbsolute(original)&&resolve(original)===project.root&&typeof legacy?.attachSession==='function')await legacy.attachSession(String(handle.agent.id));
       if(meta.reviewOrigin&&typeof service.refreshCoordinationTarget==='function')await service.refreshCoordinationTarget(owner(agent),{projectId:project.id,projectRoot:project.root,authorizeSync:meta.authorizeAdmissionSync});
       signal.throwIfAborted();
       // Revalidate after asynchronous mounting/accounting and before task admission.

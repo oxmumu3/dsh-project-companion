@@ -16,6 +16,7 @@ export function createWelcomeGuard({ ctx, authorize } = {}) {
   const cwdOf = agent => {
     try {
       const directory = agent.ctx?.get?.('workingDirectory', false) ?? ctx.get('workingDirectory', false);
+      if (directory?.host?.(agent.session) !== undefined) return undefined;
       const value = typeof directory?.get === 'function' ? directory.get(agent.session) : agent.session?.header?.cwd;
       return typeof value === 'string' && isAbsolute(value) && value.length <= 4096 ? resolve(value) : undefined;
     } catch { return undefined; }

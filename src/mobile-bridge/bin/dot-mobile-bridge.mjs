@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { localChiefAccount, setLocalChiefAccount } from '../lib/local-chief-account.mjs';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { isIPv6 } from 'node:net';
@@ -66,6 +67,13 @@ async function main() {
   const cmd = process.argv[2] || 'pair';
   const stateDir = resolveStateDir();
   const dshHome = resolveDshHome();
+
+  if (cmd === 'local-chief-model') {
+    const mode = process.argv[3] || 'status';
+    if (mode !== 'status') setLocalChiefAccount(stateDir, mode, process.argv[4]);
+    console.log(localChiefAccount(stateDir) ? 'deepseek-account (explicit API key still takes priority)' : 'default');
+    return;
+  }
 
   if (cmd === 'serve') {
     const instance = createDotMobileServer({

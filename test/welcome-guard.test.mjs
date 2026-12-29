@@ -211,3 +211,9 @@ test('missing mandatory host capabilities are rejected by admit without an uncer
   assert.equal(guard.admit({}).accepted, false);
   await guard.close();
 });
+
+test('the welcome read cannot run on a non-local execution host', async t => {
+  const h = await harness(t);
+  h.ctx.get('workingDirectory').host = () => ({id:'remote',cwd:h.agent.session.header.cwd});
+  assert.equal(h.admit().accepted, false);
+});

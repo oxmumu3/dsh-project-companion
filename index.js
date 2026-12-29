@@ -79,7 +79,7 @@ import {createFamilyWorkbenchConnection} from './src/family-workbench-route.js';
 import {bindingRevision} from './src/workbench-scope.js';
 import {createWorkbench,registerWorkbenchRoute,registerDesktopConversationRoute} from './src/workbench.js';
 import {createWorkbenchActions,registerWorkbenchActionsRoute} from './src/workbench-actions.js';
-import {createProjectCatalog} from './src/project-catalog.js';
+import {createProjectCatalog,readWorkspaceRegistry} from './src/project-catalog.js';
 import {createProjectCatalogController,registerProjectCatalogRoute} from './src/project-catalog-route.js';
 import {createWorkspaceAccess,workspaceAccessRowSchema} from './src/workspace-access.js';
 import {createWorkspaceAccessController,registerWorkspaceAccessRoute} from './src/workspace-access-route.js';
@@ -158,7 +158,7 @@ function discover(ctx){
   const rows=[];
   // Official workspace service; effective live directories are the compatibility fallback.
   const registry=ctx.get('workspaceRegistry',false);
-  if(typeof registry?.list==='function')for(const workspace of registry.list()){
+  if(typeof registry?.list==='function')for(const workspace of readWorkspaceRegistry(registry)){
     if(typeof workspace.path==='string')rows.push({id:workspace.id,root:workspace.path,label:workspace.title,sessionIds:Array.isArray(workspace.sessionIds)?workspace.sessionIds:[]});
   }
   for(const agent of liveAgents(ctx)){const root=effectiveCwd(ctx,agent);if(root)rows.push({root,label:root.split('/').at(-1),sessionIds:[String(agent.id)]});}
@@ -323,7 +323,7 @@ export async function installCompanion(ctx,options={}){
     },
   });
   const projectCatalog=createProjectCatalog({
-    readRegistered:()=>{const registry=ctx.get('workspaceRegistry',false);if(typeof registry?.list!=='function')throw new Error('Registered catalog unavailable');return registry.list();},
+    readRegistered:()=>readWorkspaceRegistry(ctx.get('workspaceRegistry',false)),
     readWatched:async()=>(await table.get('profile'))?.projects??[],isClosed:()=>disposed,
   });
   // Desktop Owner metadata is independent of WeChat. New grants are empty;
@@ -1113,7 +1113,7 @@ export async function installCompanion(ctx,options={}){
     routeState:request=>familyDelegate.routeState(request),
     resolveWorkspace(root){
       if(typeof root!=='string'||!root.startsWith('/')||resolve(root)!==root)return null;
-      try{const rows=ctx.get('workspaceRegistry',false)?.list?.();if(!Array.isArray(rows))return null;const matches=rows.filter(row=>row?.path===root&&typeof row.id==='string'&&row.id);return matches.length===1&&rows.filter(row=>row?.id===matches[0].id).length===1?{workspaceId:matches[0].id,path:root}:null;}catch{return null;}
+      try{const rows=readWorkspaceRegistry(ctx.get('workspaceRegistry',false));if(!Array.isArray(rows))return null;const matches=rows.filter(row=>row?.path===root&&typeof row.id==='string'&&row.id);return matches.length===1&&rows.filter(row=>row?.id===matches[0].id).length===1?{workspaceId:matches[0].id,path:root}:null;}catch{return null;}
     },
     async recheck(scope,{root,loopId}={}){
       if(!await familyDelegate.recheck(scope)||root&&!await authorizeRoot(root)||await service.isPaused())return false;
@@ -1314,7 +1314,7 @@ export async function installCompanion(ctx,options={}){
   async function familyPlanFor(scope,args){
     const project=await service.coordinationTarget(args.project);
     if(!project)throw new Error('请明确要跟进的已关注项目；本次未更改计划。');
-    const watched=await service.watchedProjects();let registry;try{registry=ctx.get('workspaceRegistry',false)?.list?.();}catch{}
+    const watched=await service.watchedProjects();let registry;try{registry=readWorkspaceRegistry(ctx.get('workspaceRegistry',false));}catch{}
     if(!Array.isArray(registry))throw new Error('无法确认项目名称，本次未更改计划。');
     const aliases=row=>[row.label,row.root?.split('/').at(-1),...registry.filter(r=>r.path===row.root).map(r=>r.title)].filter(name=>typeof name==='string'&&name.trim().length>=2).map(name=>name.trim());
     const text=scope.userText??'',trusted=/(?:刚才|继续|这份简报)/u.test(text)&&typeof scope.previousUserText==='string'?scope.previousUserText+'。'+text:text;
@@ -1334,7 +1334,7 @@ export async function installCompanion(ctx,options={}){
       const text=scope.userText??'';
       const trusted=/(?:刚才|继续|上一|那份|上次)/.test(text)&&typeof scope.previousUserText==='string'?scope.previousUserText+'。'+text:text;
       const watched=await service.watchedProjects();let registry;
-      try{registry=ctx.get('workspaceRegistry',false)?.list?.();}catch{}
+      try{registry=readWorkspaceRegistry(ctx.get('workspaceRegistry',false));}catch{}
       if(!Array.isArray(registry))throw new Error('无法确认项目名称，本次未读取。');
       const aliases=row=>[row.label,row.root?.split('/').at(-1),...registry.filter(r=>r.path===row.root).map(r=>r.title)].filter(name=>typeof name==='string'&&name.trim().length>=2).map(name=>name.trim());
       const mentioned=name=>{const escaped=name.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');return new RegExp('(?<![A-Za-z0-9_])'+escaped+'(?![A-Za-z0-9_])','iu').test(trusted);};
@@ -1637,7 +1637,7 @@ export async function installCompanion(ctx,options={}){
   }
   const registeredOwnerTarget=async reference=>{
     if(typeof service.registeredProjectTarget==='function')return service.registeredProjectTarget(reference);
-    try{const rows=ctx.get('workspaceRegistry',false)?.list?.();if(!Array.isArray(rows)||await service.isPaused())return null;
+    try{const rows=readWorkspaceRegistry(ctx.get('workspaceRegistry',false));if(!Array.isArray(rows)||await service.isPaused())return null;
       const matches=rows.filter(row=>row&&typeof row.id==='string'&&typeof row.path==='string'&&row.path.startsWith('/')&&resolve(row.path)===row.path&&[row.id,row.path,row.title,'project_'+createHash('sha256').update(row.path).digest('hex').slice(0,24)].includes(reference));
       if(matches.length!==1)return null;const row=matches[0];if(rows.filter(other=>other?.id===row.id||other?.path===row.path).length!==1||!Array.isArray(row.sessionIds))return null;
       return{id:'project_'+createHash('sha256').update(row.path).digest('hex').slice(0,24),workspaceId:row.id,root:row.path,label:row.title??row.path.split('/').at(-1),sessionIds:[...row.sessionIds]};
@@ -1645,7 +1645,7 @@ export async function installCompanion(ctx,options={}){
   };
   const registeredOwnerCurrent=scope=>{
     if(typeof service.authorizeRegisteredCoordinationSync==='function')return service.authorizeRegisteredCoordinationSync(scope);
-    try{if(service.coordinationPausedSync?.()!==false)return false;const rows=ctx.get('workspaceRegistry',false)?.list?.();if(!Array.isArray(rows))return false;const matches=rows.filter(row=>row?.id===scope.workspaceId||row?.path===scope.projectRoot);return matches.length===1&&matches[0].id===scope.workspaceId&&matches[0].path===scope.projectRoot&&Array.isArray(matches[0].sessionIds)&&matches[0].sessionIds.includes(scope.sessionId);}catch{return false;}
+    try{if(service.coordinationPausedSync?.()!==false)return false;const rows=readWorkspaceRegistry(ctx.get('workspaceRegistry',false));if(!Array.isArray(rows))return false;const matches=rows.filter(row=>row?.id===scope.workspaceId||row?.path===scope.projectRoot);return matches.length===1&&matches[0].id===scope.workspaceId&&matches[0].path===scope.projectRoot&&Array.isArray(matches[0].sessionIds)&&matches[0].sessionIds.includes(scope.sessionId);}catch{return false;}
   };
   const familyProject=createFamilyProjectAdmission({getBridge:getFamilyBridge,resolveTarget:registeredOwnerTarget,isCurrent:scope=>familyDelegate.current(scope),recheck:scope=>familyDelegate.recheck(scope),isPaused:()=>service.isPaused(),canCoordinate:registeredOwnerCurrent});
   const coordinate=createCoordinator({ctx,service,owner:agent=>owner(ctx,agent),liveAgents,taskResults,readBinding,lifecycleSignal:lifecycle.signal,authorizeReviewHandoff:(caller,input)=>personalReview.handoff(caller,input),assertTargetAllowed:target=>checkAgentGoogleAllowed(target),onTargetAdmitted:(target,sources)=>googleIsolation.markSessionTainted(String(target.id),sources)});

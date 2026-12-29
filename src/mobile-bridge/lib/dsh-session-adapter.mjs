@@ -22,7 +22,8 @@ const SESSION_ORIGINS = ['user', 'proactive_prebake', 'adopted_prebake'];
 const STAGE4_PROFILE_FIELDS = ['stage4Memory', 'proactiveSettings'];
 const stringWithin = (value, max) => typeof value === 'string' && value.length <= max;
 const validId = value => stringWithin(value, 200) && value.length > 0 && !/[\u0000-\u001f\u007f]/.test(value);
-const childSession = header => header.origin === 'subagent' || header.origin === 'side';
+const changedScope = Symbol('session changed directory or execution host');
+const excludedSession = header => header[changedScope] || header.origin === 'subagent' || header.origin === 'side';
 const familySession = id => /^family[_-]/.test(id);
 const butlerSession = id => typeof id === 'string' && id.startsWith('dot-butler-');
 const hiddenInternalSession = id => familySession(id) || butlerSession(id);
@@ -248,6 +249,18 @@ function findLog(home, dir, version = null) {
     const header = JSON.parse(lines.shift());
     if (header?.type !== 'session' || !count(header.version) || header.version !== Number(match[1] ?? 0) ||
         !validId(header.id) || !isoDate(header.createdAt)) return null;
+    // The offline JSONL adapter has a single root for the entire transcript.
+    // Do not attribute history or relative artifacts to a stale session header.
+    for (const line of lines) {
+      if (!line.includes('change') && !line.includes('\\u')) continue;
+      const event = readOptional(() => JSON.parse(line));
+      if (event?.type !== 'workspace-root/change' && event?.type !== 'working-directory/change') continue;
+      if (event.data?.host !== undefined || typeof event.data?.cwd !== 'string' || event.data.cwd !== header.cwd) {
+        header[changedScope] = true;
+        lines.length = 0;
+        break;
+      }
+    }
     return { header, lines, signature: createHash('sha256').update(entry.bytes).digest('hex') };
   });
 }
@@ -572,11 +585,16 @@ export function createDshSessionAdapter({
     if (first?.length) return first;
     return index(true).get(segment) ?? [];
   }
-  function locateNative(id) {
+  function locateNative(id, requireLocal = false) {
     if (!validId(id) || familySession(id)) return null;
     for (const dir of dirsForSegment(sessionSegment(id))) {
       const native = findLog(home, dir, 4);
-      if (native?.header.id === id && !childSession(native.header)) return { dir, native };
+      if (native?.header.id !== id) continue;
+      if (excludedSession(native.header)) {
+        if (requireLocal) throw storageError('WORKSPACE_NOT_AUTHORIZED', '会话目录或执行主机无法核对');
+        return null;
+      }
+      return { dir, native };
     }
     return null;
   }
@@ -591,7 +609,7 @@ export function createDshSessionAdapter({
       const found = statFindEntry(dir);
       const native = found?.native ?? null;
       if (!native || native.header.id !== row.sessionId) continue;
-      if (childSession(native.header)) return null;
+      if (excludedSession(native.header)) return null;
       if (local ? native.header.cwd !== undefined : !workspaceFor(native.header.cwd, [workspace])) continue;
       return { dir, native: found.native, parsed: found?.parsed ?? null, pending: found?.pending ?? null, workspace };
     }
@@ -754,7 +772,7 @@ export function createDshSessionAdapter({
   function workspaceRootForSession(id, workspacePath) {
     const workspaces = grants();
     const explicit = workspacePath === undefined ? null : requireWorkspace(workspacePath, workspaces);
-    const linked = locateNative(id);
+    const linked = locateNative(id, true);
     const row = linked ? null : readOptional(ledger)?.row.sessions.find(item => item.sessionId === id);
     const root = linked ? linked.native.header.cwd : row?.root ?? workspacePath;
     if (root === undefined || (!linked && root === privateRoot)) return null;
@@ -1267,7 +1285,7 @@ export function createDshSessionAdapter({
     if (!workspace || workspace.root !== cwd) return false;
     const dir = path.join(sessionRoot, projectDirectory(workspace.root), sessionSegment(id));
     const entry = statFindEntry(dir, 4);
-    return entry?.native.header.id === id && !childSession(entry.native.header)
+    return entry?.native.header.id === id && !excludedSession(entry.native.header)
       && Boolean(workspaceFor(entry.native.header.cwd, [workspace]));
   }
 
@@ -1278,8 +1296,8 @@ export function createDshSessionAdapter({
     const directories = index();
     for (const dir of directories.get(sessionSegment(id)) ?? []) {
       const entry = statFindEntry(dir, 4);
-      if (entry?.native.header.id !== id || childSession(entry.native.header)) continue;
-      if (!workspaceFor(entry.native.header.cwd, [workspace])) {
+      if (entry?.native.header.id !== id) continue;
+      if (excludedSession(entry.native.header) || !workspaceFor(entry.native.header.cwd, [workspace])) {
         throw storageError('WORKSPACE_NOT_AUTHORIZED', '管家工作区授权已变更');
       }
       return { id, dir, created: false, cwd: entry.native.header.cwd,
@@ -1385,7 +1403,7 @@ export function createDshSessionAdapter({
     if (!entry?.native) return null;
     const id = entry.native.header.id;
     const isButler = Boolean(butlerSessionId && id === butlerSessionId);
-    if (familySession(id) || childSession(entry.native.header)) return null;
+    if (familySession(id) || excludedSession(entry.native.header)) return null;
     if (butlerSession(id) && !isButler) return null;
 
     const effectiveContextMode = contextMode ?? getContextMode();
@@ -1631,7 +1649,7 @@ export function createDshSessionAdapter({
     const now = nowIso();
     for (const dir of dirsForSegment(sessionSegment(id))) {
       const entry = statFindEntry(dir);
-      if (entry?.native.header.id !== id || childSession(entry.native.header)) continue;
+      if (entry?.native.header.id !== id || excludedSession(entry.native.header)) continue;
       const projected = projectRawEntry(dir, entry, row, workspaces, now, { butlerSessionId, includeMessages: true });
       if (!projected) return null;
       return prebake ? { ...projected, origin: prebake.origin, prebakeTrigger: prebake.prebakeTrigger } : projected;

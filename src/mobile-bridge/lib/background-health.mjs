@@ -18,7 +18,26 @@ function redactFailureText(raw) {
 }
 
 export function classifyBackgroundFailure(error) {
-  const raw = redactFailureText(error?.message || error || '');
+  const message = String(error?.message || error || '');
+  // A provider error can follow several lines of CLI startup diagnostics.
+  // Classify before display truncation, but never retain those diagnostics.
+  if (/\bno api key for provider\b/i.test(message)) return {
+    code: 'model_auth_missing',
+    hint: '这台 Mac 的后台巡检没有可用的模型授权。请在电脑端核对模型配置，恢复后会自动复查。',
+    detail: 'Missing model authorization',
+  };
+  if (/\bACCOUNT_QUOTA\b|\binsufficient balance\b|余额不足/i.test(message)) return {
+    code: 'balance_insufficient',
+    hint: '当前模型账号余额不足。请在电脑上查看账号与余额，恢复后会自动复查。',
+    detail: 'Insufficient model account balance',
+  };
+  if (message === 'chief_delivery_failed') return {
+    code: 'delivery_failed', hint: '主动提醒未能交给通知通道，请在电脑端检查连接。', detail: message,
+  };
+  if (message === 'empty_follow_up_result') return {
+    code: 'empty_result', hint: '复查没有返回有效结果，请在电脑端检查模型运行状态。', detail: message,
+  };
+  const raw = redactFailureText(message);
   const low = raw.toLowerCase();
   if (/401|403|unauthori|invalid_grant|token.*expir|auth.*fail|keychain|needs_authorization|未授权|登录失效/.test(low)) {
     return {

@@ -19,10 +19,10 @@ export function createGoalBoardHost({ctx,access,isClosed=()=>false,signal:lifeSi
    const api=controller();if(typeof api?.projections!=='function'||typeof api?.page!=='function')fail();
    const readSignal=signal??new AbortController().signal;
    const projection=await api.projections({sessionId:id},readSignal);await check();
-   if(projection?.kind!=='sequenced'||!Number.isSafeInteger(projection.asOfSeq)||projection.asOfSeq<0||projection.values?.workingDirectory!==grant.root)fail();
+   if(projection?.kind!=='sequenced'||!Number.isSafeInteger(projection.asOfSeq)||projection.asOfSeq<0||projection.values?.workingDirectoryHost!=null||projection.values?.workingDirectory!==grant.root)fail();
    const page=await api.page({address:{kind:'session',sessionId:id},throughSeq:projection.asOfSeq,maxMessages:12},readSignal);await check();
    const after=await stat(id,signal),current=await api.projections({sessionId:id},readSignal);await check();
-   if(after.header.cwd!==grant.root||current?.kind!=='sequenced'||current.values?.workingDirectory!==grant.root||!Array.isArray(page?.records)||page.records.length>20000)fail();
+   if(after.header.cwd!==grant.root||current?.kind!=='sequenced'||current.values?.workingDirectoryHost!=null||current.values?.workingDirectory!==grant.root||!Array.isArray(page?.records)||page.records.length>20000)fail();
    const records=[];for(const row of page.records){const event=row?.type==='event'?row.event:null;if(!Number.isSafeInteger(event?.seq)||event.seq<0||event.seq>projection.asOfSeq)continue;const user=event.type==='user/message',assistant=event.type==='assistant/message';if(!assistant&&(!user||event.data?.source?.kind!=='user'))continue;const content=user?event.data?.content:event.data?.message?.content;if(!Array.isArray(content))continue;const text=cleanGoalSource(content.filter(block=>block?.type==='text'&&typeof block.text==='string').map(block=>block.text).join('\n'),3001);if(!text.trim())continue;records.push({role:user?'user':'assistant',seq:event.seq,text:text.slice(0,3000),truncated:text.length>3000,at:typeof event.time==='number'&&Number.isFinite(event.time)?new Date(event.time).toISOString():null});}
    return{sessionId:id,cwd:grant.root,records:records.slice(-12),hasMore:page.hasMore===true||records.length>12};
   },
