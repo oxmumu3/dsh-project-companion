@@ -146,6 +146,7 @@ const REMOTE_MOBILE_EXACT_ROUTES = Object.freeze({
     '/api/peers/pin',
     '/api/peers/pair',
     '/api/peers/exchange',
+    '/api/peer-node/inspection-balance',
     '/api/attachments/upload',
     '/api/onboarding/accept-proposal',
     '/api/library/save',
