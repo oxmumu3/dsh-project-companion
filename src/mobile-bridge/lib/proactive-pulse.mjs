@@ -982,6 +982,21 @@ export function createStage4ProactivePulse({
       onStageFailure?.(google ? 'google_chief' : 'local_chief', 'chief_delivery_failed', now);
       return false;
     }
+    // A valid reply for one file must not acknowledge other independent
+    // changes in the batch. Keep the source cursor pending, but skip the
+    // revisions explicitly covered (including merged/silent rows) on retry.
+    if (!google && itemized && outcome.structured && changed.length + dueFollowUps.length > 1) {
+      const covered = new Set(results.map(r => r.sourceEventKey).filter(Boolean));
+      if (changed.some(row => row.source === 'workspace' && !covered.has(row.key))) {
+        for (const row of changed) {
+          if (covered.has(row.key)) ledger.daily.seen[row.key] = 'Evaluated';
+        }
+        watermarks.retry(groups, now);
+        onStageFailure?.('local_chief', 'missing_workspace_receipt', now);
+        await save?.();
+        return false;
+      }
+    }
     onStageSuccess?.(google ? 'google_chief' : 'local_chief', now);
     for (const row of changed) ledger.daily.seen[row.key] = 'Evaluated';
     if (groups.length) watermarks.settle(groups);

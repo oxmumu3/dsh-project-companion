@@ -135,7 +135,7 @@ function resolveToolStepDisplay(toolName, rawDetail, explicitLabel) {
   return { label, detail };
 }
 
-function collectTurn(cwd, onEvent) {
+function collectTurn(cwd, onEvent, terminalReplyOnly = false) {
   const steps = new Map();
   const stepTools = new Map();
   const stream = createMobileTextStream(delta => onEvent?.({ type: 'text_delta', delta }));
@@ -144,6 +144,7 @@ function collectTurn(cwd, onEvent) {
   let capturedError = '';
   let capturedCode = '';
   let finalText = '';
+  let hasFinalText = false;
   let reason = null;
   let textTruncated = false;
   let currentStep = { text: '', truncated: false };
@@ -174,6 +175,7 @@ function collectTurn(cwd, onEvent) {
       }
       case 'tool_call':
       case 'tool_start': {
+        currentStep.usedTool = true;
         const stepObj = event.step && typeof event.step === 'object' ? event.step : null;
         const toolName = typeof event.tool === 'string' && event.tool
           ? event.tool
@@ -221,7 +223,7 @@ function collectTurn(cwd, onEvent) {
         if (typeof event.sessionId === 'string' && event.sessionId) nativeSessionId = event.sessionId;
         if (typeof event.cwd === 'string' && event.cwd) nativeCwd = event.cwd;
         const text = event.text ?? event.replyText ?? event.reply;
-        if (typeof text === 'string') finalText = text;
+        if (typeof text === 'string') { finalText = text; hasFinalText = true; }
         reason = event.reason ?? null;
         if (event.ok === false && typeof event.error === 'string') capturedError = event.error;
         if (event.ok === false && typeof event.code === 'string' && event.code.trim()) capturedCode = event.code.trim();
@@ -241,7 +243,13 @@ function collectTurn(cwd, onEvent) {
       await stream.write(finalText.slice(lastTextStep.text.length));
     }
     const streamedText = (await stream.finish()).trim();
-    const replyText = textTruncated && finalText ? stripForbiddenTerms(finalText) : streamedText || stripForbiddenTerms(finalText);
+    // The inspection protocol belongs to the final assistant message only.
+    // A tool preamble is part of the chat stream, never part of the JSON.
+    // Older hosts can omit final.text. Only trust a complete last answer.
+    const terminal = hasFinalText ? finalText
+      : currentStep.truncated || currentStep.usedTool ? '' : currentStep.text;
+    const replyText = terminalReplyOnly ? stripForbiddenTerms(terminal)
+      : textTruncated && finalText ? stripForbiddenTerms(finalText) : streamedText || stripForbiddenTerms(finalText);
     const toolSteps = [...steps.values()].map((step) => {
       if (step.status !== 'run') return step;
       const nextStatus = failed ? 'wait' : 'done';
@@ -294,6 +302,7 @@ async function runHeadlessChild({
   extraEnv = null,
   dshCliPath = process.env.DOT_DSH_CLI_PATH || DEFAULT_DSH_CLI_PATH,
   localChiefStateDir = null,
+  terminalReplyOnly = false,
   spawnImpl = spawn,
 }, guard) {
   const args = [
@@ -305,7 +314,7 @@ async function runHeadlessChild({
     ...(sessionId ? ['--session-id', sessionId] : []),
     '-',
   ];
-  const turn = collectTurn(cwd || os.homedir(), onEvent);
+  const turn = collectTurn(cwd || os.homedir(), onEvent, terminalReplyOnly);
   const resolvedApiKey = !process.env.DEEPSEEK_API_KEY && dshHome
     && fs.existsSync(path.join(dshHome, '.credentials.yaml'))
     ? readDeepSeekApiKey(dshHome)
@@ -501,7 +510,7 @@ export async function runDshLiveOrHeadlessTurn({
   allocateHeadlessSession = null,
   cwd = os.homedir(), sessionId = null, butler = false, agentPreset = null, prompt, onEvent, signal, ...headlessOptions
 } = {}) {
-  const turn = collectTurn(cwd || os.homedir(), onEvent);
+  const turn = collectTurn(cwd || os.homedir(), onEvent, headlessOptions.terminalReplyOnly);
   const failure = () => turn.finish({ failed: true, code: 'gateway_result_unknown', error: GATEWAY_RESULT_UNKNOWN });
   const runHeadless = async (desktopTouched = false) => {
     if (signal?.aborted && !headlessOptions.usageGuard) return failure();
