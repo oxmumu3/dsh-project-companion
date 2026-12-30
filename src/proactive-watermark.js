@@ -9,6 +9,17 @@ const BATCH = 90_000;
 const supported = new Set(['flomo', 'dida', 'ticktick', 'eventkit', 'workspace', 'dsh']);
 const isGoogle = source => isGoogleWorkspaceSource(source) || source === 'google' || source.startsWith('google_');
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+// Partial pages retain only proof of the revisions already classified, even
+// across a day boundary. Re-read and re-authorize all actual events on retry.
+const partialKey = row => 'partial:' + row.source + ':' + hash([row.externalId, row.state]);
+const newDaySeen = (seen, day) => Object.fromEntries(Object.entries(seen)
+  .filter(([key, seenDay]) => seenDay === day || key.startsWith('partial:')));
+function commitSource(next, source, fingerprint) {
+  next.watermarks[source] = fingerprint;
+  for (const key of Object.keys(next.seen)) {
+    if (key.startsWith('partial:' + source + ':')) delete next.seen[key];
+  }
+}
 const text = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : '';
 const xml = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;');
@@ -68,12 +79,13 @@ function supportedProposal(proposal, rows) {
 
 export function createProactiveWatermark({
   store, readSettings = () => DEFAULT_PROACTIVE_SETTINGS, readRules = () => [], readWatermarks = () => [],
-  classifyLocal, classifyGoogle, authorizeEvents = rows => rows, canUseGoogle = () => true,
+  classifyLocal, classifyGoogle, reserveLocal, authorizeEvents = rows => rows, canUseGoogle = () => true,
   rememberCandidates, prepare, dismissPrebake, strongPush, dream,
   canRun = () => true, clock = () => new Date(), timeZone = () => 'Asia/Shanghai', timers = globalThis,
   onChange = () => {}, onError = () => {}, signal,
 } = {}) {
   let state, tail = Promise.resolve(), closed = false, timer, batchTimer, dueAt = 0;
+  let flushing;
   let lastChatAt = -Infinity, lastScanAt = -Infinity, lastScanSlot = '', lastDreamDay = '', batch = new Map(), scanVersion = 0;
 
   function serial(fn) {
@@ -110,6 +122,7 @@ export function createProactiveWatermark({
     batchTimer.unref?.();
   }
   async function scan({scheduled = false} = {}) {
+    if (flushing) await flushing;
     const admission = await serial(async () => {
       if (!await running()) return null;
       const config = await settings();
@@ -124,30 +137,40 @@ export function createProactiveWatermark({
     });
     if (!admission) return {changed: 0};
     const observations = await readWatermarks({signal});
+    if (flushing) await flushing;
     return serial(async () => {
       if (admission !== scanVersion || !await running() || (await settings()).cadence === 'off') return {changed: 0};
       const now = clock().getTime(), {day} = local();
       const next = structuredClone(state);
       if (next.budgetDay !== day) {
         next.budgetDay = day; next.pushed = 0; next.prepared = 0;
-        next.seen = Object.fromEntries(Object.entries(next.seen).filter(([, seenDay]) => seenDay === day));
+        next.seen = newDaySeen(next.seen, day);
       }
       let changed = 0;
       for (const {source, watermark, events = []} of observations ?? []) {
         if (typeof source !== 'string' || !(supported.has(source) || isGoogle(source)) || watermark == null) continue;
         const fingerprint = hash(watermark);
         if ((batch.get(source)?.fingerprint ?? next.watermarks[source]) === fingerprint) continue;
-        const rows = [];
-        for (const event of events.slice(0, 40)) {
+        const rows = [], unique = new Set(), google = isGoogle(source);
+        let overflow = false;
+        for (const event of google ? events.slice(0, 40) : events) {
           if (typeof event?.externalId !== 'string' || !event.externalId || typeof event.state !== 'string') continue;
           const key = hash([source, event.externalId, event.state, day]);
-          if (next.seen[key] === day) continue;
+          if (unique.has(key) || next.seen[key] === day) continue;
+          if (!google && next.seen[partialKey({...event, source})]) {
+            // Keep yesterday's accepted page deduplicated today even after
+            // completing this source and clearing the partial markers.
+            next.seen[key] = day;
+            continue;
+          }
+          if (rows.length === 40) { overflow = true; break; }
+          unique.add(key);
           rows.push({...event, source, key});
         }
-        if (rows.length) batch.set(source, {fingerprint, rows});
+        if (rows.length) batch.set(source, {fingerprint, rows, overflow});
         else {
           batch.delete(source);
-          next.watermarks[source] = fingerprint;
+          commitSource(next, source, fingerprint);
         }
         changed += rows.length;
       }
@@ -206,7 +229,11 @@ export function createProactiveWatermark({
     }
   }
 
-  async function flush() {
+  function flush() {
+    // A second scan cannot enqueue the same uncommitted model page.
+    return flushing ??= flushBatch().finally(() => { flushing = undefined; });
+  }
+  async function flushBatch() {
     const work = await serial(async () => {
       if (!dueAt || clock().getTime() < dueAt || !await running()) return null;
       const config = await settings();
@@ -215,27 +242,32 @@ export function createProactiveWatermark({
       const {day} = local();
       const next = structuredClone(state);
       if (next.budgetDay !== day) {
-        next.budgetDay = day; next.pushed = 0; next.prepared = 0; next.seen = {};
+        next.budgetDay = day; next.pushed = 0; next.prepared = 0; next.seen = newDaySeen(next.seen, day);
       }
-      const localRows = [], googleRows = [];
-      for (const [source, {fingerprint, rows}] of batch) {
-        next.watermarks[source] = fingerprint;
+      const localRows = [], googleRows = [], localSources = new Map();
+      for (const [source, {fingerprint, rows, overflow}] of batch) {
+        const google = isGoogle(source);
+        if (google) next.watermarks[source] = fingerprint;
+        else localSources.set(source, {fingerprint, rows, overflow});
         for (const row of rows) {
           const key = hash([source, row.externalId, row.state, day]);
           if (next.seen[key] === day) continue;
-          next.seen[key] = day;
-          (isGoogle(source) ? googleRows : localRows).push({...row, key});
+          if (google) next.seen[key] = day;
+          (google ? googleRows : localRows).push({...row, key});
         }
       }
       await save(next);
       batch = new Map(); dueAt = 0;
-      return {localRows, googleRows};
+      return {localRows, googleRows, localSources};
     });
     if (!work) return {processed: 0};
-    const {localRows, googleRows} = work;
+    const {localRows, googleRows, localSources} = work;
+    let processed = googleRows.length;
     await Promise.all([[localRows, classifyLocal, false], [googleRows, classifyGoogle, true]].map(async ([rows, classifier, google]) => {
-      if (!rows.length || !classifier || !await running()) return;
+      if (!rows.length || !classifier) return;
+      let started = false, ticket;
       try {
+        if (!await running()) return;
         if (google && !await canUseGoogle()) return;
         const permitted = await authorizeEvents(rows);
         if (!permitted.length || !await running()) return;
@@ -251,13 +283,37 @@ export function createProactiveWatermark({
         }).slice(0, 72);
         const rules = google ? [] : (await readRules()).filter(rule => rule.active && ['manual', 'chat'].includes(rule.sourceKind))
           .map(rule => rule.text).slice(0, 15);
-        const output = await classifier({events: modelRows.map(fenceProactiveEvent), rules, signal, check});
+        if (!google && reserveLocal) {
+          ticket = reserveLocal(modelRows.length);
+          if (!ticket) return;
+        }
+        started = true;
+        const output = await classifier({events: modelRows.map(fenceProactiveEvent), rules, signal, check,
+          ...(!google && ticket ? {ticket} : {})});
         await serial(async () => {
           const config = await settings();
           if (config.cadence === 'off' || !await running()) return;
           const current = local();
-          if (state.budgetDay !== current.day) await save({...state, budgetDay: current.day, pushed: 0, prepared: 0});
+          if (state.budgetDay !== current.day) await save({...state, budgetDay: current.day, pushed: 0, prepared: 0,
+            seen: newDaySeen(state.seen, current.day)});
           const confirmed = await authorizeEvents(modelRows);
+          if (!google) {
+            if (output == null || output.ok === false || !confirmed.length) return;
+            const next = structuredClone(state);
+            const accepted = new Set(confirmed.map(partialKey));
+            for (const row of confirmed) {
+              next.seen[hash([row.source, row.externalId, row.state, current.day])] = current.day;
+              next.seen[partialKey(row)] = current.day;
+            }
+            for (const [source, page] of localSources) {
+              if (!page.overflow && page.rows.every(row => accepted.has(partialKey(row)))) {
+                commitSource(next, source, page.fingerprint);
+              }
+            }
+            // Commit the classified page before any non-repeatable side effects.
+            await save(next);
+            processed += confirmed.length;
+          }
           if (!google && Array.isArray(output?.memories)) await rememberCandidates?.(output.memories, confirmed);
           const proposals = output?.proposals ?? output;
           for (const proposal of Array.isArray(proposals) ? proposals : [proposals]) {
@@ -266,8 +322,9 @@ export function createProactiveWatermark({
           }
         });
       } catch (error) { onError(error); }
+      finally { if (!google && ticket) ticket.settle({status: started ? 'unknown' : 'not_started'}); }
     }));
-    return {processed: localRows.length + googleRows.length};
+    return {processed};
   }
 
   const feedback = (id, patternKey, summary) => {

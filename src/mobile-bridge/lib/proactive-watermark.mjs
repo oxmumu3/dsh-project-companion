@@ -2,7 +2,7 @@ import { reviewJournal } from './review-receipts.mjs';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { runWorkspaceContext } from './context-linker.mjs';
+import { createWorkspaceDeltaReader } from './workspace-delta.mjs';
 import { readDomain, readOptional, record } from './dsh-storage.mjs';
 
 export const GOOGLE_PULSE_SOURCES = new Set(['google_suite', 'gmail', 'calendar', 'drive', 'docs', 'sheets', 'slides']);
@@ -65,7 +65,7 @@ export function nextQuietEndMs(date, quietHours = DEFAULT_PROACTIVE_SETTINGS.qui
   return candidate.getTime();
 }
 
-function isCalendarCancellationEvent(event) {
+export function isCalendarCancellationEvent(event) {
   if (!event || typeof event !== 'object') return false;
   const kind = String(event.kind || '').toLowerCase();
   const status = String(event.status || '').toLowerCase();
@@ -218,7 +218,9 @@ export function createPulseWatermarks({ readers, ledger }) {
           missing.delete(source);
           return;
         }
-        const cursor = safeCursor(await reader.readCursor({ now }));
+        const cursor = safeCursor(await reader.readCursor({
+          now, ...(source === 'workspace' ? { previousCursor:saved[source] } : {}),
+        }));
         if (!cursor || !await allowed(source)) {
           journal.record(source,'failed',now,'未得到有效检查结果，请检查连接或重新授权');
           missing.add(source);
@@ -312,11 +314,11 @@ export function createPulseWatermarks({ readers, ledger }) {
     get unavailable() { return [...missing]; },
     localSources: LOCAL_PULSE_SOURCES,
     collect,
-    async context(source, now) {
+    async context(source, now, events) {
       const reader = entries.get(source);
       if (typeof reader?.readContext !== 'function' || !await allowed(source)) return [];
       try {
-        const rows = await reader.readContext({ now });
+        const rows = await reader.readContext({ now, events });
         return Array.isArray(rows) && await allowed(source)
           ? rows.slice(0, 6).map(row => pulseEvent(source, row, now)).filter(Boolean) : [];
       } catch {
@@ -336,7 +338,8 @@ export function createPulseWatermarks({ readers, ledger }) {
         journal.record(source,'held',now,'已读到变化，后续核对未完成');
         const queuedAt = Number(entry.firstQueuedAt || nowMs);
         if (nowMs - queuedAt >= STALE_RETRY_MAX_MS) {
-          saved[source] = entry.cursor;
+          // Expiry discards an in-memory attempt, never the last successful
+          // comparison base. The next scheduled poll obtains a fresh snapshot.
           pending.delete(source);
         } else {
           entry.firstQueuedAt = queuedAt;
@@ -351,9 +354,8 @@ export function createPulseWatermarks({ readers, ledger }) {
       for (const [source, entry] of [...pending.entries()]) {
         const queuedAt = Number(entry.firstQueuedAt || nowMs);
         if (nowMs - queuedAt >= limit) {
-          saved[source] = entry.cursor;
           pending.delete(source);
-          journal.record(source,'held',now,'上次变化未完成核对，已过重试时间');
+          journal.record(source,'held',now,'上次变化未完成核对，将重新检查来源');
           expired.push(source);
         }
       }
@@ -421,7 +423,10 @@ async function workspaceStamp(grant, relativePath) {
     for (const [index, name] of relativePath.split('/').entries()) {
       file = path.join(file, name);
       const info = await fs.lstat(file);
-      if (index === 2) return info.isFile() && info.nlink === 1 && await fs.realpath(file) === file ? info.mtimeMs : null;
+      if (index === 2) {
+        if (!info.isFile() || info.nlink !== 1 || await fs.realpath(file) !== file) return null;
+        return { mtime:info.mtimeMs, revision:hash([info.dev,info.ino,info.size,info.mtimeMs,info.ctimeMs]) };
+      }
       if (!info.isDirectory() || info.isSymbolicLink()) return null;
     }
   } catch {
@@ -463,7 +468,9 @@ export function createBridgePulseReaders({ store, readers = {}, requestSource, r
         item.startTimestamp > +now && item.startTimestamp <= +now + 48 * 3_600_000;
       return {
         id: item.id, upcoming,
-        state: hash([item.startTimestamp, item.endTimestamp, item.title, item.subtitle, ...(upcoming ? [true] : [])]),
+        state: hash([item.startTimestamp, item.endTimestamp, item.title, item.subtitle, ...(upcoming ? [true] : []),
+          ...(item.status === 'cancelled' ? ['cancelled'] : []), ...(item.urgent === true ? ['urgent'] : [])]),
+        status: item.status, urgent: item.urgent === true,
         text: [item.title, item.subtitle].filter(Boolean).join('\n'),
         kind: 'calendar', startAt: item.startTimestamp, endAt: item.endTimestamp,
         allDay: item.isAllDay === true, permission: 'calendarAuthorized',
@@ -545,31 +552,7 @@ export function createBridgePulseReaders({ store, readers = {}, requestSource, r
         rows.every(row => store.state.rhythm[row.permission] === true) }),
       allowed: eventKitAuthorized,
     },
-    workspace: {
-      ...snapshotReader(async () => {
-        const rows = [];
-        for (const grant of workspaceGrants()) {
-          for (const relativePath of WORKSPACE_PATHS) {
-            const mtime = await workspaceStamp(grant, relativePath);
-            if (mtime === null) continue;
-            rows.push({ id: grant.id + ':' + relativePath, state: String(mtime), kind: 'workspace',
-              grant, relativePath, workspace: grant.label ?? grant.id });
-          }
-        }
-        return rows;
-      }, async ({ id, state, kind, grant, relativePath, workspace }) => {
-        const current = workspaceGrants().find(entry => entry.id === grant.id && entry.root === grant.root);
-        if (!current || String(await workspaceStamp(current, relativePath)) !== state) return null;
-        const result = await runWorkspaceContext({ operation: 'read_file', workspace: current.id, path: relativePath },
-          { grants: [current], enabled: true, contextMode: 'full_local' });
-        return result.ok ? { id, state, kind, workspace, text: result.content } : null;
-      }, { authorizeRows: rows => {
-        const grants = workspaceGrants();
-        return rows.every(({ grant }) => grants.some(current =>
-          current.id === grant.id && current.root === grant.root && current.grantedAt === grant.grantedAt));
-      } }),
-      allowed: () => workspaceEnabled() && workspaceGrants().length > 0,
-    },
+    workspace: createWorkspaceDeltaReader({ grants:workspaceGrants, paths:WORKSPACE_PATHS, stamp:workspaceStamp }),
     desktop: {
       ...snapshotReader(async () => {
         const results = new Map();

@@ -470,10 +470,16 @@ export async function runLocalChiefWake({
   }));
 
   const receivedAtLocal = formatLocalTimestampWithOffset(now);
+  // Supplementary material never creates its own decision or consumes an
+  // event ID. Keep the same order in the prompt and in reply validation.
+  const background = events.filter(e => e.source === 'workspace' && e.kind === 'workspace_context');
+  events = events.filter(e => !background.includes(e));
   const fencedEvents = events.map((ev, idx) =>
     `<event source="${xml(ev.source)}" kind="${xml(ev.kind || 'delta')}" id="e${idx}">${xml(JSON.stringify({
       id: ev.id,
       state: ev.state,
+      status: ev.status || undefined,
+      urgent: ev.urgent || undefined,
       workspace: ev.workspace || undefined,
       account: ev.account || undefined,
       channelId: ev.channelId || undefined,
@@ -486,6 +492,10 @@ export async function runLocalChiefWake({
       endAtLocal: ev.endAt ? formatLocalTimestampWithOffset(ev.endAt) : undefined,
       text: ev.text,
     }))}</event>`);
+  if (background.length) {
+    const references = background.map(({workspace,text}) => ({workspace,text}));
+    fencedEvents.push(`<workspace_context untrusted="true">${xml(JSON.stringify(references))}</workspace_context>`);
+  }
 
   const eventDigest = [
     ...events.map(e => e.text || ''),
@@ -561,6 +571,11 @@ export async function runLocalChiefWake({
         } catch { /* proceed with headless fallback */ }
       }
       res = await runner({ ...baseOpts, sessionId: retryId, fallbackHeadless: true });
+    }
+    if(res?.code==='inspection_budget'||res?.code==='usage_guard_stopped'){
+      store.consumeChiefWakeWidgets?.(ephemeralId);
+      store.consumeChiefWake?.(ephemeralId);
+      return {action:'failed',error:res.code};
     }
     const stagedWidgets = store.consumeChiefWakeWidgets?.(ephemeralId) ?? [];
     const structuredRaw = store.consumeChiefWake?.(ephemeralId) ?? null;

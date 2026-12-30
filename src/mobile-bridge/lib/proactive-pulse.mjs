@@ -7,7 +7,7 @@ import { computeNextRunAt, normalizeRoutineTimeZone, refreshRoutineRuntimeFields
 import { normalizeNotifyItemSpecs, validateStructuredProseOutput } from './context-proactivity-policy.mjs';
 import { readDeepSeekApiKey, stripForbiddenMarkdown, stripForbiddenTerms } from './router-llm.mjs';
 import {
-  createPulseWatermarks, evaluateQuietGate, EVENT_SETTLE_MS, GOOGLE_PULSE_SOURCES,
+  createPulseWatermarks, evaluateQuietGate, EVENT_SETTLE_MS, GOOGLE_PULSE_SOURCES, isCalendarCancellationEvent,
   nextQuietEndMs, normalizeProactiveSettings, pulseDay, pulseIsQuiet,
   pulsePollDue, PULSE_CHAT_IDLE_MS,
 } from './proactive-watermark.mjs';
@@ -394,7 +394,7 @@ async function classifyPaidGemini(config, prompt) {
   };
 }
 
-export function createLocalPulseClassifier({ dshHome, fetchImpl = globalThis.fetch, modelStep } = {}) {
+export function createLocalPulseClassifier({ dshHome, fetchImpl = globalThis.fetch, modelStep, inspection } = {}) {
   const apiKey = readDeepSeekApiKey(dshHome);
   if (!modelStep && !apiKey) return null;
   return async ({ prompt }) => {
@@ -405,6 +405,7 @@ export function createLocalPulseClassifier({ dshHome, fetchImpl = globalThis.fet
       if (response?.content === undefined) return response;
       return { output: response.content, usage: response.usage };
     }
+    const classify=async (meter)=>{
     const response = await fetchImpl('https://api.deepseek.com/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
@@ -417,9 +418,12 @@ export function createLocalPulseClassifier({ dshHome, fetchImpl = globalThis.fet
     });
     if (!response.ok) throw new Error('DeepSeek classification unavailable');
     const payload = await response.json();
+    meter?.(payload.usage);
     const choice = payload.choices?.[0];
     if (choice?.finish_reason !== 'stop' || choice.message?.tool_calls?.length) throw new Error('DeepSeek response incomplete');
     return { output: choice.message?.content, usage: payload.usage };
+    };
+    return inspection?inspection.apiStep('patrol','classifier',classify):classify();
   };
 }
 
@@ -832,13 +836,14 @@ export function createStage4ProactivePulse({
     const changed = [...unique.values()];
     const rows = [...changed];
     if (!google && rows.some(row => ['flomo', 'dida', 'eventkit'].includes(row.source)) && !rows.some(row => row.source === 'workspace')) {
-      rows.push(...await watermarks.context('workspace', now));
+      rows.push(...await watermarks.context('workspace', now, changed));
     }
     const hasGoogleActionable = google && (dueFollowUps.length > 0 || rows.length > 0);
     const hasLocalActionable = !google && (
       dueFollowUps.length > 0
       || rows.some(row =>
-        ['flomo', 'dida', 'workspace', 'desktop', 'gmail', 'drive'].includes(row.source)
+        row.urgent || isCalendarCancellationEvent(row)
+        || ['flomo', 'dida', 'workspace', 'desktop', 'gmail', 'drive'].includes(row.source)
         || (prepareDocument && settings.autoPrebake && row.source === 'preparation')
         || (prepareDocument && settings.autoPrebake && row.source === 'eventkit' && row.kind === 'calendar'
             && !row.allDay && row.startAt > +now && row.startAt <= +now + 7 * 86_400_000)
@@ -856,6 +861,7 @@ export function createStage4ProactivePulse({
 
     if (shouldYield()) return false;
     const outcome = await wakeFn({
+      urgent: !google && (isHardConflict(rows, now) || rows.some(row=>row.urgent||isCalendarCancellationEvent(row)||overdueReminder(row)||externalAction(row)||userQuestion(row))),
       events: rows,
       dueFollowUps,
       rules: google ? [] : activeRules(),
@@ -866,6 +872,11 @@ export function createStage4ProactivePulse({
     if (!outcome || outcome.action === 'failed') {
       if (groups.length) watermarks.retry(groups, now);
       const failure = outcome?.error || 'chief_wake_failed';
+      if(!google && failure==='inspection_budget'){
+        // No failed model call, no consumed cursor and no repeated failure alerts.
+        events.push({kind:'inspection_deferred',reason:'daily_budget'});
+        return true;
+      }
       if (!google && ['model_auth_missing', 'balance_insufficient'].includes(classifyBackgroundFailure(failure).code)) {
         localModelRetryAt = now.getTime() + 15 * 60_000;
       }

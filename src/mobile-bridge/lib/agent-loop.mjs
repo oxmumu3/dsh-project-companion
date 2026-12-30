@@ -186,7 +186,7 @@ export async function runInteractiveAgentTurn({
   dshHome,
   executeTool,
   onEvent,
-  modelStep,
+  modelStep, meterStep,
   fetchImpl = globalThis.fetch,
 } = {}) {
   const input = String(text ?? '');
@@ -227,7 +227,10 @@ export async function runInteractiveAgentTurn({
   const apiKey = modelStep || typeof fetchImpl !== 'function' || process.env.DOT_MOBILE_DISABLE_LLM === '1'
     ? null
     : readDeepSeekApiKey(dshHome);
-  const stepModel = modelStep ?? (apiKey ? (options) => streamModelStep({ ...options, apiKey, fetchImpl }) : null);
+  const stepModel = modelStep ?? (apiKey ? (options) => {
+    const invoke=onUsage=>streamModelStep({...options,apiKey,fetchImpl,onUsage});
+    return meterStep?meterStep(invoke):invoke();
+  } : null);
   if (stepModel) {
     const turnContext = Object.keys(context).length
       ? `<dot_turn_context>\n${JSON.stringify({ scope: sessionId ? '当前事项' : '全局对话', context }).replaceAll('<', '\\u003c')}\n</dot_turn_context>`
@@ -259,6 +262,7 @@ export async function runInteractiveAgentTurn({
         message = await stepModel({ messages, tools, maxTokens: MAX_TOKENS, sessionId, onToken });
         if (!message) throw new Error('Model returned an empty response');
       } catch (error) {
+        if(error?.message==='inspection_budget')return finish('', 'inspection_budget');
         if (modelStep) throw error;
         if (!emittedText && completedRounds === 0) break;
         return finish('连接中断，以上是已经收到的内容与操作回执。', 'incomplete');

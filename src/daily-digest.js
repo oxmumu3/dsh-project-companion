@@ -1,3 +1,4 @@
+import {estimateCny} from './mobile-bridge/lib/headless-usage-guard.mjs';
 /**
  * Daily digest core (DESIGN.md 3.11/3.13, brief A–D).
  *
@@ -407,7 +408,14 @@ export function createDigestModel(ctx, {clock = () => new Date(), timeoutMs = 12
           maxTokens: 2600, preparePolicy: boundedModelControls, diagnoseFinish: true,
           ...(proactive?.beforeStream ? {beforeStream: proactive.beforeStream} : {}),
           ...(proactive?.google === true ? {store: false, requiredProvider: selection?.provider} : {}),
-          onUsage(usage) { for (const [key, count] of Object.entries(usage)) totals.tokens[key] = (totals.tokens[key] ?? 0) + count; },
+          onUsage(usage) {
+            for (const [key, count] of Object.entries(usage)) totals.tokens[key] = (totals.tokens[key] ?? 0) + count;
+            if (proactive?.ticket) {
+              const estimatedCny=estimateCny(usage,selection.model);
+              proactive.ticket.settle({status:estimatedCny==null?'unknown':'complete',estimatedCny,model:selection.model,
+                provider:selection.provider,steps:1,toolCalls:0,...usage,uncachedInputTokens:usage.inputTokens});
+            }
+          },
         });
         controller.signal.throwIfAborted();
         let parsed;

@@ -317,3 +317,25 @@ test('a changed Pro revision at the same follow-up time is not consumed by a sta
   assert.equal(f.mini.trackingItems.get(id).revision,3);
   assert.deepEqual(dueIds(f.mini,new Date(+f.now+120000)),[id]);
 });
+
+test('paired inspection allowance survives missing replies and standby restart',async t=>{
+  const pairState=await pair(t);
+  const a=pairState.pro.inspection, b=pairState.mini.inspection;
+  assert.equal(a.summary().role,'primary');
+  assert.equal(b.summary().role,'standby');
+  assert.equal(a.summary().available+b.summary().available,2);
+  a.carry(.86);
+  async function exchange(){
+    const {balance}=await request(pairState.pro.peerMesh,hubId,'inspection-balance',pairState.mini.inspection.share());
+    return pairState.mini.inspection.accept(balance);
+  }
+  const first=await exchange();
+  assert.ok(first.granted>0);
+  const left=b.summary().available;
+  pairState.restart();
+  assert.equal(pairState.mini.inspection.summary().available,left);
+  await exchange(); await exchange();
+  assert.equal(a.summary().available,.55);
+  assert.equal(pairState.mini.inspection.summary().available,.59);
+  assert.deepEqual(Object.keys(first).sort(),['day','granted','received','remaining','role','used']);
+});

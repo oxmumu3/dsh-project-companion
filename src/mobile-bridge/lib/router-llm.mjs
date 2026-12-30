@@ -147,15 +147,16 @@ export async function streamModelStep({
   messages,
   tools,
   maxTokens,
-  onToken = async () => {},
+  onToken = async () => {}, onUsage,
   fetchImpl = globalThis.fetch,
 }) {
   const response = await fetchImpl('https://api.deepseek.com/chat/completions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
     body: JSON.stringify({
-      model: 'deepseek-chat',
+      model: onUsage?'deepseek-flash':'deepseek-chat',
       stream: true,
+      ...(onUsage?{stream_options:{include_usage:true}}:{}),
       max_tokens: maxTokens,
       tool_choice: 'auto',
       tools,
@@ -166,7 +167,8 @@ export async function streamModelStep({
   if (!response.ok) throw new Error(`Model request failed (${response.status})`);
 
   if (!response.body?.[Symbol.asyncIterator] || response.headers?.get('content-type')?.includes('application/json')) {
-    const { choices } = await response.json();
+    const { choices, usage } = await response.json();
+    if(usage)onUsage?.(usage);
     const choice = choices?.[0];
     if (!choice?.message) throw new Error('Model response is missing a message');
     return { ...choice.message, finishReason: choice.finish_reason };
@@ -188,6 +190,7 @@ export async function streamModelStep({
     }
     if (!data) return;
     const frame = JSON.parse(data);
+    if(frame.usage)onUsage?.(frame.usage);
     if (frame.error) throw new Error('Model returned a stream error');
     const choice = frame.choices?.[0];
     if (!choice) return;

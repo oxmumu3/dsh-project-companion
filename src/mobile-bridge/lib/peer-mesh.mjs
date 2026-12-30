@@ -806,6 +806,9 @@ export function createPeerMesh({
   onMeshChanged = () => {},
 } = {}) {
   const existingDisk = readPeerMeshConfigSafe(stateDir);
+  const invalidInspectionBinding = !!(stateDir && !existingDisk && fs.existsSync(path.join(stateDir,'peer-mesh.json'))) ||
+    (existingDisk?.peers != null && !Array.isArray(existingDisk.peers)) ||
+    (existingDisk?.pairedHub != null && !existingDisk.pairedHub.hubId);
   const state = {
     version: 1,
     instanceId: typeof existingDisk?.instanceId === 'string' && /^peer-[0-9a-f]{12,32}$/i.test(existingDisk.instanceId)
@@ -1968,6 +1971,19 @@ export function createPeerMesh({
       await pushStandbyDeltaToPeer(peer);
     }
 
+    // Existing paired, authenticated transport. A missed receipt leaves rights
+    // with neither node until the next exchange. It cannot mint a second grant.
+    if (store?.inspection?.share && state.peers.length===1 && !state.pairedHub) {
+      try {
+        const share=store.inspection.share();
+        if (share) {
+          const balance=await callPeer(peer,'/api/peer-node/inspection-balance',{
+            method:'POST',body:share,timeoutMs:Math.min(2000,probeTimeoutMs),
+          });
+          if(balance.ok)store.inspection.accept(balance.data?.balance);
+        }
+      } catch { /* Continue syncing the workspace even when accounting is offline. */ }
+    }
     const actRes = await callPeer(peer, '/api/peer-node/activity', {
       method: 'GET',
       query: '?sinceDays=7',
@@ -2716,6 +2732,18 @@ export function createPeerMesh({
         ...(authProof ? { authProof } : {}),
         workspaces: store.listAuthorizedWorkspaces().filter((w) => !containsGoogleIsolated(w)),
       }, req);
+      return;
+    }
+
+    if(req.method==='POST' && pathname==='/api/peer-node/inspection-balance'){
+      if(auth.role!=='hub'||!state.pairedHub||state.peers.length||!store?.inspection){
+        sendJson(res,403,{ok:false,code:'hub_required'},req);
+        return;
+      }
+      try{
+        const balance=store.inspection.accept(body);
+        sendJson(res,balance?200:409,{ok:Boolean(balance),balance},req);
+      }catch{sendJson(res,503,{ok:false,code:'inspection_unavailable'},req)}
       return;
     }
 
@@ -4494,6 +4522,11 @@ export function createPeerMesh({
     notifyStandbyTurnSettled,
     getOnlinePrimaryPeer,
     getInstanceId: () => state.instanceId,
+    inspectionBinding: () => ({
+      invalid:invalidInspectionBinding,
+      pairedHub:state.pairedHub?{hubId:state.pairedHub.hubId,pairedAt:state.pairedHub.pairedAt}:null,
+      peers:state.peers.map(({peerId,pairedAt})=>({peerId,pairedAt})),
+    }),
     generatePin: generatePinAction,
     exchangePin,
     pairPeer,

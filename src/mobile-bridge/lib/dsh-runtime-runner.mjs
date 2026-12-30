@@ -1,3 +1,4 @@
+import { createHeadlessUsageGuard } from './headless-usage-guard.mjs';
 import { localChiefAccount, localChiefPatch } from './local-chief-account.mjs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -261,7 +262,27 @@ function collectTurn(cwd, onEvent) {
   return { consume, finish };
 }
 
-export async function runDshHeadlessTurn({
+export async function runDshHeadlessTurn(options = {}) {
+  if (!options.usageGuard) return runHeadlessChild(options);
+  const guard = createHeadlessUsageGuard(options);
+  let result, failure;
+  try {
+    if (guard.stopReason) result = { ok: false, code: 'usage_guard_stopped', error: '本轮后台核查已达到用量限制' };
+    else if (options.signal?.aborted) result = { ok: false, error: '后台运行已取消' };
+    else result = await runHeadlessChild(options, guard);
+  } catch (error) {
+    failure = error;
+  }
+  // Settle once, after close and before the caller removes its temporary
+  // session. Errors in the event consumer or settlement must not erase usage.
+  const usageReceipt = guard.receipt(result?.ok === true);
+  try { await options.usageGuard.onUsage?.(usageReceipt); }
+  catch (error) { failure ??= error; }
+  if (failure) throw Object.assign(failure, { usageReceipt });
+  return { ...result, usageReceipt };
+}
+
+async function runHeadlessChild({
   dshHome,
   cwd = os.homedir(),
   sessionId = null,
@@ -274,7 +295,7 @@ export async function runDshHeadlessTurn({
   dshCliPath = process.env.DOT_DSH_CLI_PATH || DEFAULT_DSH_CLI_PATH,
   localChiefStateDir = null,
   spawnImpl = spawn,
-} = {}) {
+}, guard) {
   const args = [
     '--profile',
     'headless',
@@ -310,9 +331,13 @@ export async function runDshHeadlessTurn({
     return turn.finish({ failed: true, error: error?.message });
   }
 
+  guard?.launched(args.includes(localChiefPatch));
   let childError;
   const closed = new Promise(resolve => {
-    child.on('error', error => { childError = error; });
+    child.on('error', error => {
+      childError = error;
+      if (!child.pid && error?.syscall?.startsWith('spawn')) guard?.spawnFailed();
+    });
     child.once('close', resolve);
   });
   child.stderr.setEncoding('utf8');
@@ -320,21 +345,34 @@ export async function runDshHeadlessTurn({
   // The host can fail before it reads stdin. Its own diagnostic takes precedence.
   child.stdin.on('error', error => { childError ??= error; });
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-  child.stdin.end(String(prompt ?? ''));
-
+  let stopping = false;
+  function stop() {
+    if (stopping) return;
+    stopping = true;
+    child.kill();
+    if (guard) {
+      const force = setTimeout(() => child.kill('SIGKILL'), 1500);
+      force.unref();
+      closed.then(() => clearTimeout(force));
+    }
+  }
   try {
+    child.stdin.end(String(prompt ?? ''));
     for await (const line of lines) {
       let event;
-      try { event = JSON.parse(line); } catch { continue; }
-      await turn.consume(event);
+      try { event = JSON.parse(line); } catch { guard?.observe(null); continue; }
+      if (guard?.observe(event)) stop();
+      if (!stopping) await turn.consume(event);
     }
   } catch (error) {
-    child.kill();
+    stop();
     await closed;
     throw error;
   }
 
   const code = await closed;
+  if (guard?.stopReason) return turn.finish({ failed: true, code: 'usage_guard_stopped', error: '本轮后台核查已达到用量限制' });
+  if (guard && !guard.terminal) return turn.finish({ failed: true, error: stripForbiddenTerms(stderr) || childError?.message });
   return turn.finish({ failed: code !== 0 || Boolean(childError), error: stripForbiddenTerms(stderr) || childError?.message });
 }
 
@@ -466,7 +504,7 @@ export async function runDshLiveOrHeadlessTurn({
   const turn = collectTurn(cwd || os.homedir(), onEvent);
   const failure = () => turn.finish({ failed: true, code: 'gateway_result_unknown', error: GATEWAY_RESULT_UNKNOWN });
   const runHeadless = async (desktopTouched = false) => {
-    if (signal?.aborted) return failure();
+    if (signal?.aborted && !headlessOptions.usageGuard) return failure();
     const nextSessionId = desktopTouched && typeof allocateHeadlessSession === 'function'
       ? await allocateHeadlessSession()
       : sessionId;

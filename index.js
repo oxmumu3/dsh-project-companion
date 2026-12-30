@@ -98,6 +98,8 @@ import {createSuperAgentBridge} from './src/superagent-bridge.js';
 import {buildMuseMemorySnapshot,createMuseController,projectMuseDigest,registerMuseRoute} from './src/muse-route.js';
 import {createMuseIntelligence} from './src/muse-intelligence.js';
 import {createMobileCompanion} from './src/mobile-companion.js';
+import {inspectionBudget,inspectionTopology} from './src/mobile-bridge/lib/inspection-budget.mjs';
+import {readPeerMeshConfigSafe} from './src/mobile-bridge/lib/peer-mesh.mjs';
 import {createProactiveWatermark,proactiveWatermarkRowSchema} from './src/proactive-watermark.js';
 import {createProactiveDesktop} from './src/proactive-desktop.js';
 export {Config};
@@ -953,7 +955,21 @@ export async function installCompanion(ctx,options={}){
     removeDraft:id=>mobileCompanion?.removeProactiveDraft?.(id),
     clock:options.clock,signal:lifecycle.signal,
   });
+  const costHome=options.mobile?.dshHome||options.dshHome;
+  const costDir=resolve(options.mobile?.stateDir||(!costHome&&process.env.DOT_MOBILE_STATE_DIR)||join(costHome||join(homedir(),'.dsh'),'dot-mobile-bridge'));
+  const desktopBudget=inspectionBudget({dir:costDir,topology:()=>{
+    const mesh=readPeerMeshConfigSafe(costDir);
+    return !mesh&&existsSync(join(costDir,'peer-mesh.json'))?{role:'unsupported'}:inspectionTopology(mesh);
+  }});
   proactive=createProactiveWatermark({
+    ...(!isTestOrSynthetic?{reserveLocal:count=>{
+      try {
+        const info=desktopBudget.summary();
+        // In a pair the mobile bridge owns the standby patrol path.
+        if(info.role==='standby')return null;
+        return desktopBudget.reserve('desktop','delta',{limit:.10,count});
+      }catch{return null}
+    }}:{}),
     store:{get:key=>proactiveTable.get(key),put:(key,value)=>proactiveTable.put(key,value)},
     readSettings:async()=>(await personalProfile.stage4Snapshot()).proactiveSettings,
     readRules:async()=>(await personalProfile.stage4Snapshot()).stage4Memory.items.filter(item=>item.bucket==='proactive_rules'),
