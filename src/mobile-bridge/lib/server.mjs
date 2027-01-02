@@ -169,6 +169,8 @@ const REMOTE_MOBILE_EXACT_ROUTES = Object.freeze({
     '/api/proactive/insight',
     '/api/proactive/dream',
     '/api/messages/read',
+    '/api/suggestions/accept',
+    '/api/suggestions/dismiss',
     '/api/presence',
     '/api/health/background/dismiss',
     '/api/push/register',
@@ -1682,10 +1684,30 @@ export function createDotMobileServer({
 
       if (req.method === 'POST' && pathname === '/api/messages/read') {
         const body = await readJsonBody(req);
+        if (body?.mode === 'stale_proactive') {
+          sendJson(res, 200, store.markStaleProactiveRead({
+            olderThanHours: body?.olderThanHours ?? 24,
+          }));
+          return;
+        }
         sendJson(res, 200, store.markMessagesRead({
           upToMessageId: body?.upToMessageId || null,
           messageId: body?.messageId || null,
         }));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/suggestions/accept') {
+        const body = await readJsonBody(req);
+        const out = await store.acceptFollowUpSuggestion(body?.suggestionId || body?.id, body?.overrides || {});
+        sendJson(res, out.ok ? 200 : 400, out);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/suggestions/dismiss') {
+        const body = await readJsonBody(req);
+        const out = store.dismissFollowUpSuggestion(body?.suggestionId || body?.id);
+        sendJson(res, out.ok ? 200 : 400, out);
         return;
       }
 

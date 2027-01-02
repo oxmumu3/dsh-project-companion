@@ -31,6 +31,11 @@ export function classifyBackgroundFailure(error) {
     hint: '当前模型账号余额不足。请在电脑上查看账号与余额，恢复后会自动复查。',
     detail: 'Insufficient model account balance',
   };
+  if (/\busage_guard_stopped\b|\bmax_tool_calls\b|\bmax_steps\b|已达到用量限制/i.test(message)) return {
+    code: 'usage_guard_stopped',
+    hint: '本轮后台核查达到单轮工具或步数上限，未计为系统故障；可在电脑端查看用量明细或缩窄例行范围。',
+    detail: 'Per-run usage guard reached',
+  };
   if (message === 'chief_delivery_failed') return {
     code: 'delivery_failed', hint: '主动提醒未能交给通知通道，请在电脑端检查连接。', detail: message,
   };

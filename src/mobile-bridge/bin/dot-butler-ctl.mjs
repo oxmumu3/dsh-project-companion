@@ -114,7 +114,7 @@ const CONFIRM_KIND_MAP = {
 function buildPayload(positionals, flags) {
   const domain = positionals[0];
   const sub = positionals[1];
-  if (!domain) throw new Error('Usage: dot-butler-ctl <status|reminder|memory|routine|confirm|delegate|dossier|doc|search|wiki|track|respond|verify-brief|worker|device|library|ledger|peer> ...');
+  if (!domain) throw new Error('Usage: dot-butler-ctl <status|reminder|memory|routine|confirm|suggest-followup|delegate|dossier|doc|search|wiki|track|respond|verify-brief|worker|device|library|ledger|peer> ...');
 
   if (domain === 'status') {
     return { tool: 'status', args: {} };
@@ -259,6 +259,23 @@ function buildPayload(positionals, flags) {
           ? { wakeId: String(flags['wake-id'] || process.env.DOT_CHIEF_WAKE_ID).trim() }
           : {}),
         ...(resumeContext ? { resumeContext } : {}),
+      },
+    };
+  }
+
+  if (domain === 'suggest-followup' || domain === 'suggest_followup') {
+    const kind = String(flags.kind || 'reminder').trim().toLowerCase() === 'routine' ? 'routine' : 'reminder';
+    const title = String(flags.title || flags.text || '').trim();
+    if (!title) throw new Error('suggest-followup requires --title "<建议事项>"');
+    return {
+      tool: 'suggest_followup',
+      args: {
+        kind,
+        title,
+        ...(flags.schedule || flags.time || flags.note ? { schedule: String(flags.schedule || flags.time || flags.note) } : {}),
+        ...(flags.cadence ? { cadence: String(flags.cadence) } : {}),
+        ...(flags.reason ? { reason: String(flags.reason) } : {}),
+        ...(flags.prompt || flags.instruction ? { instruction: String(flags.prompt || flags.instruction) } : {}),
       },
     };
   }

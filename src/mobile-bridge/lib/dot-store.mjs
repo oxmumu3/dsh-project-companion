@@ -44,6 +44,17 @@ import { parseChiefOutput, runGoogleChiefWake, runGoogleIsolatedReplyTurn, runLo
 import { getApnsDeliveryStatus, sendApnsNotification, sendLiveActivityPush, sendWidgetKitPush } from './apns-sender.mjs';
 import { createPowerGuard } from './power-guard.mjs';
 import { createBackgroundHealthTracker } from './background-health.mjs';
+import { PromptDeliveryLedger } from './prompt-delivery-ledger.mjs';
+import {
+  DEFAULT_CHAT_OUTAGE_BUDGET_MS,
+  DEFAULT_CHAT_OUTAGE_RETRY_DELAYS_MS,
+  runWithNetworkOutageRecovery,
+} from './network-outage-recovery.mjs';
+import {
+  countActionableUnreadProactive,
+  markStaleProactiveMessagesRead,
+  supersedeOlderProactiveMessages,
+} from './notification-hygiene.mjs';
 import { createDecisionGate } from './decision-gate.mjs';
 import { verifyAndRenderBrief } from './evidence-verifier.mjs';
 import { reduceToolOutput } from './tool-output-reducer.mjs';
@@ -161,6 +172,7 @@ export function buildButlerStaticGuide(ctl) {
     '  专题静音或范围不明用 topic，保留完整边界原话。仅在用户明确要求所有主动提醒静音时用 global。例行明确当地时间时传 IANA 时区，跟随设备用 device。',
     '  例行仅刷新或禁止通知时显式选 silent，只留回执。dot 仅在 Dot 内通知。wechat 只生成待批准卡，绝不自动外发。',
     `- ${ctl} confirm --kind <email_draft|calendar_create|reminder_create|alarm_create|shortcut_run|combo_plan|vault_http|vault_mcp|browser_action|wechat_ping|custom> --title "<动作标题>" [--account "<邮箱账号>"] [--recipient "<收件人>"] [--cc "<抄送>"] [--subject "<主题>"] [--start "<ISO>"] [--end "<ISO>"] [--fire-iso "<ISO>"] [--duration-seconds <秒>] [--shortcut-name "<捷径名>"] [--shortcut-input "<参数>"] [--secret-ref "<凭据别名>"] [--method "<HTTP方法>"] [--url "<相对路径或URL>"] [--tool-name "<MCP工具>"] [--browser-op "<navigate|tap|type>"] [--snapshot-id "<快照ID>"] [--index <元素编号>] [--text "<输入文本>"] [--press-enter true|false] [--args-json '<JSON>'] [--steps-json '<JSON数组>'] [--workspace "<工作区>"] [--body "<正文>"]`,
+    `- ${ctl} suggest-followup --kind <reminder|routine> --title "<建议事项>" [--schedule "<时间说明>"] [--cadence <daily|weekly|once>] [--reason "<一句原因>"]（聊到行程、截止期、跟进或重复检查时仅弹轻建议卡，经用户确认才写入，绝不擅自静默创建提醒/例行）`,
     `- ${ctl} delegate list | delegate --title "<事项标题>" --prompt "<完整任务要求与背景>" [--workspace "<工作区名或路径>"] [--session-id "<已有会话ID>"] [--preset standard|cordis]`,
     `- ${ctl} dossier list [--include-archived true] | complete --id <id> | reopen --id <id> | pause --id <id>`,
     `- ${ctl} doc --title "<文稿标题>" --markdown "<完整Markdown内容>" [--workspace "<工作区名>"]`,
@@ -631,6 +643,7 @@ function loadState(statePath) {
     butlerPromptVersion: Number(stored.butlerPromptVersion || 0),
     butlerMemoryRevision: Number.isFinite(Number(stored.butlerMemoryRevision)) ? Number(stored.butlerMemoryRevision) : -1,
     butlerSurfaceSnapshot: normalizeButlerSurfaceSnapshot(stored.butlerSurfaceSnapshot),
+    promptDeliveryState: object(stored.promptDeliveryState),
     butlerLastSyncedMessageId: typeof stored.butlerLastSyncedMessageId === 'string' ? stored.butlerLastSyncedMessageId : null,
     apnsDevices: list(stored.apnsDevices).filter((d) => d && (typeof d.token === 'string' || typeof d.widgetPushToken === 'string' || typeof d.liveActivityPushToStartToken === 'string')),
     androidDevices: list(stored.androidDevices).filter((d) => d && typeof d.token === 'string'),
@@ -755,6 +768,13 @@ export class DotBridgeStore extends EventEmitter {
       threshold: proactive.backgroundFailureThreshold ?? 3,
       initialState: this.state.backgroundHealth,
     });
+    this.promptDeliveryLedger = new PromptDeliveryLedger(this.state.promptDeliveryState);
+    this.#outageRecoveryOpts = {
+      enabled: proactive.enableOutageRetry,
+      retryDelaysMs: proactive.outageRetryDelaysMs ?? DEFAULT_CHAT_OUTAGE_RETRY_DELAYS_MS,
+      budgetMs: proactive.outageBudgetMs ?? DEFAULT_CHAT_OUTAGE_BUDGET_MS,
+      sleep: proactive.outageSleep,
+    };
     this.#replyPushDelayMs = Number.isFinite(Number(proactive.replyPushDelayMs))
       ? Math.max(0, Number(proactive.replyPushDelayMs))
       : 30_000;
@@ -1739,17 +1759,20 @@ export class DotBridgeStore extends EventEmitter {
     };
   }
 
+  #outageRecoveryOpts;
   getHealthActivityCounts() {
     const pendingActions = Object.values(this.state.pendingActions || {}).filter((item) => visibleApproval(item)?.status === 'pending').length;
     const pendingDesktopApprovals = (this.dshProjection?.desktopDossiers || [])
       .filter((d) => d && !d.archived && (d.pendingApproval || d.pendingQuestion))
       .length;
     const activeRuns = this.#backgroundWorkers ? this.#backgroundWorkers.size : 0;
-    const unreadProactive = (this.state.messages || []).filter((m) => m && m.proactive && !m.readAt).length;
+    const unreadProactive = countActionableUnreadProactive(this.state.messages);
+    const rawUnreadProactive = (this.state.messages || []).filter((m) => m && m.proactive && !m.readAt).length;
     return {
       pendingApprovalCount: pendingActions + pendingDesktopApprovals,
       activeRunCount: activeRuns,
       unreadProactiveCount: unreadProactive,
+      rawUnreadProactiveCount: rawUnreadProactive,
     };
   }
 
@@ -2939,6 +2962,7 @@ export class DotBridgeStore extends EventEmitter {
       ...(privacyScope === 'google_isolated' ? { privacyScope: 'google_isolated' } : {}),
     };
     this.state.messages.push(msg);
+    supersedeOlderProactiveMessages(this.state.messages, msg, nowIso);
     if (cleanRunId) {
       this.#deliveredRunVisibleIds.set(cleanRunId, { messageId, fingerprint: visibleFingerprint, ts: nowMs });
       if (this.#deliveredRunVisibleIds.size > 200) {
@@ -3184,7 +3208,97 @@ export class DotBridgeStore extends EventEmitter {
       }
     }
     if (changed) this.#saveState();
-    return { ok: true, unreadProactiveCount: this.state.messages.filter((m) => m.proactive && m.unread).length, snapshot: this.getSnapshot() };
+    return { ok: true, unreadProactiveCount: countActionableUnreadProactive(this.state.messages), snapshot: this.getSnapshot() };
+  }
+
+  markStaleProactiveRead({ olderThanHours = 24, now = new Date() } = {}) {
+    const result = markStaleProactiveMessagesRead(this.state.messages, { now, olderThanHours });
+    if (result.markedCount > 0) {
+      if (this.state.liveInsight?.unread && countActionableUnreadProactive(this.state.messages, { now }) === 0) {
+        this.state.liveInsight = { ...this.state.liveInsight, unread: false };
+      }
+      this.#saveState();
+      this.#emitChange();
+    }
+    return {
+      ok: true,
+      markedCount: result.markedCount,
+      unreadProactiveCount: countActionableUnreadProactive(this.state.messages, { now }),
+      snapshot: this.getSnapshot(),
+    };
+  }
+
+  #findSuggestionWidget(suggestionId) {
+    const id = String(suggestionId || '').trim();
+    if (!id) return null;
+    for (let i = this.state.messages.length - 1; i >= 0; i -= 1) {
+      const msg = this.state.messages[i];
+      if (!Array.isArray(msg?.widgets)) continue;
+      const widget = msg.widgets.find((w) => w && w.kind === 'followup_suggestion' && w.id === id);
+      if (widget) return { msg, widget };
+    }
+    return null;
+  }
+
+  async acceptFollowUpSuggestion(suggestionId, overrides = {}) {
+    const hit = this.#findSuggestionWidget(suggestionId);
+    if (!hit) return { ok: false, error: '未找到该轻建议' };
+    const { widget } = hit;
+    if (widget.status === 'accepted') {
+      return { ok: true, deduplicated: true, suggestionId: widget.id, createdId: widget.createdId || null, snapshot: this.getSnapshot() };
+    }
+    if (widget.status === 'dismissed') {
+      return { ok: false, error: '该建议已忽略' };
+    }
+    const kind = widget.suggestionKind === 'routine' ? 'routine' : 'reminder';
+    const title = sanitizeForMobileText(overrides.title || widget.suggestionTitle || widget.title, '').slice(0, 120);
+    if (!title) return { ok: false, error: '建议标题不能为空' };
+    const schedule = sanitizeForMobileText(overrides.schedule || widget.suggestionSchedule || '', '').slice(0, 80);
+    const cadence = String(overrides.cadence || widget.suggestionCadence || (kind === 'routine' ? 'daily' : 'once')).trim().toLowerCase();
+    let createdId = null;
+    if (kind === 'routine') {
+      const triggerKind = ['daily', 'weekly', 'watch_mail', 'watch_workspace'].includes(cadence) ? cadence : 'daily';
+      const timeMatch = schedule.match(/([01]?\d|2[0-3])[:：]([0-5]\d)/);
+      const timeOfDay = timeMatch ? `${timeMatch[1].padStart(2, '0')}:${timeMatch[2]}` : '09:00';
+      const out = await this.manageRoutine({
+        title,
+        instruction: sanitizeForMobileMarkdown(overrides.instruction || widget.suggestionInstruction || title),
+        triggerKind,
+        timeOfDay,
+        scheduleLabel: schedule || undefined,
+      });
+      createdId = out?.routine?.id || null;
+    } else {
+      const out = this.manageReminder({
+        action: 'add',
+        text: title,
+        ...(schedule ? { timeLabel: schedule } : {}),
+      });
+      createdId = out?.reminder?.id || null;
+    }
+    widget.status = 'accepted';
+    widget.createdId = createdId;
+    widget.resolvedAt = new Date().toISOString();
+    this.#saveState();
+    this.#emitChange();
+    return { ok: true, suggestionId: widget.id, kind, createdId, snapshot: this.getSnapshot() };
+  }
+
+  dismissFollowUpSuggestion(suggestionId) {
+    const hit = this.#findSuggestionWidget(suggestionId);
+    if (!hit) return { ok: false, error: '未找到该轻建议' };
+    const { widget } = hit;
+    if (widget.status === 'dismissed') {
+      return { ok: true, deduplicated: true, suggestionId: widget.id, snapshot: this.getSnapshot() };
+    }
+    if (widget.status === 'accepted') {
+      return { ok: false, error: '该建议已采纳' };
+    }
+    widget.status = 'dismissed';
+    widget.resolvedAt = new Date().toISOString();
+    this.#saveState();
+    this.#emitChange();
+    return { ok: true, suggestionId: widget.id, snapshot: this.getSnapshot() };
   }
 
   registerPushDevice({
@@ -3654,7 +3768,7 @@ export class DotBridgeStore extends EventEmitter {
           return doc && !this.#isLibraryItemGoogleProtected(doc) ? doc : null;
         },
       }),
-      unreadProactiveCount: this.state.messages.filter((item) => item?.role === 'assistant' && item?.proactive === true && item?.unread === true).length,
+      unreadProactiveCount: countActionableUnreadProactive(this.state.messages),
       routines: this.state.routines.map((item) => ({
         ...refreshRoutineRuntimeFields(item),
         lastReceipt: item.lastReceipt ?? item.lastResultSummary ?? null,
@@ -6053,6 +6167,31 @@ export class DotBridgeStore extends EventEmitter {
         return { ok: false, status: 400, error: `未知 Super Productivity 操作：${action}` };
       }
 
+      if (tool === 'suggest_followup') {
+        const kind = String(args.kind || 'reminder').trim().toLowerCase() === 'routine' ? 'routine' : 'reminder';
+        const title = sanitizeForMobileText(args.title || args.text, '').slice(0, 120);
+        if (!title) return { ok: false, status: 400, error: '请提供建议标题' };
+        const schedule = sanitizeForMobileText(args.schedule || args.timeLabel || '', '').slice(0, 80);
+        const cadence = String(args.cadence || (kind === 'routine' ? 'daily' : 'once')).trim().toLowerCase();
+        const reason = sanitizeForMobileText(args.reason || '', '').slice(0, 140);
+        const instruction = sanitizeForMobileMarkdown(args.instruction || title).slice(0, 1000);
+        const widget = {
+          id: `sug-${crypto.randomUUID().slice(0, 12)}`,
+          kind: 'followup_suggestion',
+          status: 'pending',
+          title: kind === 'routine' ? `设为周期例行：${title}` : `设为提醒：${title}`,
+          subtitle: [schedule, reason].filter(Boolean).join(' · ') || (kind === 'routine' ? '点击一键加入周期例行' : '点击一键加入随手办'),
+          suggestionKind: kind,
+          suggestionTitle: title,
+          ...(schedule ? { suggestionSchedule: schedule } : {}),
+          suggestionCadence: cadence,
+          ...(reason ? { suggestionReason: reason } : {}),
+          ...(instruction ? { suggestionInstruction: instruction } : {}),
+        };
+        await this.#emitWidget(effectiveScope, widget);
+        return { ok: true, suggestionId: widget.id, widget };
+      }
+
       if (tool === 'library') {
         const action = String(args.action || 'list').trim().toLowerCase();
         if (action === 'list') {
@@ -7575,9 +7714,22 @@ export class DotBridgeStore extends EventEmitter {
           );
           const stage4Mem = this.#stage4Memory();
           const memoryRev = Number(stage4Mem.revision ?? 0);
-          const memoryEnvelope = (isFirstButlerTurn || compactionTriggered || memoryRev !== this.state.butlerMemoryRevision)
-            ? buildFirstUserTurnMemoryEnvelope(stage4Mem, { allowSource: (item) => this.#canUseMemorySource(item) })
-            : '';
+          const eligibleMemoryItems = normalizeStage4Memory(stage4Mem).items.filter(
+            (item) => item.active && item.quotedInVerified && this.#canUseMemorySource(item) === true,
+          );
+          if (compactionTriggered) {
+            this.promptDeliveryLedger.markResendRequired(butlerId, 'compaction');
+          }
+          const fullMemoryEnvelope = buildFirstUserTurnMemoryEnvelope(stage4Mem, { allowSource: (item) => this.#canUseMemorySource(item) });
+          const memoryPlan = isSelfCheck
+            ? { mode: 'full', sha: null, items: eligibleMemoryItems, envelope: fullMemoryEnvelope }
+            : this.promptDeliveryLedger.planMemoryDelivery({
+                sessionId: butlerId,
+                items: eligibleMemoryItems,
+                fullEnvelope: fullMemoryEnvelope,
+                forceFull: isFirstButlerTurn || compactionTriggered,
+              });
+          const memoryEnvelope = memoryPlan.envelope;
           const pendingSoloHandoff = isSelfCheck
             ? []
             : (this.state.pendingSoloHandoffMessages || [])
@@ -7630,12 +7782,51 @@ export class DotBridgeStore extends EventEmitter {
                 PATH: extraPath,
               },
             };
-            turn = await butlerRunner({
+            const allowOutageRetry = this.#outageRecoveryOpts.enabled === true
+              || (this.#outageRecoveryOpts.enabled !== false && !injectedRunner);
+            let sawTurnSideEffects = false;
+            const trackedOnEvent = async (evt) => {
+              if (evt && (evt.type === 'tool_start' || evt.type === 'tool' || (evt.type === 'text' && evt.delta))) {
+                sawTurnSideEffects = true;
+              }
+              await send(evt);
+            };
+            const invokeButler = () => butlerRunner({
               ...butlerBaseOpts,
+              onEvent: trackedOnEvent,
               sessionId: butlerId,
               prompt: butlerPrompt,
             });
+            turn = allowOutageRetry
+              ? await runWithNetworkOutageRecovery({
+                  run: invokeButler,
+                  canRetry: () => !sawTurnSideEffects,
+                  budgetMs: this.#outageRecoveryOpts.budgetMs,
+                  retryDelaysMs: this.#outageRecoveryOpts.retryDelaysMs,
+                  sleep: this.#outageRecoveryOpts.sleep,
+                  onWaiting: async ({ attempt, retryInMs, label }) => {
+                    await send({
+                      type: 'status',
+                      phase: 'waiting_for_network',
+                      label,
+                      attempt,
+                      retryInMs,
+                    });
+                  },
+                  onResumed: async ({ attempt }) => {
+                    await send({
+                      type: 'status',
+                      phase: 'network_resumed',
+                      label: '网络已恢复，正在继续回复…',
+                      attempt,
+                    });
+                  },
+                })
+              : await invokeButler();
             if (turn?.ok === false && /already owned by an active write handle/i.test(turn?.error || '')) {
+              if (!isSelfCheck) {
+                this.promptDeliveryLedger.markResendRequired(butlerId, 'write_lock_switch');
+              }
               const retryButlerId = isSelfCheck
                 ? `dot-butler-selfcheck-${crypto.randomUUID()}`
                 : `dot-butler-${crypto.randomUUID()}`;
@@ -7701,12 +7892,21 @@ export class DotBridgeStore extends EventEmitter {
             this.state.butlerPromptVersion = BUTLER_PROMPT_VERSION;
             this.state.butlerMemoryRevision = memoryRev;
             this.state.butlerSurfaceSnapshot = surfaceSnapshot;
+            this.promptDeliveryLedger.confirmDelivery(butlerId, {
+              sha: memoryPlan.sha,
+              items: memoryPlan.items,
+              turnId,
+            });
+            this.state.promptDeliveryState = this.promptDeliveryLedger.serialize();
             if (pendingSoloHandoff.length > 0 && Array.isArray(this.state.pendingSoloHandoffMessages)) {
               const consumedIds = new Set(pendingSoloHandoff.map((m) => m.id));
               this.state.pendingSoloHandoffMessages = this.state.pendingSoloHandoffMessages.filter(
                 (m) => m && !consumedIds.has(m.id),
               );
             }
+          } else if (!isSelfCheck && turn?.ok === false) {
+            this.promptDeliveryLedger.markResendRequired(butlerId, turn?.code || 'turn_failed');
+            this.state.promptDeliveryState = this.promptDeliveryLedger.serialize();
           }
         } else {
           const history = session ? session.messages : [...this.state.messages];

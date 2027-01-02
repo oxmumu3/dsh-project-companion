@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http2 from 'node:http2';
+import { buildMilestonePushDedupKey, MilestonePushDeduplicator } from './notification-hygiene.mjs';
+
+const defaultMilestoneDeduplicator = new MilestonePushDeduplicator();
 import os from 'node:os';
 import path from 'node:path';
 
@@ -371,6 +374,9 @@ export async function sendApnsNotification({
   collapseId = null,
   extra = null,
   privacyMode = null,
+  dedupKey = null,
+  deduplicator = defaultMilestoneDeduplicator,
+  now = Date.now(),
   env = process.env,
   requestImpl = null,
   fetchImpl = globalThis.fetch,
@@ -379,6 +385,13 @@ export async function sendApnsNotification({
     (d) => d && typeof d.token === 'string' && /^[a-f0-9]{64,256}$/i.test(d.token),
   );
   if (validDevices.length === 0) return { ok: false, skipped: 'no_registered_devices', sent: 0 };
+
+  const resolvedDedupKey = dedupKey
+    ? String(dedupKey).trim()
+    : buildMilestonePushDedupKey({ category, title, extra });
+  if (resolvedDedupKey && deduplicator && !deduplicator.shouldSend(resolvedDedupKey, now)) {
+    return { ok: true, deduplicated: true, sent: 0, dedupKey: resolvedDedupKey };
+  }
 
   const effectivePrivacyMode = privacyMode
     || (String(env?.DOT_APNS_PRIVACY_MODE || '').trim().toLowerCase() === 'generic' ? 'generic' : 'standard');
@@ -406,6 +419,9 @@ export async function sendApnsNotification({
     requestImpl,
     fetchImpl,
   });
+  if (!out.skipped && out.ok && resolvedDedupKey && deduplicator) {
+    deduplicator.record(resolvedDedupKey, now);
+  }
   return out.skipped
     ? { ok: false, skipped: out.skipped, ...(out.error ? { error: out.error } : {}), sent: 0 }
     : { ok: out.ok, sent: out.sent, staleTokens: out.staleTokens };

@@ -196,3 +196,5 @@ DSH Dot 的部分机制设计受到以下开源社区项目的思路启发（**�
 [linger desktop-v0.2.7 / v0.2.8](https://github.com/simplexai-labs/linger/tree/desktop-v0.2.8) 也启发了单页人工交接、关键进度截图、审批失效、录音恢复，以及契约终点三分法与承诺截止期保护、两阶段主动核查处方与易变事实时间窗锁窗、追踪项与播报消息版本绑定及跨天回读、安静窗出队前存活重验、多助手提案归属隔离与随手提醒删条联动撤单等设计。Dot 独立洁净室实现，零复制上游源码。可选本地转录通过独立进程调用用户自行安装的 [whisper.cpp](https://github.com/ggml-org/whisper.cpp) 命令行程序，包内不含该程序或模型。
 
 [linger 0.2.9](https://github.com/simplexai-labs/linger/tree/desktop-v0.2.9) 的会前与旅行准备、[OpenBot](https://github.com/CopilotKit/OpenBot) 的逐来源核查记录、[Happy](https://github.com/slopus/happy) 的消息归位及 [linger-skydive](https://github.com/simplexai-labs/linger-skydive) 的接手思路启发了本轮设计。另参考了 [HAPI](https://github.com/tiann/hapi) 与 [DSH Go](https://github.com/ccch1mneyyy/dsh-Go) 展示会话连续性的方式。以上均为设计观察，零源码复制，独立洁净室实现。
+
+[linger 0.2.10](https://github.com/simplexai-labs/linger/tree/desktop-v0.2.10) 的尾追加记忆交付与关键节点推送去重、[OpenClaw v2027.1.1-beta.1](https://github.com/openclaw/openclaw/releases/tag/v2027.1.1-beta.1) 的中途断网等待自动续跑、离线/排队输入与 Stop 暂停队列、听写中断草稿保护和按需轻提醒提议思路，以及 [Hermes Agent v1.1.3](https://github.com/NousResearch/hermes-agent/releases/tag/v1.1.3) 的收件箱例行单行去重与一句话例行思路启发了 Stage 34 零摩擦升级。以上均为设计观察，零源码复制，独立洁净室实现。
